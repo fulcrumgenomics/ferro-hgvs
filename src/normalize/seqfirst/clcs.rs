@@ -140,19 +140,6 @@ fn mul(x: Count, y: Count) -> Count {
     ((x.0 * y.0) % MOD_A, (x.1 * y.1) % MOD_B)
 }
 
-/// IUPAC-blind complement, matching `merge::reverse_complement_bytes`'s
-/// treatment of the four unambiguous bases; anything else complements to itself
-/// and so can never satisfy an inversion test by accident.
-fn complement(base: u8) -> u8 {
-    match base.to_ascii_uppercase() {
-        b'A' => b'T',
-        b'C' => b'G',
-        b'G' => b'C',
-        b'T' => b'A',
-        other => other,
-    }
-}
-
 /// Partition `ref_block` -> `alt_block` by the cLCS rule.
 ///
 /// Both blocks must have had their common flanks trimmed, for the same reason
@@ -519,26 +506,23 @@ fn indel_grid(reference: &[u8], alt: &[u8]) -> Vec<u32> {
 ///
 /// Returns `(ref_offset, alt_offset, length)`, or `None` when no two bases pair.
 ///
-/// Works by reverse-complementing `alt` once and running the standard
-/// longest-common-substring DP, which is `Θ(n·m)` time and `Θ(m)` space. The
-/// co-ordinate flip is the whole trick: `ref[a..a+L] == revcomp(alt[b..b+L])` is
-/// the same statement as `ref[a..a+L] == rc_alt[m-b-L..m-b]`, so a common
-/// substring of `reference` and `rc_alt` at `(a, u)` of length `L` is an
-/// inversion edge at `b = m - u - L`.
+/// The longest-common-substring DP compares each fallible reference complement
+/// against the exact alternate byte, traversing `alt` backwards. It takes
+/// `Θ(n·m)` time and `Θ(m)` space. A match at reversed offset `u` of length `L`
+/// is an inversion edge at alternate offset `m - u - L`.
 fn longest_revcomp_match(reference: &[u8], alt: &[u8]) -> Option<(usize, usize, usize)> {
     let n = reference.len();
     let m = alt.len();
     if n == 0 || m == 0 {
         return None;
     }
-    let rc_alt: Vec<u8> = alt.iter().rev().map(|b| complement(*b)).collect();
 
     let mut prev = vec![0u32; m + 1];
     let mut cur = vec![0u32; m + 1];
     let mut best = (0usize, 0usize, 0usize);
     for i in 1..=n {
         for u in 1..=m {
-            cur[u] = if reference[i - 1].eq_ignore_ascii_case(&rc_alt[u - 1]) {
+            cur[u] = if crate::sequence::complement_base(reference[i - 1]) == Some(alt[m - u]) {
                 prev[u - 1] + 1
             } else {
                 0
@@ -564,7 +548,11 @@ mod tests {
     use super::*;
 
     fn revcomp(s: &[u8]) -> Vec<u8> {
-        s.iter().rev().map(|b| complement(*b)).collect()
+        s.iter()
+            .rev()
+            .map(|b| crate::sequence::complement_base(*b))
+            .collect::<Option<Vec<_>>>()
+            .unwrap()
     }
 
     /// The measurement the module doc rests on, as an executable check: the

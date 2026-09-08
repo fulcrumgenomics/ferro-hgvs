@@ -29,10 +29,9 @@ use crate::partition::rules::SepZero;
 use crate::partition::seed::{self, Seed};
 
 /// Rules applied before placement, in the shipping order: the placed-gap
-/// collapse (inside `partition_block_for_rule`), the early codon merge, the
-/// concealed-separation audit.
-static PRE_PLACEMENT_RULES: [&(dyn Rule + Sync); 3] =
-    [&PlacedGap, &CodonFrameSeparation, &SplitConcealed];
+/// collapse (inside `partition_block_for_named_rule`) and the early codon merge.
+/// The one-shot concealed-separation audit follows these outside the Rule interface.
+static PRE_PLACEMENT_RULES: [&(dyn Rule + Sync); 2] = [&PlacedGap, &CodonFrameSeparation];
 
 /// Rules applied inside the direction mirror AFTER `shift` -> `SepZero` ->
 /// shrink, in the shipping order.
@@ -70,6 +69,8 @@ pub fn pipeline_order() -> [&'static str; 9] {
         out[i] = rule.id();
         i += 1;
     }
+    out[i] = SplitConcealed.id();
+    i += 1;
     out[i] = SepZero.id();
     i += 1;
     for rule in POST_SHRINK_RULES {
@@ -94,13 +95,15 @@ fn apply_once(rule: &dyn Rule, cut: Cut, ctx: &BlockCtx) -> Cut {
 ///
 /// `Err(GridTooLarge)` when the seed declines; `Err(Unrenderable)` when some
 /// intermediate could not be represented as a `Cut` (the bridge's lift-refusal
-/// seam). Either way the caller takes the shipping chain for the block.
+/// seam); `Err(Unsound)` if final placement fails to reproduce the result.
+/// Any decline lets the caller take the shipping chain for the block.
 pub fn partition_ruled(ctx: &BlockCtx, direction: ShuffleDirection) -> Result<Cut, PartitionError> {
     let refusals_before = bridge::lift_refusals();
     let mut cut = Seed::canonical(ctx)?;
     for rule in PRE_PLACEMENT_RULES {
         cut = apply_once(rule, cut, ctx);
     }
+    cut = SplitConcealed.apply_once(&cut, ctx).unwrap_or(cut);
     // Placement out (design §10 step 7): the direction mirror is retired. The rules
     // derive THE canonical partition once, on the seed's own 3'-most placement (the
     // 3' direction), and placement is then a final, per-run, label- and
@@ -122,7 +125,7 @@ pub fn partition_ruled(ctx: &BlockCtx, direction: ShuffleDirection) -> Result<Cu
     // the same partition re-placed 5' (label- and count-preserving).
     let cut = match direction {
         ShuffleDirection::ThreePrime => cut,
-        ShuffleDirection::FivePrime => bridge::place_only(cut, ctx, ShuffleDirection::FivePrime),
+        ShuffleDirection::FivePrime => bridge::place_only(cut, ctx, ShuffleDirection::FivePrime)?,
     };
     if bridge::lift_refusals() != refusals_before {
         return Err(PartitionError::Unrenderable);
@@ -137,6 +140,23 @@ mod tests {
     use crate::partition::adapters::RULE_MIGRATION;
     use crate::partition::block_ctx::{FrameContext, Molecule, Provenance};
     use crate::partition::bridge::{cut_to_pieces, place_only};
+
+    #[test]
+    fn review_round4_driver_retains_the_seed_inversion_label_and_lock() {
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"AAGCTA", b"TAGCTT", &frame, &prov);
+        for direction in [ShuffleDirection::ThreePrime, ShuffleDirection::FivePrime] {
+            let cut = partition_ruled(&c, direction).unwrap();
+            assert_eq!(cut.runs().len(), 1);
+            assert_eq!(cut.runs()[0].label, crate::partition::ruled::Label::Inv);
+            assert!(cut.runs()[0].locked);
+            assert_eq!(
+                cut.to_partition().members[0].kind,
+                crate::partition::output::EditKind::Inv
+            );
+        }
+    }
 
     fn ctx<'a>(
         reference: &'a [u8],
@@ -226,13 +246,20 @@ mod tests {
             p.ref_end += lo;
         }
         let length_changing = hi_ref != hi_alt;
-        merge::coalesce_coding_frame_separation(&mut pieces, false, length_changing, 0, reference);
+        merge::coalesce_coding_frame_separation(
+            &mut pieces,
+            false,
+            length_changing,
+            0,
+            reference,
+            None,
+        );
         merge::split_concealed_separations(&mut pieces, false, length_changing, 0, reference);
         merge::place_direction_symmetrically(&mut pieces, direction, |pieces, dir| {
             merge::shift_pieces(pieces, reference, dir);
             merge::coalesce_adjacent_pieces(pieces);
             merge::shrink_pieces_to_differences(pieces, reference);
-            merge::coalesce_payload_alignment_split(pieces, reference);
+            merge::coalesce_payload_alignment_split(pieces, reference, &FrameContext::NonCoding);
             merge::coalesce_compensating_gap_split(pieces, reference);
             merge::coalesce_by_run(pieces, reference, |run, reference| {
                 merge::peel_tandem_dup_beside_change(run, reference, merge::PeelReach::TractOnly);
@@ -289,7 +316,7 @@ mod tests {
             // the retired mirror enforced by running everything twice.
             assert_eq!(
                 cut_to_pieces(&p5),
-                cut_to_pieces(&place_only(p3.clone(), &c, ShuffleDirection::FivePrime)),
+                cut_to_pieces(&place_only(p3.clone(), &c, ShuffleDirection::FivePrime).unwrap()),
                 "5' arm is the 3' partition re-placed on {}",
                 String::from_utf8_lossy(reference)
             );

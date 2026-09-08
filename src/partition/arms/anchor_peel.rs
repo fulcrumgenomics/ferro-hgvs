@@ -55,26 +55,25 @@ fn shared_suffix(a: &[u8], b: &[u8]) -> usize {
         .count()
 }
 
-fn revcomp(b: &[u8]) -> Vec<u8> {
+fn revcomp(b: &[u8]) -> Option<Vec<u8>> {
     b.iter()
         .rev()
-        .map(|c| match c {
-            b'A' => b'T',
-            b'T' => b'A',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'a' => b'u',
-            b'u' => b'a',
-            b'c' => b'g',
-            b'g' => b'c',
-            other => *other,
-        })
+        .map(|base| crate::sequence::complement_base(*base))
         .collect()
 }
 
 /// Longest common substring of `r` and `a` as `(r_off, a_off, len)`, deterministic
 /// (first maximal match in (r_off, a_off) scan order), `None` if no byte matches.
 fn lcs_substring(r: &[u8], a: &[u8]) -> Option<(usize, usize, usize)> {
+    lcs_substring_by(r, a, |r, a| r == a)
+}
+
+/// Find the first longest run under a per-column match predicate.
+fn lcs_substring_by<F: Fn(u8, u8) -> bool>(
+    r: &[u8],
+    a: &[u8],
+    matches: F,
+) -> Option<(usize, usize, usize)> {
     if r.is_empty() || a.is_empty() {
         return None;
     }
@@ -84,7 +83,7 @@ fn lcs_substring(r: &[u8], a: &[u8]) -> Option<(usize, usize, usize)> {
     for i in 1..=r.len() {
         cur[0] = 0;
         for j in 1..=a.len() {
-            cur[j] = if r[i - 1] == a[j - 1] {
+            cur[j] = if matches(r[i - 1], a[j - 1]) {
                 prev[j - 1] + 1
             } else {
                 0
@@ -122,11 +121,13 @@ fn anchor_significant(n: usize, rl: usize, al: usize, p: f64, cap: f64) -> bool 
 /// there meaningless (`inverted-duplication-is-derived-as-ins-range-inv`'s
 /// measured lesson: "in a skewed window a short match is far likelier than
 /// 4^-n").
-fn column_match_p(rb: &[u8], ab: &[u8], map: impl Fn(u8) -> u8) -> f64 {
+fn column_match_p(rb: &[u8], ab: &[u8], map: impl Fn(u8) -> Option<u8>) -> f64 {
     let mut fr = [0f64; 256];
     let mut fa = [0f64; 256];
     for &b in rb {
-        fr[map(b) as usize] += 1.0;
+        if let Some(mapped) = map(b) {
+            fr[mapped as usize] += 1.0;
+        }
     }
     for &b in ab {
         fa[b as usize] += 1.0;
@@ -209,18 +210,8 @@ struct Floor {
     composition: bool,
 }
 
-fn comp(b: u8) -> u8 {
-    match b {
-        b'A' => b'T',
-        b'T' => b'A',
-        b'C' => b'G',
-        b'G' => b'C',
-        b'a' => b'u',
-        b'u' => b'a',
-        b'c' => b'g',
-        b'g' => b'c',
-        other => other,
-    }
+fn comp(b: u8) -> Option<u8> {
+    crate::sequence::complement_base(b)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -262,7 +253,7 @@ fn peel(
         return;
     }
     // W0: whole-span reverse complement is one (inverted) segment, unconditionally.
-    if rl >= 2 && rl == al && ab == revcomp(rb).as_slice() {
+    if rl >= 2 && rl == al && revcomp(rb).is_some_and(|rc| ab == rc) {
         out.push(whole);
         return;
     }
@@ -380,7 +371,7 @@ fn peel(
     // of the bases, not of the length balance). Identity preferred on a tie.
     let id_anchor = if rl != al {
         let p_id = if floor.composition {
-            column_match_p(rb, ab, |b| b)
+            column_match_p(rb, ab, Some)
         } else {
             0.25
         };
@@ -388,8 +379,8 @@ fn peel(
     } else {
         None
     };
-    let rc = revcomp(rb);
-    let inv_anchor = lcs_substring(&rc, ab)
+    let reversed: Vec<_> = rb.iter().rev().copied().collect();
+    let inv_anchor = lcs_substring_by(&reversed, ab, |r, a| comp(r) == Some(a))
         .map(|(x, ai, n)| (rl - x - n, ai, n))
         .filter(|&(_, _, n)| {
             let p_inv = if floor.composition {
@@ -406,7 +397,7 @@ fn peel(
         // over an unchanged ATATAT run).
         .filter(|&(ri, _, n)| {
             let content = &rb[ri..ri + n];
-            revcomp(content) != content
+            revcomp(content).is_some_and(|rc| rc != content)
         });
     let best: Option<(bool, usize, usize, usize)> = match (id_anchor, inv_anchor) {
         (Some((_, _, n)), Some((iri, iai, inn))) if inn > n => Some((true, iri, iai, inn)),
@@ -432,7 +423,7 @@ fn peel(
             while x > orig_r0
                 && v < orig_a1
                 && (x > r0 || v < a1)
-                && resulting[v] == comp(reference[x - 1])
+                && Some(resulting[v]) == comp(reference[x - 1])
             {
                 x -= 1;
                 v += 1;
@@ -440,7 +431,7 @@ fn peel(
             while y < orig_r1
                 && u > orig_a0
                 && (y < r1 || u > a0)
-                && resulting[u - 1] == comp(reference[y])
+                && Some(resulting[u - 1]) == comp(reference[y])
             {
                 y += 1;
                 u -= 1;
@@ -632,6 +623,54 @@ fn collapse_licensed_gap1_runs(segs: Vec<Segment>) -> Vec<Segment> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn review_round5_inversion_anchor_ties_keep_reverse_reference_scan_order() {
+        for (reference, resulting, expected) in [
+            (b"ACAC".as_slice(), b"GT".as_slice(), (2, 0, 2)),
+            (b"AC", b"GTGT", (0, 0, 2)),
+        ] {
+            let reversed: Vec<_> = reference.iter().rev().copied().collect();
+            let actual = lcs_substring_by(&reversed, resulting, |r, a| comp(r) == Some(a))
+                .map(|(x, a, n)| (reference.len() - x - n, a, n));
+            assert_eq!(actual, Some(expected));
+        }
+    }
+
+    #[test]
+    fn review_round5_unknown_deleted_neighbor_preserves_modeled_anchor() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        use crate::partition::output::{EditKind, Member, Partition};
+        for deleted in [b"TTT".as_slice(), b"XXX"] {
+            let reference = [b"ACGTACGTAC".as_slice(), deleted, b"AACCGGTTCAGCATGCATGC"].concat();
+            let resulting = b"ACGTACGTACTGAACCGGTTGCATGCATGC";
+            let expected = Partition {
+                members: vec![
+                    Member {
+                        kind: EditKind::Del,
+                        ref_start: 10,
+                        ref_end: 13,
+                        inserted: Vec::new(),
+                    },
+                    Member {
+                        kind: EditKind::Inv,
+                        ref_start: 13,
+                        ref_end: 23,
+                        inserted: Vec::new(),
+                    },
+                ],
+            };
+            assert_eq!(
+                RefApplier.apply(&reference, &expected),
+                Some(resulting.to_vec())
+            );
+            assert_eq!(
+                segs(&reference, resulting, 0.5),
+                vec![(10, 13, 10, 10), (13, 23, 10, 20)],
+                "deleted={deleted:?}"
+            );
+        }
+    }
+
     fn segs(reference: &[u8], resulting: &[u8], cap: f64) -> Vec<(usize, usize, usize, usize)> {
         AnchorPeelL1::new(cap, "peel")
             .segment(reference, resulting, Molecule::Dna, &Provenance::none())
@@ -686,7 +725,7 @@ mod tests {
         reference.extend(&inv);
         reference.extend(&q);
         let mut resulting = p.clone();
-        resulting.extend(revcomp(&inv));
+        resulting.extend(revcomp(&inv).unwrap());
         resulting.extend(&q);
         let got = segs(&reference, &resulting, 0.5);
         // A deletion segment (res-empty) and an equal-length revcomp segment.

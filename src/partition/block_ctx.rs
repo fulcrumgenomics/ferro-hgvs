@@ -30,8 +30,9 @@ pub enum FrameContext {
     ///
     /// `cds_start`/`cds_end` carve the window into 5'UTR `[0, cds_start)`, CDS
     /// `[cds_start, cds_end)`, and 3'UTR `[cds_end, len)` — the zones C1 respects
-    /// (no codon merge in a UTR or across either seam) and C2/C3 ignore (they are
-    /// axis-scoped, not CDS-scoped).
+    /// (no codon merge in a UTR or across either seam). C2/C3 are axis-scoped,
+    /// not CDS-scoped; C2 also respects C1's zones when preserving codon-first
+    /// precedence.
     Coding {
         cds_phase: u8,
         #[serde(default)]

@@ -53,7 +53,7 @@
 use crate::normalize::merge;
 use crate::partition::block_ctx::{BlockCtx, FrameContext};
 use crate::partition::bridge::{
-    cut_to_pieces, lift, lift_coarsen, lift_recut, lift_relabel, preserve_only,
+    cut_to_pieces, lift_coarsen, lift_recut, lift_relabel, preserve_only,
 };
 use crate::partition::ruled::{
     Authority, Cut, DirectionScope, FrameScope, Label, MoleculeScope, Rule, RuleKind, Scope,
@@ -85,7 +85,7 @@ pub(crate) enum Migration {
     },
 }
 
-/// One row per migrated rule: its [`Rule::id`] and how it is realised. Enforced-table
+/// One row per migrated pass: its pipeline id and how it is realised. Enforced-table
 /// guardrail (design §8): a rule may not silently change realisation. Grown as rules
 /// land; `SepZero` is native (it READS the lock exclusion), every other pass is an
 /// adapter — including the two Recuts that SET `Inv`/`Dup` locks on their typed output
@@ -182,9 +182,23 @@ impl Rule for PayloadCoincidence {
     fn apply(&self, cut: &Cut, ctx: &BlockCtx) -> Option<Cut> {
         let mut pieces = cut_to_pieces(cut);
         let before = pieces.clone();
-        merge::coalesce_payload_alignment_split(&mut pieces, ctx.reference);
+        merge::coalesce_payload_alignment_split_with_policy(
+            &mut pieces,
+            ctx.reference,
+            ctx.frame,
+            ctx.provenance.individuation,
+        );
         if pieces == before {
             // The pass declined this block; the rule does not fire.
+            return None;
+        }
+        if cut.codon_merges().iter().any(|codon| {
+            !pieces.iter().any(|piece| {
+                piece.ref_start == codon.ref_start
+                    && piece.ref_end == codon.ref_end
+                    && piece.alt == codon.alt
+            })
+        }) {
             return None;
         }
         // A coarsening preserves the splice, so `Cut::new` (inside the lift)
@@ -229,6 +243,13 @@ impl Rule for CompensatingGaps {
     }
 
     fn apply(&self, cut: &Cut, ctx: &BlockCtx) -> Option<Cut> {
+        if ctx
+            .provenance
+            .individuation
+            .suppresses_coincidence_collapse()
+        {
+            return None;
+        }
         let mut pieces = cut_to_pieces(cut);
         let before = pieces.clone();
         merge::coalesce_compensating_gap_split(&mut pieces, ctx.reference);
@@ -247,7 +268,7 @@ impl Rule for CompensatingGaps {
 /// trimmed block to a single member spanning `[lo, hi_ref)`, which this adapter
 /// reproduces. The ctx is the padded WINDOW (design §12 R1), and the pipeline
 /// evaluates the predicate on BLOCK-frame pieces over the trimmed block (inside
-/// `partition_block_for_rule`, before any shift), so the adapter re-derives the
+/// `partition_block_for_named_rule`, before any shift), so the adapter re-derives the
 /// block with `trim_common_flanks` and moves the runs into its frame first.
 ///
 /// Coarsen, `DnaOnly`/`NetDeletion` — the predicate's own gates are
@@ -284,7 +305,14 @@ impl Rule for PlacedGap {
         use crate::normalize::merge::{CoincidenceCarveOut, Piece};
         use crate::partition::block_ctx::Molecule;
 
-        // The pipeline evaluates this predicate inside `partition_block_for_rule`,
+        if ctx
+            .provenance
+            .individuation
+            .suppresses_coincidence_collapse()
+        {
+            return None;
+        }
+        // The pipeline evaluates this predicate inside `partition_block_for_named_rule`,
         // on BLOCK-frame pieces over the trimmed block, before any offset or shift.
         // The ctx is the padded WINDOW (design §12 R1), so re-derive the block with
         // the same trim the pipeline used and move the pieces into its frame; a
@@ -325,7 +353,7 @@ impl Rule for PlacedGap {
         if collapsed == cut_to_pieces(cut) {
             return None;
         }
-        lift(ctx, collapsed)
+        lift_coarsen(ctx, cut, collapsed)
     }
 }
 
@@ -346,7 +374,7 @@ impl Rule for PlacedGap {
 ///    offset), so `CodonException` stays exact with the synthetic origin too.
 ///  * `NonCoding`: no reading frame, so a caller's `reading_frame` guard makes the
 ///    pass a no-op; the returned 0 is unused.
-fn cds_axis_origin(frame: &FrameContext) -> i64 {
+pub(crate) fn cds_axis_origin(frame: &FrameContext) -> i64 {
     match frame {
         FrameContext::Coding {
             cds_start: Some(s), ..
@@ -433,11 +461,17 @@ impl Rule for CodonFrameSeparation {
             length_changing,
             cds_axis_origin(ctx.frame),
             ctx.reference,
+            match ctx.frame {
+                FrameContext::Coding {
+                    cds_end: Some(end), ..
+                } => Some(cds_axis_origin(ctx.frame) + *end as i64 - 1),
+                _ => None,
+            },
         );
         if pieces == before {
             return None;
         }
-        lift_relabel(ctx, cut, pieces, preserve_only)
+        lift_relabel(ctx, cut, pieces, preserve_only).map(|next| next.record_codon_merges(cut))
     }
 }
 
@@ -654,16 +688,30 @@ impl Rule for TandemDupRun {
             let w_lo = cds_axis_origin(ctx.frame);
             let span_one = d.ref_end - d.ref_start == 1;
             let long_enough = d.alt.len() >= 3;
+            let within_cds = |offset: usize| match ctx.frame {
+                FrameContext::Coding {
+                    cds_start, cds_end, ..
+                } => {
+                    cds_start.is_none_or(|start| offset >= start)
+                        && cds_end.is_none_or(|end| offset < end)
+                }
+                FrameContext::NonCoding => false,
+            };
             let h1_ins_unchanged_ins = span_one
                 && long_enough
+                && within_cds(d.ref_start)
                 && d.alt[1..d.alt.len() - 1].contains(&ctx.reference[d.ref_start]);
             let h2_sub_unchanged_ins = span_one
                 && long_enough
+                && within_cds(d.ref_start)
+                && within_cds(d.ref_end)
                 && ctx.reference.get(d.ref_end).is_some_and(|&b| d.alt[1] == b)
                 && merge::same_codon(w_lo + d.ref_start as i64, w_lo + d.ref_end as i64);
             let h3_ins_unchanged_sub = span_one
                 && long_enough
                 && d.ref_start >= 1
+                && within_cds(d.ref_start - 1)
+                && within_cds(d.ref_start)
                 && ctx
                     .reference
                     .get(d.ref_start - 1)
@@ -794,60 +842,25 @@ impl Rule for RunInv {
     }
 }
 
-/// `SplitConcealed` — the #1539 concealed-separation audit. Wraps
-/// [`merge::split_concealed_separations`]: a member a split emitted that itself hides
-/// a `general.md:34` separation (a base unchanged in every minimal alignment,
-/// flanked by changes that fall in different codons) is cut apart into its own
-/// members.
-///
-/// **A geometry adapter, and — unlike [`RunInv`] and [`TandemDupRun`] — it stays one
-/// even at step 2.** It SPLITS a piece into more pieces, all of them plain
-/// `Unlabelled` geometry; it sets no `Inv`/`Dup` label and takes no lock, so the
-/// bridge's structural guardrail is not even in tension. It is the cleanest member of
-/// the "lock-touching" batch the handoff named: it does not touch a lock at all.
-///
-/// Recut, `Any/Any/Any` — it can INCREASE the piece count (that is its whole job), so
-/// it is a Recut and asserts no `Φ` decrease; the pipeline call is UNGATED across
-/// axes. Args mirror [`CodonFrameSeparation`]'s translation: `reading_frame =
-/// ctx.frame.grid_phase().is_some()` (`merge.rs`'s pipeline passes
-/// `frame.carries_translated_frame()`, the same predicate the codon adapters already
-/// map this way), `length_changing = ctx.reference.len() != ctx.resulting.len()`
-/// (`hi_ref != hi_alt`), and `w_lo = cds_axis_origin(ctx.frame)` — the same CDS-axis
-/// origin the codon adapters reconstruct. The pass takes no `cds_end`; it self-gates
-/// to a no-op on a length-neutral block (`!length_changing`), so a substitution-only
-/// equal-length block declines even before the engine's direction limb (step 3).
+/// One-shot concealed-separation audit (`general.md:34`). It may increase the
+/// run count without locking its output, so it cannot implement the fixed-point
+/// [`Rule`] contract. The driver runs it once before placement.
 pub struct SplitConcealed;
 
-impl Rule for SplitConcealed {
-    fn id(&self) -> &'static str {
+impl SplitConcealed {
+    /// The pipeline inventory key, distinct from membership in the fixed point.
+    pub fn id(&self) -> &'static str {
         "split-concealed"
     }
 
-    fn kind(&self) -> RuleKind {
-        RuleKind::Recut
-    }
-
-    fn scope(&self) -> Scope {
-        Scope {
-            molecule: MoleculeScope::Any,
-            frame: FrameScope::Any,
-            direction: DirectionScope::Any,
-        }
-    }
-
-    fn authority(&self) -> Authority {
-        Authority::Clause("general.md:34")
-    }
-
-    fn apply(&self, cut: &Cut, ctx: &BlockCtx) -> Option<Cut> {
+    /// Split hidden forced-unchanged bases once, preserving surviving labels.
+    pub fn apply_once(&self, cut: &Cut, ctx: &BlockCtx) -> Option<Cut> {
         let mut pieces = cut_to_pieces(cut);
         let before = pieces.clone();
-        let reading_frame = ctx.frame.grid_phase().is_some();
-        let length_changing = ctx.reference.len() != ctx.resulting.len();
         merge::split_concealed_separations(
             &mut pieces,
-            reading_frame,
-            length_changing,
+            ctx.frame.grid_phase().is_some(),
+            ctx.reference.len() != ctx.resulting.len(),
             cds_axis_origin(ctx.frame),
             ctx.reference,
         );
@@ -864,6 +877,209 @@ mod tests {
     use crate::normalize::merge::Piece;
     use crate::partition::block_ctx::{FrameContext, Molecule, Provenance};
     use crate::partition::ruled::{Label, Run};
+
+    #[test]
+    fn review_round5_codon_exception_ignores_empty_right_member() {
+        let frame = FrameContext::coding(0, None, Some(6));
+        let prov = Provenance::none();
+        let c = ctx(b"ACGTAC", b"TCGTAC", &frame, &prov);
+        let cut = Cut::new(
+            &c,
+            vec![
+                Run::unlabelled(0, 1, b"T".to_vec()),
+                Run::unlabelled(2, 2, Vec::new()),
+            ],
+        )
+        .unwrap();
+        assert!(CodonException.apply(&cut, &c).is_none());
+    }
+
+    #[test]
+    fn review_round4_codon_protection_is_geometry_scoped_and_not_a_lock() {
+        let frame = FrameContext::coding(0, None, Some(6));
+        let prov = Provenance::none();
+        let c = ctx(b"ACCAAC", b"CGAA", &frame, &prov);
+        let original = vec![
+            Run::unlabelled(0, 1, Vec::new()),
+            Run::unlabelled(2, 3, b"G".to_vec()),
+            Run::unlabelled(5, 6, Vec::new()),
+        ];
+        let seed = Cut::new(&c, original.clone()).unwrap();
+        let merged = CodonFrameSeparation.apply(&seed, &c).unwrap();
+        assert_eq!(merged.codon_merges().len(), 1);
+        assert_eq!(merged.codon_merges()[0].alt, b"CG");
+        assert!(merged.runs().iter().all(|r| !r.locked));
+        assert!(PayloadCoincidence.apply(&merged, &c).is_none());
+        let shifted = crate::partition::bridge::shift(
+            merged.clone(),
+            &c,
+            crate::normalize::ShuffleDirection::ThreePrime,
+        );
+        let shrunk = crate::partition::seed::shrink_to_differences(shifted, &c);
+        assert_eq!(shrunk.codon_merges().len(), 1);
+
+        // Splitting drops the record. Recreating equal geometry later is not an
+        // early codon merge and must not resurrect its old protection.
+        let split = lift_relabel(&c, &merged, cut_to_pieces(&seed), preserve_only).unwrap();
+        assert!(split.codon_merges().is_empty());
+        let recreated = lift_relabel(&c, &split, cut_to_pieces(&merged), preserve_only).unwrap();
+        assert!(recreated.codon_merges().is_empty());
+        assert!(PayloadCoincidence.apply(&recreated, &c).is_some());
+
+        // Equal coordinates alone do not preserve a record if alternate bytes change.
+        let changed_ctx = ctx(b"ACCAAC", b"CTAA", &frame, &prov);
+        let mut changed_pieces = cut_to_pieces(&merged);
+        changed_pieces[0].alt = b"CT".to_vec();
+        let changed = lift_relabel(&changed_ctx, &merged, changed_pieces, preserve_only).unwrap();
+        assert!(changed.codon_merges().is_empty());
+        let restored = lift_relabel(&c, &changed, cut_to_pieces(&merged), preserve_only).unwrap();
+        assert!(restored.codon_merges().is_empty());
+    }
+
+    #[test]
+    fn review_round4_codon_protection_does_not_block_mandatory_typing() {
+        let frame = FrameContext::coding(0, None, Some(6));
+        let prov = Provenance::none();
+        let inv_ref = b"AACCGGTTAATCGATCGATTGCACGTACGTGCAATCGATCGATTAACCGGTTAACCGGTTAACCGG";
+        let inv_pieces = vec![
+            Piece {
+                ref_start: 42,
+                ref_end: 42,
+                alt: b"G".to_vec(),
+            },
+            Piece {
+                ref_start: 47,
+                ref_end: 48,
+                alt: Vec::new(),
+            },
+            Piece {
+                ref_start: 49,
+                ref_end: 50,
+                alt: b"T".to_vec(),
+            },
+        ];
+        let dup_ref = b"TAGTAAACCATTTTACGGAGGATCACAAATTCCTCCTTAT";
+        let dup_alt = b"TAGTAAACCATTTTACGGAGGATCACACACATTCCTCCTTAT";
+        for (suffix, mut extra, rule, label) in [
+            (
+                inv_ref.as_slice(),
+                inv_pieces,
+                &RunInv as &dyn Rule,
+                Label::Inv,
+            ),
+            (
+                dup_ref.as_slice(),
+                merge::partition_block_canonical(dup_ref, dup_alt).unwrap(),
+                &TandemDupRun as &dyn Rule,
+                Label::Dup,
+            ),
+        ] {
+            let reference: Vec<_> = b"ACCAACGG".iter().chain(suffix).copied().collect();
+            let mut pieces = vec![
+                Piece {
+                    ref_start: 0,
+                    ref_end: 1,
+                    alt: Vec::new(),
+                },
+                Piece {
+                    ref_start: 2,
+                    ref_end: 3,
+                    alt: b"G".to_vec(),
+                },
+                Piece {
+                    ref_start: 5,
+                    ref_end: 8,
+                    alt: Vec::new(),
+                },
+            ];
+            for piece in &mut extra {
+                piece.ref_start += 8;
+                piece.ref_end += 8;
+            }
+            pieces.extend(extra);
+            // Do not let the distant +2 tandem expansion close the prefix's
+            // cumulative-delta excursion: this control must reach the peel itself.
+            pieces.push(Piece {
+                ref_start: reference.len() - 1,
+                ref_end: reference.len(),
+                alt: Vec::new(),
+            });
+            let runs: Vec<_> = pieces
+                .iter()
+                .map(|p| (p.ref_start, p.ref_end, p.alt.as_slice()))
+                .collect();
+            let resulting = denote(&reference, &runs);
+            let c = ctx(&reference, &resulting, &frame, &prov);
+            let seed = crate::partition::bridge::pieces_to_cut(&c, pieces).unwrap();
+            assert_ne!(
+                reference.len(),
+                resulting.len(),
+                "the early codon pass requires net length change"
+            );
+            let control = rule
+                .apply(&seed, &c)
+                .expect("the fixture must admit mandatory typing before codon merging");
+            assert!(control.runs().iter().any(|r| r.label == label && r.locked));
+            let merged = CodonFrameSeparation
+                .apply(&seed, &c)
+                .expect("the CDS-checked prefix still merges");
+            assert_eq!(merged.codon_merges().len(), 1);
+            let typed = rule
+                .apply(&merged, &c)
+                .expect("independent mandatory typing still applies");
+            assert!(typed.runs().iter().any(|r| r.label == label && r.locked));
+            assert_eq!(
+                typed.codon_merges().len(),
+                1,
+                "the untouched codon member survives"
+            );
+        }
+    }
+
+    #[test]
+    fn review_round4_placed_gap_keeps_locked_runs() {
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"TGCA", b"AAC", &frame, &prov);
+        for locked in [0, 1] {
+            let mut runs = vec![
+                Run::unlabelled(0, 2, b"AA".to_vec()),
+                Run::unlabelled(3, 4, Vec::new()),
+            ];
+            runs[locked].locked = true;
+            let cut = Cut::new(&c, runs).unwrap();
+            assert!(
+                PlacedGap.apply(&cut, &c).is_none(),
+                "locked run {locked} must survive"
+            );
+        }
+    }
+
+    #[test]
+    fn review_round4_concealed_split_does_not_enter_a_fixed_point() {
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"GGTCGGTCC", b"ACGTGG", &frame, &prov);
+        let cut = Cut::new(
+            &c,
+            vec![
+                Run::unlabelled(0, 5, b"AC".to_vec()),
+                Run::unlabelled(7, 9, b"GG".to_vec()),
+            ],
+        )
+        .unwrap();
+        // If SplitConcealed implements Rule, inference sees two applicable impls
+        // and this line fails to compile. Keep the one-shot restriction structural.
+        trait NotARule<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> NotARule<()> for T {}
+        impl<T: ?Sized + Rule> NotARule<u8> for T {}
+        let _ = <SplitConcealed as NotARule<_>>::check;
+        let result = SplitConcealed.apply_once(&cut, &c).unwrap();
+        assert_eq!(result.runs().len(), 3);
+        assert!(result.phi() > cut.phi());
+    }
 
     /// Whether `run` is geometrically a tandem duplication / inversion, by the render
     /// stage's own recogniser — so a test can assert an adapter typed the run the
@@ -1023,6 +1239,234 @@ mod tests {
             frame,
             molecule: Molecule::Dna,
             provenance: prov,
+        }
+    }
+
+    #[test]
+    fn review_compensating_gaps_honor_individuation() {
+        use crate::partition::block_ctx::IndividuationPolicy;
+        let reference = b"CAGTGACTAG";
+        let resulting = b"TGTCACGACT";
+        let pieces = merge::partition_block_canonical(reference, resulting).unwrap();
+        assert_eq!(
+            pieces.len(),
+            4,
+            "the witness exercises a manufactured split"
+        );
+        let mut raw = pieces.clone();
+        merge::coalesce_compensating_gap_split(&mut raw, reference);
+        assert_eq!(raw.len(), 1, "the raw compensating pass must fire");
+        let frame = FrameContext::NonCoding;
+        for policy in [
+            IndividuationPolicy::Unspecified,
+            IndividuationPolicy::KeepSeparate,
+            IndividuationPolicy::KnownPolymorphism,
+        ] {
+            let prov = Provenance {
+                individuation: policy,
+                ..Provenance::none()
+            };
+            let c = ctx(reference, resulting, &frame, &prov);
+            let seed = Cut::new(
+                &c,
+                pieces
+                    .iter()
+                    .map(|p| Run::unlabelled(p.ref_start, p.ref_end, p.alt.clone()))
+                    .collect(),
+            )
+            .unwrap();
+            let out = CompensatingGaps.apply(&seed, &c);
+            if policy == IndividuationPolicy::Unspecified {
+                assert_eq!(cut_to_pieces(&out.expect("Unspecified still merges")), raw);
+            } else {
+                assert!(out.is_none(), "{policy:?} evidences a real separation");
+            }
+        }
+    }
+
+    #[test]
+    fn review_payload_coincidence_honors_individuation() {
+        use crate::partition::block_ctx::IndividuationPolicy;
+        for policy in [
+            IndividuationPolicy::Unspecified,
+            IndividuationPolicy::KeepSeparate,
+            IndividuationPolicy::KnownPolymorphism,
+        ] {
+            let frame = FrameContext::NonCoding;
+            let prov = Provenance {
+                individuation: policy,
+                ..Provenance::none()
+            };
+            let c = ctx(b"ACGT", b"CG", &frame, &prov);
+            let seed = Cut::new(
+                &c,
+                vec![
+                    Run::unlabelled(0, 2, b"C".to_vec()),
+                    Run::unlabelled(3, 4, vec![]),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                PayloadCoincidence.apply(&seed, &c).is_some(),
+                policy == IndividuationPolicy::Unspecified,
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_placed_gap_honors_individuation() {
+        use crate::partition::block_ctx::IndividuationPolicy;
+        for policy in [
+            IndividuationPolicy::Unspecified,
+            IndividuationPolicy::KeepSeparate,
+            IndividuationPolicy::KnownPolymorphism,
+        ] {
+            let frame = FrameContext::NonCoding;
+            let prov = Provenance {
+                individuation: policy,
+                ..Provenance::none()
+            };
+            let c = ctx(b"TGCA", b"AAC", &frame, &prov);
+            let seed = Cut::new(
+                &c,
+                vec![
+                    Run::unlabelled(0, 2, b"AA".to_vec()),
+                    Run::unlabelled(3, 4, vec![]),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                PlacedGap.apply(&seed, &c).is_some(),
+                policy == IndividuationPolicy::Unspecified,
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_early_codon_merge_respects_cds_end_per_pair() {
+        let prov = Provenance::none();
+        for end in [0, 2, 3, 6] {
+            let frame = FrameContext::coding(0, None, Some(end));
+            let c = ctx(b"ACGTAC", b"CTTAC", &frame, &prov);
+            let seed = Cut::new(
+                &c,
+                vec![
+                    Run::unlabelled(0, 1, vec![]),
+                    Run::unlabelled(2, 3, b"T".to_vec()),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                CodonFrameSeparation.apply(&seed, &c).is_some(),
+                end >= 3,
+                "CDS end {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_early_codon_merge_keeps_in_cds_pairs_in_mixed_windows() {
+        let prov = Provenance::none();
+        let frame = FrameContext::coding(0, None, Some(6));
+        let c = ctx(b"ACGTACACGTAC", b"CTTACCTTAC", &frame, &prov);
+        let seed = Cut::new(
+            &c,
+            vec![
+                Run::unlabelled(0, 1, vec![]),
+                Run::unlabelled(2, 3, b"T".to_vec()),
+                Run::unlabelled(6, 7, vec![]),
+                Run::unlabelled(8, 9, b"T".to_vec()),
+            ],
+        )
+        .unwrap();
+        let out = CodonFrameSeparation.apply(&seed, &c).unwrap();
+        assert_eq!(
+            cut_to_pieces(&out),
+            vec![
+                merge::Piece {
+                    ref_start: 0,
+                    ref_end: 3,
+                    alt: b"CT".to_vec()
+                },
+                merge::Piece {
+                    ref_start: 6,
+                    ref_end: 7,
+                    alt: vec![]
+                },
+                merge::Piece {
+                    ref_start: 8,
+                    ref_end: 9,
+                    alt: b"T".to_vec()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn review_tandem_veto_is_absent_in_either_utr_exhaustively() {
+        let prov = Provenance::none();
+        let mut compared = 0;
+        for r in 0..256usize {
+            let reference = [0, 2, 4, 6].map(|shift| b"ACGT"[(r >> shift) & 3]);
+            for a in 0..64usize {
+                let alt = [0, 2, 4].map(|shift| b"ACGT"[(a >> shift) & 3]);
+                for offset in 0..4 {
+                    let mut resulting = reference[..offset].to_vec();
+                    resulting.extend_from_slice(&alt);
+                    resulting.extend_from_slice(&reference[offset + 1..]);
+                    let plain = FrameContext::NonCoding;
+                    let c = ctx(&reference, &resulting, &plain, &prov);
+                    let seed =
+                        Cut::new(&c, vec![Run::unlabelled(offset, offset + 1, alt.to_vec())])
+                            .unwrap();
+                    let Some(expected) = TandemDupRun.apply(&seed, &c) else {
+                        continue;
+                    };
+                    if !expected.runs().iter().any(|r| r.label == Label::Dup) {
+                        continue;
+                    }
+                    compared += 1;
+                    for phase in 0..3 {
+                        for frame in [
+                            FrameContext::coding(phase, None, Some(0)),
+                            FrameContext::coding(phase, Some((3 - phase as usize) % 3 + 6), None),
+                        ] {
+                            let c = ctx(&reference, &resulting, &frame, &prov);
+                            assert_eq!(
+                                TandemDupRun.apply(&seed, &c).map(|out| out.runs().to_vec()),
+                                Some(expected.runs().to_vec()),
+                                "ref={reference:?} alt={alt:?} offset={offset} frame={frame:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 0, "the grid must exercise duplication exposure");
+    }
+
+    #[test]
+    fn review_tandem_veto_respects_cds_zones() {
+        let prov = Provenance::none();
+        // H2: the pinned sub/unchanged/ins coding merge, outside the CDS.
+        let reference = b"ATGCCTGAAGCAACGTACGTACGT";
+        let resulting = b"ATGCCTGAAACACAACGTACGTACGT";
+        for frame in [
+            FrameContext::NonCoding,
+            FrameContext::coding(0, None, Some(0)),
+            FrameContext::coding(2, Some(13), None),
+        ] {
+            let c = ctx(reference, resulting, &frame, &prov);
+            let seed = Cut::new(&c, vec![Run::unlabelled(9, 10, b"ACA".to_vec())]).unwrap();
+            let out = TandemDupRun
+                .apply(&seed, &c)
+                .expect("outside CDS the duplication is exposed");
+            assert!(
+                out.runs().iter().any(|r| r.label == Label::Dup),
+                "{frame:?}"
+            );
         }
     }
 
@@ -1253,6 +1697,56 @@ mod tests {
             out.runs().iter().all(|r| !r.locked),
             "an adapter never returns a locked run"
         );
+    }
+
+    #[test]
+    fn payload_coincidence_respects_codon_precedence_before_and_after_merge() {
+        let reference = b"ACACGCGACCCC";
+        let provenance = Provenance::none();
+        for frame in [
+            FrameContext::coding(0, Some(0), None),
+            FrameContext::coding(0, Some(3), None),
+        ] {
+            // The second frame has a 5'UTR in view but the same grid at offsets 9..12.
+            let c = ctx(reference, b"TCGCG", &frame, &provenance);
+            let seed = Cut::new(
+                &c,
+                vec![
+                    Run::unlabelled(0, 8, b"T".to_vec()),
+                    Run::unlabelled(9, 10, b"G".to_vec()),
+                    Run::unlabelled(11, 12, b"G".to_vec()),
+                ],
+            )
+            .expect("sound supplied cut");
+            assert!(PayloadCoincidence.apply(&seed, &c).is_none());
+            let merged = CodonException
+                .apply(&seed, &c)
+                .expect("the codon pair merges");
+            assert_eq!(merged.runs().len(), 2);
+            assert!(PayloadCoincidence.apply(&merged, &c).is_none());
+        }
+        for frame in [
+            FrameContext::NonCoding,
+            FrameContext::coding(1, None, None),
+            FrameContext::coding(0, Some(0), Some(11)),
+            FrameContext::coding(0, Some(12), None),
+        ] {
+            let c = ctx(reference, b"TCGCG", &frame, &provenance);
+            let seed = Cut::new(
+                &c,
+                vec![
+                    Run::unlabelled(0, 8, b"T".to_vec()),
+                    Run::unlabelled(9, 10, b"G".to_vec()),
+                    Run::unlabelled(11, 12, b"G".to_vec()),
+                ],
+            )
+            .expect("sound control cut");
+            assert!(CodonException.apply(&seed, &c).is_none(), "{frame:?}");
+            let coalesced = PayloadCoincidence
+                .apply(&seed, &c)
+                .expect("without a codon pair, payload coalescence still applies");
+            assert_eq!(coalesced.runs().len(), 1, "{frame:?}");
+        }
     }
 
     #[test]
@@ -1780,7 +2274,7 @@ mod tests {
         );
 
         let out = SplitConcealed
-            .apply(&seed, &c)
+            .apply_once(&seed, &c)
             .expect("the concealed separation is cut apart");
         assert_eq!(cut_to_pieces(&out), raw, "adapter geometry != raw pass");
         assert_eq!(
@@ -1824,7 +2318,7 @@ mod tests {
         )
         .expect("sound seed");
         assert!(
-            SplitConcealed.apply(&seed, &c).is_none(),
+            SplitConcealed.apply_once(&seed, &c).is_none(),
             "a length-neutral block is not audited, so the rule declines",
         );
     }

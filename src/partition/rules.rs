@@ -101,7 +101,9 @@ impl Rule for SepZero {
         // A coarsening preserves the splice, so the result round-trips whenever the
         // input did; `Cut::new` re-checks it (and renderability). A defensive `.ok()`
         // rather than `.expect()` — a rule declines rather than panics.
-        Cut::new(ctx, runs).ok()
+        Cut::new(ctx, runs)
+            .map(|next| next.retain_codon_merges(cut))
+            .ok()
     }
 }
 

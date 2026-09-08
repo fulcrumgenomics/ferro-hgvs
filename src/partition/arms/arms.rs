@@ -223,24 +223,12 @@ fn forced_unchanged_segments(reference: &[u8], resulting: &[u8]) -> Option<Vec<S
     Some(segs)
 }
 
-/// Reverse complement over both alphabets — DNA (`ACGT`) and RNA (`acgu`) — so the
-/// whole-span inversion check is correct on either molecule (RNA pairs `a`↔`u`). The
-/// bakeoff compares byte structure, so a mixed-case input is left as-is on the bases
-/// it does not recognise.
-fn revcomp_bytes(b: &[u8]) -> Vec<u8> {
+/// The fallible DNA complement used by the inversion applier. Alternate bytes
+/// stay exact: an RNA-aware or case-folded match would not reconstruct the payload.
+fn revcomp_bytes(b: &[u8]) -> Option<Vec<u8>> {
     b.iter()
         .rev()
-        .map(|c| match c {
-            b'A' => b'T',
-            b'T' => b'A',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'a' => b'u',
-            b'u' => b'a',
-            b'c' => b'g',
-            b'g' => b'c',
-            other => *other,
-        })
+        .map(|c| crate::sequence::complement_base(*c))
         .collect()
 }
 
@@ -256,7 +244,7 @@ fn whole_span_inversion(reference: &[u8], resulting: &[u8]) -> Option<Segment> {
     let alt_block = &resulting[p..resulting.len() - s];
     if ref_block.len() >= 2
         && ref_block.len() == alt_block.len()
-        && alt_block == revcomp_bytes(ref_block).as_slice()
+        && revcomp_bytes(ref_block).is_some_and(|rc| alt_block == rc)
     {
         Some(Segment {
             ref_start: p,
@@ -506,7 +494,16 @@ fn collapse_single_base_coincidences(
             continue;
         }
         let run = &segs[run_start..=i];
-        if run.len() >= 2 && run_collapse_is_licensed(run, reference, resulting, budget, policy) {
+        if run.len() >= 2
+            && run_collapse_is_licensed(
+                run,
+                reference,
+                resulting,
+                budget,
+                policy,
+                run_start == 0 && i + 1 == segs.len(),
+            )
+        {
             out.push(merge_run(run));
         } else {
             out.extend_from_slice(run);
@@ -556,13 +553,21 @@ fn run_collapse_is_licensed(
     resulting: &[u8],
     budget: usize,
     policy: IndividuationPolicy,
+    whole_split: bool,
 ) -> bool {
     // Net deletions in the base rule retain pass 1's budget. The equal-length
     // exception and the no-gap-bearing #1610 extension have separate antecedents;
     // neither may become a back door around that net-deletion budget.
     let pieces = project_segment_pieces(run, resulting);
     coincidence::base_carve_out_or_equal_length(&pieces, reference, budget, policy)
-        || coincidence::placed_gap_extension(&pieces, policy)
+        || (whole_split
+            && coincidence::placed_gap_extension(&pieces, policy)
+            && run.iter().all(|seg| {
+                matches!(
+                    LadderL2::type_one(seg, reference, resulting).kind,
+                    EditKind::Del | EditKind::Delins
+                )
+            }))
 }
 
 /// The single spanning segment covering an entire run (its interior coincidence
@@ -645,7 +650,8 @@ impl L1Segmenter for ClcsInvL1 {
     }
 }
 
-/// L2 control (#8): always one delins over the segment (Identity if empty).
+/// L2 control (#8): one delins for a replacement, retaining pure-indel geometry
+/// and identity when a segment has an empty side.
 pub struct AlwaysOneDelinsL2;
 impl L2Typer for AlwaysOneDelinsL2 {
     fn name(&self) -> &str {
@@ -669,7 +675,13 @@ impl L2Typer for AlwaysOneDelinsL2 {
             }];
         }
         vec![Member {
-            kind: EditKind::Delins,
+            kind: if ref_empty {
+                EditKind::Ins
+            } else if res_empty {
+                EditKind::Del
+            } else {
+                EditKind::Delins
+            },
             ref_start: seg.ref_start,
             ref_end: seg.ref_end,
             inserted: resulting[seg.res_start..seg.res_end].to_vec(),
@@ -685,19 +697,6 @@ impl L2Typer for AlwaysOneDelinsL2 {
     ) -> Vec<Member> {
         m
     }
-}
-
-fn revcomp(b: &[u8]) -> Vec<u8> {
-    b.iter()
-        .rev()
-        .map(|c| match c {
-            b'A' => b'T',
-            b'T' => b'A',
-            b'C' => b'G',
-            b'G' => b'C',
-            other => *other,
-        })
-        .collect()
 }
 
 /// L2 Dial A #1 (design §5.2/§5.3): the recommended-form ladder. Types one
@@ -748,7 +747,10 @@ impl LadderL2 {
             return member(EditKind::Del, Vec::new());
         }
         let ref_slice = &reference[seg.ref_start..seg.ref_end];
-        if alt.len() == ref_len && ref_len >= 2 && alt == revcomp(ref_slice) {
+        if alt.len() == ref_len
+            && ref_len >= 2
+            && revcomp_bytes(ref_slice).is_some_and(|rc| alt == rc)
+        {
             return member(EditKind::Inv, Vec::new());
         }
         if ref_len == 1 && alt.len() == 1 {
@@ -761,7 +763,7 @@ impl LadderL2 {
 /// L2 Dial A #6 (design §5.2): position-wise typing — the "live" back-half
 /// behavior. An equal-length segment becomes one `Sub` per differing column
 /// (unchanged columns emit nothing); an unequal-length segment falls back to one
-/// spanning `Delins`. Blind to dup/inv by construction — useful as the contrast
+/// spanning replacement, or `Ins`/`Del` for an empty side. Blind to dup/inv by construction — useful as the contrast
 /// that isolates what the ladder's typing buys over naive position pairing.
 pub struct PositionWiseL2;
 
@@ -779,9 +781,15 @@ impl L2Typer for PositionWiseL2 {
         let ref_len = seg.ref_end - seg.ref_start;
         let alt_len = seg.res_end - seg.res_start;
         if ref_len != alt_len {
-            // Undefined position-wise; fall back to one spanning delins.
+            // Position pairing is undefined; retain pure-indel geometry in the fallback.
             return vec![Member {
-                kind: EditKind::Delins,
+                kind: if ref_len == 0 {
+                    EditKind::Ins
+                } else if alt_len == 0 {
+                    EditKind::Del
+                } else {
+                    EditKind::Delins
+                },
                 ref_start: seg.ref_start,
                 ref_end: seg.ref_end,
                 inserted: resulting[seg.res_start..seg.res_end].to_vec(),
@@ -843,6 +851,162 @@ impl L2Typer for LadderL2 {
 
 #[cfg(test)]
 mod axis_aware_tests {
+    #[test]
+    fn review_round5_delegated_axis_peel_uses_exact_inversion_bytes() {
+        use crate::partition::block_ctx::BlockCtx;
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let provenance = Provenance::none();
+        let arm = crate::partition::registry::arm("axis-peel/op-extract-v2/ledger-r5").unwrap();
+        for (resulting, inv) in [(b"CRT".as_slice(), false), (b"CYT", true)] {
+            let ctx = BlockCtx {
+                reference: b"ARG",
+                resulting,
+                frame: &frame,
+                molecule: Molecule::Dna,
+                provenance: &provenance,
+            };
+            let p = arm.partition(&ctx).unwrap();
+            assert_eq!(p.members.iter().any(|m| m.kind == EditKind::Inv), inv);
+            assert_eq!(RefApplier.apply(b"ARG", &p), Some(resulting.to_vec()));
+        }
+    }
+
+    #[test]
+    fn review_round5_clcs_inv_preserves_false_inversion_wall() {
+        for (resulting, count, inv) in [(b"CRT".as_slice(), 2, false), (b"CYT", 1, true)] {
+            let segments = ClcsInvL1.segment(b"ARG", resulting, Molecule::Dna, &Provenance::none());
+            assert_eq!(segments.len(), count, "{resulting:?}: {segments:?}");
+            let members: Vec<_> = segments
+                .iter()
+                .flat_map(|seg| {
+                    LadderL2.type_segment(seg, b"ARG", resulting, &FrameContext::NonCoding)
+                })
+                .collect();
+            assert_eq!(members.iter().any(|m| m.kind == EditKind::Inv), inv);
+        }
+    }
+    #[test]
+    fn review_round4_wall_preemption_uses_the_appliers_exact_dna_complement() {
+        for (reference, resulting, should_preempt) in [
+            (b"ARG".as_slice(), b"CRT".as_slice(), false),
+            (b"ARG", b"CYT", true),
+            (b"AAGCTA", b"TAGCTT", true),
+            (b"ac", b"gu", false),
+            (b"ac", b"GT", true),
+            (b"AXG", b"CXT", false),
+        ] {
+            assert_eq!(
+                whole_span_inversion(reference, resulting).is_some(),
+                should_preempt,
+                "{reference:?}->{resulting:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_round4_ladder_inversions_reconstruct_exact_iupac_payloads() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        use crate::partition::output::Partition;
+        for (reference, resulting, kind) in [
+            (b"ARG".as_slice(), b"CRT".as_slice(), EditKind::Delins),
+            (b"ARG", b"CYT", EditKind::Inv),
+            (b"ac", b"gu", EditKind::Delins),
+            (b"ac", b"GT", EditKind::Inv),
+            (b"AXG", b"CXT", EditKind::Delins),
+        ] {
+            let segment = Segment {
+                ref_start: 0,
+                ref_end: reference.len(),
+                res_start: 0,
+                res_end: resulting.len(),
+            };
+            let members =
+                LadderL2.type_segment(&segment, reference, resulting, &FrameContext::NonCoding);
+            assert_eq!(members[0].kind, kind, "{reference:?}->{resulting:?}");
+            assert_eq!(
+                RefApplier.apply(reference, &Partition { members }),
+                Some(resulting.to_vec())
+            );
+        }
+    }
+
+    #[test]
+    fn review_round4_placed_gap_is_lone_and_excludes_substitutions() {
+        let none = Provenance::none();
+        for (reference, resulting, expected) in [
+            (b"CGCGTTG".as_slice(), b"AACTTC".as_slice(), 3),
+            (b"ACG", b"TC", 2),
+            (b"CGCG", b"AAC", 1),
+            (b"TGCA", b"AAC", 1),
+        ] {
+            let out = axis_aware().segment(reference, resulting, Molecule::Dna, &none);
+            assert_eq!(out.len(), expected, "{reference:?}->{resulting:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn review_round4_placed_gap_excludes_a_genuine_substitution() {
+        let out = axis_aware().segment(b"ACG", b"TC", Molecule::Dna, &Provenance::none());
+        assert_eq!(tups(&out), vec![(0, 1, 0, 1), (2, 3, 2, 2)]);
+    }
+
+    #[test]
+    fn review_round4_always_one_control_types_pure_indels_by_geometry() {
+        for (reference, resulting, kind, rendered) in [
+            (
+                b"AT".as_slice(),
+                b"ACT".as_slice(),
+                EditKind::Ins,
+                "g.[1_2insC]",
+            ),
+            (b"ACG", b"AG", EditKind::Del, "g.[2del]"),
+            (b"AC", b"GT", EditKind::Delins, "g.[1_2delinsGT]"),
+        ] {
+            let seg = TrimOnlyL1
+                .segment(reference, resulting, Molecule::Dna, &Provenance::none())
+                .remove(0);
+            let members = AlwaysOneDelinsL2.type_segment(
+                &seg,
+                reference,
+                resulting,
+                &FrameContext::NonCoding,
+            );
+            assert_eq!(members[0].kind, kind, "{reference:?}->{resulting:?}");
+            let partition = crate::partition::output::Partition { members };
+            assert_eq!(
+                crate::normalize::merge::render_partition_via_adapter(&partition, reference),
+                Ok(rendered.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn review_round4_position_wise_types_pure_indels_by_geometry() {
+        for (reference, resulting, kind, rendered) in [
+            (
+                b"ACG".as_slice(),
+                b"AG".as_slice(),
+                EditKind::Del,
+                "g.[2del]",
+            ),
+            (b"AT", b"ACT", EditKind::Ins, "g.[1_2insC]"),
+            (b"AC", b"GTT", EditKind::Delins, "g.[1_2delinsGTT]"),
+        ] {
+            let seg = TrimOnlyL1
+                .segment(reference, resulting, Molecule::Dna, &Provenance::none())
+                .remove(0);
+            let members =
+                PositionWiseL2.type_segment(&seg, reference, resulting, &FrameContext::NonCoding);
+            assert_eq!(members[0].kind, kind, "{reference:?}->{resulting:?}");
+            let partition = crate::partition::output::Partition { members };
+            assert_eq!(
+                crate::normalize::merge::render_partition_via_adapter(&partition, reference),
+                Ok(rendered.to_string())
+            );
+        }
+    }
+
     #[test]
     fn review_placed_gap_controls_are_independent_of_the_base_embed_budget() {
         let segs = vec![
