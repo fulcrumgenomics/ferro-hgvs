@@ -19,7 +19,7 @@
 
 use crate::normalize::merge;
 use crate::partition::block_ctx::BlockCtx;
-use crate::partition::bridge::{cut_to_pieces, lift, pieces_to_cut};
+use crate::partition::bridge::{cut_to_pieces, lift_relabel, pieces_to_cut, preserve_only};
 use crate::partition::partitioner::PartitionError;
 use crate::partition::ruled::{Cut, Label, Run};
 
@@ -99,7 +99,7 @@ impl Seed {
 pub(crate) fn shrink_to_differences(cut: Cut, ctx: &BlockCtx) -> Cut {
     let mut pieces = cut_to_pieces(&cut);
     merge::shrink_pieces_to_differences(&mut pieces, ctx.reference);
-    lift(ctx, pieces).unwrap_or(cut)
+    lift_relabel(ctx, &cut, pieces, preserve_only).unwrap_or(cut)
 }
 
 #[cfg(test)]

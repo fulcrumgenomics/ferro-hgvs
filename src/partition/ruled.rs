@@ -43,11 +43,9 @@ pub enum Label {
 
 impl Label {
     /// The `EditKind` this label renders as. `Unlabelled` projects to `Delins`
-    /// **for the soundness check only** — round-trip and renderability read the
-    /// reference span and the inserted bytes, never the kind, so the placeholder
-    /// cannot change whether a cut validates. A real render never sees an
-    /// `Unlabelled` run: the engine reaches a normal form only when every run a
-    /// label rule can type has been typed.
+    /// **for the soundness check only**, splicing its span and payload verbatim.
+    /// Public conversion resolves unlabelled kinds separately while the
+    /// constructor still has the reference.
     fn to_edit_kind(self) -> EditKind {
         match self {
             Label::Unlabelled | Label::Delins => EditKind::Delins,
@@ -111,6 +109,9 @@ impl Run {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cut {
     runs: Vec<Run>,
+    codon_merges: Vec<Run>,
+    // Resolve public types while the constructor still has the reference.
+    public_kinds: Vec<EditKind>,
 }
 
 impl Cut {
@@ -123,15 +124,88 @@ impl Cut {
     /// insertion they concatenate to, so they are folded
     /// ([`fold::fold_coincident_insertions`]). This retires the shipping
     /// `merge_coincident_insertions` render-stage fold and the bridge's lift-refusal
-    /// seam for the ruled path. The fast path — no collision, which is every block
-    /// on the corpus — keeps the original labelled runs untouched, so a
-    /// non-colliding `Cut` is byte-identical to before this change.
-    pub fn new(ctx: &BlockCtx, runs: Vec<Run>) -> Result<Cut, PartitionError> {
-        let members: Vec<Member> = runs.iter().map(Run::to_member).collect();
+    /// seam for the ruled path. With no collision, already-ordered run geometry,
+    /// labels and locks are retained unchanged.
+    pub fn new(ctx: &BlockCtx, mut runs: Vec<Run>) -> Result<Cut, PartitionError> {
+        // Stable order keeps coincident insertion payloads in their input order.
+        runs.sort_by_key(|run| (run.ref_start, run.ref_end));
+        for run in &runs {
+            let span = ctx
+                .reference
+                .get(run.ref_start..run.ref_end)
+                .ok_or(PartitionError::Unsound)?;
+            let matches_label = match run.label {
+                Label::Inv => span
+                    .iter()
+                    .rev()
+                    .map(|base| crate::sequence::complement_base(*base))
+                    .collect::<Option<Vec<_>>>()
+                    .is_some_and(|alt| alt == run.alt),
+                Label::Identity => span == run.alt,
+                Label::Del => run.alt.is_empty(),
+                _ => true,
+            };
+            if !matches_label {
+                return Err(PartitionError::Unsound);
+            }
+            // Validate the kind that public conversion will expose, without
+            // changing the incoming label or lock.
+            let kind = if run.label == Label::Unlabelled {
+                crate::partition::bridge::public_kind(run, ctx.reference)
+            } else {
+                run.label.to_edit_kind()
+            };
+            let valid_geometry = match kind {
+                EditKind::Identity => true,
+                EditKind::Sub => {
+                    span.len() == 1
+                        && run.alt.len() == 1
+                        && Base::from_char(span[0] as char).is_some()
+                }
+                EditKind::Del => !span.is_empty(),
+                EditKind::Ins => span.is_empty() && !run.alt.is_empty(),
+                EditKind::Dup => {
+                    span.is_empty()
+                        && !run.alt.is_empty()
+                        && run
+                            .ref_start
+                            .checked_sub(run.alt.len())
+                            .and_then(|start| ctx.reference.get(start..run.ref_start))
+                            .is_some_and(|source| source.eq_ignore_ascii_case(&run.alt))
+                }
+                EditKind::Inv => span.len() > 1,
+                EditKind::Delins => !span.is_empty() && !run.alt.is_empty(),
+            };
+            let invalid_payload = matches!(
+                kind,
+                EditKind::Sub | EditKind::Ins | EditKind::Dup | EditKind::Delins
+            ) && run
+                .alt
+                .iter()
+                .any(|base| Base::from_char(*base as char).is_none());
+            if !valid_geometry || invalid_payload {
+                return Err(PartitionError::Unrenderable);
+            }
+        }
+        let validation_member = |run: &Run| {
+            let mut member = run.to_member();
+            // An inferred empty identity must not masquerade as insertion content
+            // and disappear into a coincident fold before its assertion is checked.
+            if run.label == Label::Unlabelled && run.ref_start == run.ref_end && run.alt.is_empty()
+            {
+                member.kind = EditKind::Identity;
+            }
+            member
+        };
+        let members: Vec<Member> = runs.iter().map(&validation_member).collect();
+        if !crate::partition::metrics::junction_identities_are_consistent(&members) {
+            return Err(PartitionError::Unrenderable);
+        }
         if !fold::has_coincident_collision(&members) {
             // `validate_sound` consumes and returns the partition; we keep our runs.
             validate_sound(ctx, Partition { members })?;
-            return Ok(Cut { runs });
+            validate_dup_sources(&runs, ctx.reference)?;
+            return Self::validated(ctx, runs);
         }
         // Collision path (never reached on the corpus): fold the coincident
         // insertions, then reconstruct labelled runs. A member that survived the
@@ -142,7 +216,7 @@ impl Cut {
         let folded_runs: Vec<Run> = folded
             .members
             .iter()
-            .map(|m| match runs.iter().find(|r| &r.to_member() == m) {
+            .map(|m| match runs.iter().find(|r| &validation_member(r) == m) {
                 Some(r) => r.clone(),
                 None => Run {
                     ref_start: m.ref_start,
@@ -154,18 +228,87 @@ impl Cut {
             })
             .collect();
         validate_sound(ctx, folded)?;
-        Ok(Cut { runs: folded_runs })
+        validate_dup_sources(&folded_runs, ctx.reference)?;
+        Self::validated(ctx, folded_runs)
+    }
+
+    /// Cache public kinds and check the resolved partition after coincident folding.
+    fn validated(ctx: &BlockCtx, runs: Vec<Run>) -> Result<Self, PartitionError> {
+        let public_kinds = runs
+            .iter()
+            .map(|run| {
+                if run.label == Label::Unlabelled {
+                    crate::partition::bridge::public_kind(run, ctx.reference)
+                } else {
+                    run.label.to_edit_kind()
+                }
+            })
+            .collect();
+        let cut = Self {
+            runs,
+            codon_merges: Vec::new(),
+            public_kinds,
+        };
+        if !crate::partition::metrics::is_renderable(&cut.to_partition()) {
+            return Err(PartitionError::Unrenderable);
+        }
+        Ok(cut)
+    }
+
+    /// Carry codon precedence only while the exact merged member survives this
+    /// transformation. Labels and locks are independent of this geometry record.
+    pub(crate) fn retain_codon_merges(mut self, incoming: &Cut) -> Self {
+        self.codon_merges = incoming
+            .codon_merges
+            .iter()
+            .filter(|prior| self.runs.iter().any(|run| same_geometry(prior, run)))
+            .cloned()
+            .collect();
+        self
+    }
+
+    /// Record only new geometry emitted by the actual frame/CDS-checked early
+    /// codon merge, without locking it against later duplication/inversion rules.
+    pub(crate) fn record_codon_merges(mut self, incoming: &Cut) -> Self {
+        self.codon_merges.extend(
+            self.runs
+                .iter()
+                .filter(|run| !incoming.runs.iter().any(|prior| same_geometry(prior, run)))
+                .cloned(),
+        );
+        self
+    }
+
+    /// Exact codon-merged members still present in this cut. Payload coalescence
+    /// may not absorb them; no other rule gains a new lock or precedence gate.
+    pub(crate) fn codon_merges(&self) -> &[Run] {
+        &self.codon_merges
     }
 
     pub fn runs(&self) -> &[Run] {
         &self.runs
     }
 
-    /// Project to the neutral [`Partition`] for rendering / metrics. Labels become
-    /// `EditKind`s; locks are dropped (they are a partition-stage concern only).
+    /// Project to the neutral [`Partition`] for rendering / metrics. Explicit labels
+    /// are preserved; unlabelled runs use the geometry-derived kinds cached at
+    /// construction. Locks are dropped (they are a partition-stage concern only).
     pub fn to_partition(&self) -> Partition {
         Partition {
-            members: self.runs.iter().map(Run::to_member).collect(),
+            members: self
+                .runs
+                .iter()
+                .zip(&self.public_kinds)
+                .map(|(run, &kind)| Member {
+                    kind,
+                    ref_start: run.ref_start,
+                    ref_end: run.ref_end,
+                    inserted: if matches!(kind, EditKind::Inv | EditKind::Identity) {
+                        Vec::new()
+                    } else {
+                        run.alt.clone()
+                    },
+                })
+                .collect(),
         }
     }
 
@@ -177,6 +320,32 @@ impl Cut {
         let unlocked = self.runs.iter().filter(|r| !r.locked).count();
         (unlocked, self.runs.len())
     }
+}
+
+/// A Dup's named source must clear its predecessor, after coincident runs fold.
+fn validate_dup_sources(runs: &[Run], reference: &[u8]) -> Result<(), PartitionError> {
+    for pair in runs.windows(2) {
+        let run = &pair[1];
+        let kind = if run.label == Label::Unlabelled {
+            crate::partition::bridge::public_kind(run, reference)
+        } else {
+            run.label.to_edit_kind()
+        };
+        if kind == EditKind::Dup
+            && !run
+                .ref_start
+                .checked_sub(run.alt.len())
+                .is_some_and(|start| start >= pair[0].ref_end)
+        {
+            return Err(PartitionError::Unrenderable);
+        }
+    }
+    Ok(())
+}
+
+/// Compare a member's span and payload independently of its subsequent typing.
+fn same_geometry(a: &Run, b: &Run) -> bool {
+    a.ref_start == b.ref_start && a.ref_end == b.ref_end && a.alt == b.alt
 }
 
 /// The three algebraic kinds of rule (design §4.2). A rule is exactly one.
@@ -386,6 +555,587 @@ mod tests {
     }
 
     #[test]
+    fn review_round6_followup_softmasked_explicit_dup_preserves_bytes_and_lock() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"aCGT", b"aACGT", &frame, &prov);
+        let run = Run {
+            ref_start: 1,
+            ref_end: 1,
+            alt: b"A".to_vec(),
+            label: Label::Dup,
+            locked: true,
+        };
+        let expected = Partition {
+            members: vec![Member {
+                kind: EditKind::Dup,
+                ref_start: 1,
+                ref_end: 1,
+                inserted: b"A".to_vec(),
+            }],
+        };
+        // Copy recognition ignores case; the splice retains the reference's case.
+        assert_eq!([b"a".as_slice(), b"A", b"CGT"].concat(), c.resulting);
+        assert_eq!(
+            RefApplier.apply(c.reference, &expected),
+            Some(b"aACGT".to_vec())
+        );
+        let cut = Cut::new(&c, vec![run.clone()]).unwrap();
+        assert_eq!(cut.runs(), &[run]);
+        assert_eq!(cut.to_partition(), expected);
+        validate_sound(&c, expected).unwrap();
+    }
+
+    #[test]
+    fn review_round6_followup_softmasked_inferred_dup_keeps_unlabelled_run() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"aCGT", b"aACGT", &frame, &prov);
+        let run = Run::unlabelled(1, 1, b"A".to_vec());
+        assert_eq!(
+            crate::partition::bridge::public_kind(&run, c.reference),
+            EditKind::Dup
+        );
+        let expected = Partition {
+            members: vec![Member {
+                kind: EditKind::Dup,
+                ref_start: 1,
+                ref_end: 1,
+                inserted: b"A".to_vec(),
+            }],
+        };
+        assert_eq!(
+            RefApplier.apply(c.reference, &expected),
+            Some(b"aACGT".to_vec())
+        );
+        let cut = Cut::new(&c, vec![run.clone()]).unwrap();
+        assert_eq!(cut.runs(), &[run]);
+        assert_eq!(cut.to_partition(), expected);
+        validate_sound(&c, expected).unwrap();
+    }
+
+    fn review_round6_followup_dup_source_case(label: Label, fold: bool, overlaps: bool) {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let resulting = match (overlaps, fold) {
+            (true, false) => b"ACTGTTT".as_slice(),
+            (true, true) => b"ACTGTTTAC",
+            (false, false) => b"CGTTGTTT",
+            (false, true) => b"CGTTGTTTAC",
+        };
+        let c = ctx(b"ACGTTT", resulting, &frame, &prov);
+        let deletion = Run {
+            ref_start: if overlaps { 2 } else { 0 },
+            ref_end: if overlaps { 4 } else { 1 },
+            alt: Vec::new(),
+            label: Label::Del,
+            locked: false,
+        };
+        let dup = Run {
+            ref_start: 5,
+            ref_end: 5,
+            alt: b"GTT".to_vec(),
+            label,
+            locked: label.locks(),
+        };
+        assert_eq!(
+            crate::partition::bridge::public_kind(&dup, c.reference),
+            EditKind::Dup
+        );
+        let mut runs = vec![deletion.clone(), dup.clone()];
+        if fold {
+            for alt in [b"A", b"C"] {
+                runs.push(Run {
+                    ref_start: 6,
+                    ref_end: 6,
+                    alt: alt.to_vec(),
+                    label: Label::Ins,
+                    locked: false,
+                });
+            }
+        }
+        // The splice is sound even if the named source [2,5) was consumed.
+        // The extra pair enters the fold path without absorbing the duplication.
+        let raw = Partition {
+            members: runs.iter().map(Run::to_member).collect(),
+        };
+        assert_eq!(
+            RefApplier.apply(c.reference, &raw),
+            Some(resulting.to_vec())
+        );
+        assert_eq!(fold::has_coincident_collision(&raw.members), fold);
+        if fold {
+            let folded = fold::fold_coincident_insertions(raw);
+            assert_eq!(
+                folded.members,
+                vec![
+                    deletion.to_member(),
+                    dup.to_member(),
+                    Member {
+                        kind: EditKind::Ins,
+                        ref_start: 6,
+                        ref_end: 6,
+                        inserted: b"AC".to_vec(),
+                    },
+                ]
+            );
+            assert_eq!(
+                RefApplier.apply(c.reference, &folded),
+                Some(resulting.to_vec())
+            );
+        }
+        if overlaps {
+            assert!(Cut::new(&c, runs).is_err(), "{label:?}, fold={fold}");
+        } else {
+            let cut = Cut::new(&c, runs).unwrap();
+            let mut expected_runs = vec![deletion.clone(), dup];
+            let mut expected = Partition {
+                members: vec![
+                    deletion.to_member(),
+                    Member {
+                        kind: EditKind::Dup,
+                        ref_start: 5,
+                        ref_end: 5,
+                        inserted: b"GTT".to_vec(),
+                    },
+                ],
+            };
+            if fold {
+                let folded = Run {
+                    ref_start: 6,
+                    ref_end: 6,
+                    alt: b"AC".to_vec(),
+                    label: Label::Ins,
+                    locked: false,
+                };
+                expected.members.push(folded.to_member());
+                expected_runs.push(folded);
+            }
+            assert_eq!(cut.runs(), expected_runs);
+            assert_eq!(cut.to_partition(), expected);
+            assert_eq!(
+                RefApplier.apply(c.reference, &expected),
+                Some(resulting.to_vec())
+            );
+            validate_sound(&c, expected).unwrap();
+        }
+    }
+
+    #[test]
+    fn review_round6_followup_inferred_dup_rejects_consumed_source() {
+        review_round6_followup_dup_source_case(Label::Unlabelled, false, true);
+    }
+
+    #[test]
+    fn review_round6_followup_inferred_dup_rejects_consumed_source_after_fold() {
+        review_round6_followup_dup_source_case(Label::Unlabelled, true, true);
+    }
+
+    #[test]
+    fn review_round6_followup_explicit_dup_consumed_source_controls() {
+        for fold in [false, true] {
+            review_round6_followup_dup_source_case(Label::Dup, fold, true);
+        }
+    }
+
+    #[test]
+    fn review_round6_followup_inferred_dup_disjoint_source_controls() {
+        for fold in [false, true] {
+            review_round6_followup_dup_source_case(Label::Unlabelled, fold, false);
+        }
+    }
+
+    #[test]
+    fn review_round6_followup_inferred_sub_rejects_unsupported_reference() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"XC", b"AC", &frame, &prov);
+        let run = Run::unlabelled(0, 1, b"A".to_vec());
+        assert_eq!(
+            crate::partition::bridge::public_kind(&run, c.reference),
+            EditKind::Sub
+        );
+        assert_eq!(
+            RefApplier.apply(
+                c.reference,
+                &Partition {
+                    members: vec![run.to_member()]
+                }
+            ),
+            Some(b"AC".to_vec())
+        );
+        assert!(Cut::new(&c, vec![run]).is_err());
+    }
+
+    #[test]
+    fn review_round6_followup_inferred_sub_rejects_unsupported_payload() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"AC", b"XC", &frame, &prov);
+        let run = Run::unlabelled(0, 1, b"X".to_vec());
+        assert_eq!(
+            crate::partition::bridge::public_kind(&run, c.reference),
+            EditKind::Sub
+        );
+        assert_eq!(
+            RefApplier.apply(
+                c.reference,
+                &Partition {
+                    members: vec![run.to_member()]
+                }
+            ),
+            Some(b"XC".to_vec())
+        );
+        assert!(Cut::new(&c, vec![run]).is_err());
+    }
+
+    #[test]
+    fn review_round6_followup_direct_constructor_alphabet_refusal_controls() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        for (reference, resulting, label, start, end, alt) in [
+            (
+                b"XC".as_slice(),
+                b"AC".as_slice(),
+                Label::Sub,
+                0,
+                1,
+                b"A".as_slice(),
+            ),
+            (b"AC", b"XC", Label::Sub, 0, 1, b"X"),
+            (b"AC", b"AXC", Label::Ins, 1, 1, b"X"),
+            // Source and payload match: refusal cannot be a copy mismatch.
+            (b"XC", b"XXC", Label::Dup, 1, 1, b"X"),
+            (b"AC", b"XXC", Label::Delins, 0, 1, b"XX"),
+        ] {
+            let c = ctx(reference, resulting, &frame, &prov);
+            let run = Run {
+                ref_start: start,
+                ref_end: end,
+                alt: alt.to_vec(),
+                label,
+                locked: label.locks(),
+            };
+            assert_eq!(
+                RefApplier.apply(
+                    reference,
+                    &Partition {
+                        members: vec![run.to_member()]
+                    }
+                ),
+                Some(resulting.to_vec())
+            );
+            assert!(
+                Cut::new(&c, vec![run]).is_err(),
+                "{label:?}: {reference:?} -> {resulting:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_round6_followup_iupac_constructor_controls_preserve_labels_and_locks() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        for (reference, resulting, label, start, end, alt, kind) in [
+            (
+                b"RC".as_slice(),
+                b"AC".as_slice(),
+                Label::Sub,
+                0,
+                1,
+                b"A".as_slice(),
+                EditKind::Sub,
+            ),
+            (b"AC", b"YC", Label::Sub, 0, 1, b"Y", EditKind::Sub),
+            (b"RC", b"AC", Label::Unlabelled, 0, 1, b"A", EditKind::Sub),
+            (b"AC", b"YC", Label::Unlabelled, 0, 1, b"Y", EditKind::Sub),
+            (b"AC", b"ARC", Label::Ins, 1, 1, b"R", EditKind::Ins),
+            (b"RC", b"RRC", Label::Dup, 1, 1, b"R", EditKind::Dup),
+            (b"AC", b"RNC", Label::Delins, 0, 1, b"RN", EditKind::Delins),
+        ] {
+            let c = ctx(reference, resulting, &frame, &prov);
+            let run = Run {
+                ref_start: start,
+                ref_end: end,
+                alt: alt.to_vec(),
+                label,
+                locked: label.locks(),
+            };
+            let expected = Partition {
+                members: vec![Member {
+                    kind,
+                    ref_start: start,
+                    ref_end: end,
+                    inserted: alt.to_vec(),
+                }],
+            };
+            assert_eq!(
+                RefApplier.apply(reference, &expected),
+                Some(resulting.to_vec())
+            );
+            let cut = Cut::new(&c, vec![run.clone()]).unwrap();
+            assert_eq!(cut.runs(), &[run]);
+            assert_eq!(cut.to_partition(), expected);
+            validate_sound(&c, expected).unwrap();
+        }
+    }
+
+    #[test]
+    fn review_round6_followup_junction_identity_shared_validity_rejects_changed_junction() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        for (kind, start, end, alt, resulting) in [
+            (EditKind::Ins, 2, 2, b"G".as_slice(), b"ACGGT".as_slice()),
+            (EditKind::Sub, 1, 2, b"T", b"ATGT"),
+            (EditKind::Sub, 2, 3, b"A", b"ACAT"),
+        ] {
+            let c = ctx(b"ACGT", resulting, &frame, &prov);
+            let mut members = vec![
+                Member {
+                    kind: EditKind::Identity,
+                    ref_start: 2,
+                    ref_end: 2,
+                    inserted: Vec::new(),
+                },
+                Member {
+                    kind,
+                    ref_start: start,
+                    ref_end: end,
+                    inserted: alt.to_vec(),
+                },
+            ];
+            members.sort_by_key(|m| (m.ref_start, m.ref_end));
+            let partition = Partition { members };
+            assert_eq!(
+                RefApplier.apply(c.reference, &partition),
+                Some(resulting.to_vec())
+            );
+            assert!(
+                validate_sound(&c, partition).is_err(),
+                "{kind:?} [{start},{end})"
+            );
+        }
+    }
+
+    fn review_round6_followup_junction_identity_constructor_case(label: Label) {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        for (edit_label, start, end, alt, resulting) in [
+            (Label::Ins, 2, 2, b"G".as_slice(), b"ACGGT".as_slice()),
+            (Label::Sub, 1, 2, b"T", b"ATGT"),
+            (Label::Sub, 2, 3, b"A", b"ACAT"),
+        ] {
+            let c = ctx(b"ACGT", resulting, &frame, &prov);
+            let identity = Run {
+                ref_start: 2,
+                ref_end: 2,
+                alt: Vec::new(),
+                label,
+                locked: false,
+            };
+            if label == Label::Unlabelled {
+                assert_eq!(
+                    crate::partition::bridge::public_kind(&identity, c.reference),
+                    EditKind::Identity
+                );
+            }
+            let edit = Run {
+                ref_start: start,
+                ref_end: end,
+                alt: alt.to_vec(),
+                label: edit_label,
+                locked: false,
+            };
+            let raw = Partition {
+                members: vec![identity.to_member(), edit.to_member()],
+            };
+            assert_eq!(
+                RefApplier.apply(c.reference, &raw),
+                Some(resulting.to_vec())
+            );
+            assert!(
+                Cut::new(&c, vec![identity, edit]).is_err(),
+                "{label:?}, {edit_label:?} [{start},{end})"
+            );
+        }
+    }
+
+    #[test]
+    fn review_round6_followup_explicit_junction_identity_rejects_changed_junction() {
+        review_round6_followup_junction_identity_constructor_case(Label::Identity);
+    }
+
+    #[test]
+    fn review_round6_followup_inferred_junction_identity_rejects_changed_junction() {
+        review_round6_followup_junction_identity_constructor_case(Label::Unlabelled);
+    }
+
+    #[test]
+    fn review_round6_followup_junction_identity_standalone_and_disjoint_controls() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        for label in [Label::Identity, Label::Unlabelled] {
+            for (outside, resulting) in [
+                (None, b"ACGT".as_slice()),
+                (Some((0, b"T".as_slice())), b"TCGT"),
+                (Some((3, b"A".as_slice())), b"ACGA"),
+            ] {
+                let c = ctx(b"ACGT", resulting, &frame, &prov);
+                let mut runs = vec![Run {
+                    ref_start: 2,
+                    ref_end: 2,
+                    alt: Vec::new(),
+                    label,
+                    locked: false,
+                }];
+                let mut expected = Partition {
+                    members: vec![Member {
+                        kind: EditKind::Identity,
+                        ref_start: 2,
+                        ref_end: 2,
+                        inserted: Vec::new(),
+                    }],
+                };
+                if let Some((start, alt)) = outside {
+                    let sub = Run {
+                        ref_start: start,
+                        ref_end: start + 1,
+                        alt: alt.to_vec(),
+                        label: Label::Sub,
+                        locked: false,
+                    };
+                    expected.members.push(sub.to_member());
+                    runs.push(sub);
+                }
+                runs.sort_by_key(|r| (r.ref_start, r.ref_end));
+                expected.members.sort_by_key(|m| (m.ref_start, m.ref_end));
+                assert_eq!(
+                    RefApplier.apply(c.reference, &expected),
+                    Some(resulting.to_vec())
+                );
+                assert_eq!(validate_sound(&c, expected.clone()).unwrap(), expected);
+                let cut = Cut::new(&c, runs.clone()).unwrap();
+                assert_eq!(cut.runs(), runs);
+                assert_eq!(cut.to_partition(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn review_round6_cut_rejects_unrenderable_explicit_labels_but_keeps_valid_labels() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        for (label, start, end, alt, resulting) in [
+            (Label::Sub, 1, 3, b"AC".as_slice(), b"AACT".as_slice()),
+            (Label::Sub, 1, 2, b"AA", b"AAAGT"),
+            (Label::Sub, 1, 1, b"T", b"ATCGT"),
+            (Label::Del, 1, 1, b"", b"ACGT"),
+            (Label::Ins, 1, 2, b"T", b"ATGT"),
+            (Label::Ins, 1, 1, b"", b"ACGT"),
+            (Label::Dup, 1, 1, b"G", b"AGCGT"),
+            (Label::Dup, 1, 1, b"AC", b"AACCGT"),
+            (Label::Dup, 1, 2, b"C", b"ACGT"),
+            (Label::Dup, 1, 1, b"", b"ACGT"),
+            (Label::Inv, 0, 1, b"T", b"TCGT"),
+            (Label::Delins, 1, 1, b"T", b"ATCGT"),
+            (Label::Delins, 1, 2, b"", b"AGT"),
+        ] {
+            let c = ctx(b"ACGT", resulting, &frame, &prov);
+            let run = Run {
+                ref_start: start,
+                ref_end: end,
+                alt: alt.to_vec(),
+                label,
+                locked: label.locks(),
+            };
+            // All witnesses splice to the requested bytes; refusal must be for
+            // the explicit label, not a mismatched resulting sequence.
+            assert_eq!(
+                RefApplier.apply(
+                    c.reference,
+                    &Partition {
+                        members: vec![run.to_member()],
+                    }
+                ),
+                Some(resulting.to_vec())
+            );
+            // Geometry errors have no established Unsound/Unrenderable split;
+            // this test requires refusal without selecting a new error contract.
+            assert!(
+                Cut::new(&c, vec![run]).is_err(),
+                "{label:?} [{start},{end}) {alt:?}"
+            );
+        }
+        for (label, start, end, alt, resulting, kind) in [
+            (
+                Label::Sub,
+                1,
+                2,
+                b"T".as_slice(),
+                b"ATGT".as_slice(),
+                EditKind::Sub,
+            ),
+            (Label::Del, 1, 2, b"", b"AGT", EditKind::Del),
+            (Label::Ins, 1, 1, b"T", b"ATCGT", EditKind::Ins),
+            (Label::Dup, 1, 1, b"A", b"AACGT", EditKind::Dup),
+            (Label::Inv, 0, 2, b"GT", b"GTGT", EditKind::Inv),
+            (Label::Delins, 1, 3, b"TTT", b"ATTTT", EditKind::Delins),
+            (Label::Identity, 1, 3, b"CG", b"ACGT", EditKind::Identity),
+            (Label::Identity, 2, 2, b"", b"ACGT", EditKind::Identity),
+            (Label::Unlabelled, 1, 2, b"T", b"ATGT", EditKind::Sub),
+            (Label::Unlabelled, 1, 2, b"", b"AGT", EditKind::Del),
+            (Label::Unlabelled, 1, 1, b"T", b"ATCGT", EditKind::Ins),
+            (Label::Unlabelled, 1, 1, b"A", b"AACGT", EditKind::Dup),
+            (Label::Unlabelled, 0, 2, b"GT", b"GTGT", EditKind::Inv),
+            (Label::Unlabelled, 1, 3, b"TTT", b"ATTTT", EditKind::Delins),
+        ] {
+            let c = ctx(b"ACGT", resulting, &frame, &prov);
+            let run = Run {
+                ref_start: start,
+                ref_end: end,
+                alt: alt.to_vec(),
+                label,
+                locked: label.locks(),
+            };
+            let cut = Cut::new(&c, vec![run.clone()]).unwrap();
+            assert_eq!(cut.runs(), &[run]);
+            let expected = Partition {
+                members: vec![Member {
+                    kind,
+                    ref_start: start,
+                    ref_end: end,
+                    inserted: if matches!(kind, EditKind::Inv | EditKind::Identity) {
+                        Vec::new()
+                    } else {
+                        alt.to_vec()
+                    },
+                }],
+            };
+            assert_eq!(cut.to_partition(), expected);
+            assert_eq!(
+                RefApplier.apply(c.reference, &expected),
+                Some(resulting.to_vec())
+            );
+            #[cfg(feature = "dev")]
+            assert!(
+                crate::normalize::merge::render_partition_via_adapter(&expected, c.reference)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
     fn review_round6_strict_progress_recut_reaches_normal_form_beyond_seed_cap() {
         use crate::partition::metrics::SequenceApplier;
         const COPIES: usize = 400;
@@ -551,6 +1301,117 @@ mod tests {
         );
     }
 
+    #[test]
+    fn review_round5_cut_rejects_label_payload_disagreement() {
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        for (label, resulting, bad, good) in [
+            (
+                Label::Inv,
+                b"GT".as_slice(),
+                b"AA".as_slice(),
+                b"GT".as_slice(),
+            ),
+            (Label::Identity, b"AC", b"AA", b"AC"),
+            (Label::Del, b"", b"AA", b""),
+        ] {
+            let c = ctx(b"AC", resulting, &frame, &prov);
+            let run = |alt: &[u8]| Run {
+                ref_start: 0,
+                ref_end: 2,
+                alt: alt.to_vec(),
+                label,
+                locked: label.locks(),
+            };
+            assert!(Cut::new(&c, vec![run(bad)]).is_err(), "{label:?}");
+            let cut = Cut::new(&c, vec![run(good)]).unwrap();
+            assert_eq!(crate::partition::bridge::cut_to_pieces(&cut)[0].alt, good);
+        }
+    }
+
+    #[test]
+    fn review_round5_cut_orders_runs_and_keeps_coincident_payload_order() {
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"ACGT", b"TCTT", &frame, &prov);
+        let cut = Cut::new(
+            &c,
+            vec![
+                Run::unlabelled(2, 3, b"T".to_vec()),
+                Run::unlabelled(0, 1, b"T".to_vec()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cut.runs().iter().map(|r| r.ref_start).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        let c = ctx(b"ACGT", b"ATTCGTG", &frame, &prov);
+        let cut = Cut::new(
+            &c,
+            vec![
+                Run::unlabelled(4, 4, b"G".to_vec()),
+                Run::unlabelled(1, 1, b"T".to_vec()),
+                Run::unlabelled(1, 1, b"T".to_vec()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cut.runs()[0].alt, b"TT");
+        let c = ctx(b"AC", b"ATGC", &frame, &prov);
+        let cut = Cut::new(
+            &c,
+            vec![
+                Run::unlabelled(1, 1, b"T".to_vec()),
+                Run::unlabelled(1, 1, b"G".to_vec()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cut.runs()[0].alt, b"TG");
+    }
+
+    #[test]
+    fn review_round5_public_partition_types_unlabelled_runs() {
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        for (reference, resulting, start, end, alt, kind) in [
+            (
+                b"AC".as_slice(),
+                b"AT".as_slice(),
+                1,
+                2,
+                b"T".as_slice(),
+                EditKind::Sub,
+            ),
+            (b"AC", b"A", 1, 2, b"", EditKind::Del),
+            (b"AC", b"ATC", 1, 1, b"T", EditKind::Ins),
+            (b"AC", b"ACC", 2, 2, b"C", EditKind::Dup),
+            (b"AC", b"GT", 0, 2, b"GT", EditKind::Inv),
+            (b"AC", b"TTT", 0, 2, b"TTT", EditKind::Delins),
+        ] {
+            let c = ctx(reference, resulting, &frame, &prov);
+            let cut = Cut::new(&c, vec![Run::unlabelled(start, end, alt.to_vec())]).unwrap();
+            let partition = cut.to_partition();
+            assert_eq!(
+                partition.members[0].kind, kind,
+                "{reference:?}->{resulting:?}"
+            );
+            validate_sound(&c, partition).unwrap();
+        }
+        let c = ctx(b"AC", b"GT", &frame, &prov);
+        let cut = Cut::new(
+            &c,
+            vec![Run {
+                ref_start: 0,
+                ref_end: 2,
+                alt: b"GT".to_vec(),
+                label: Label::Delins,
+                locked: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(cut.to_partition().members[0].kind, EditKind::Delins);
+    }
+
     // A trivial `Label` rule: type a lone `A->` (net deletion of one base) run as `Del`.
     // Exists only to exercise the engine end to end; the real rules land in §10 step 1.
     struct LabelLoneDel;
@@ -583,7 +1444,7 @@ mod tests {
             // for Del/Sub/etc. are applied once by the engine per run and are not
             // counted as rewrites (design §4.5). We lock to keep the test's Phi honest.
             r.locked = true;
-            Some(Cut { runs })
+            Some(Cut::new(_ctx, runs).expect("the test label preserves geometry"))
         }
     }
 

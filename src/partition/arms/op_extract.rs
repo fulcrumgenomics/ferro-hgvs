@@ -64,41 +64,24 @@ use crate::partition::output::{EditKind, Member, Segment};
 const MAX_BLOCK: usize = 1024;
 const MAX_DEPTH: usize = 64;
 
-fn revcomp(b: &[u8]) -> Vec<u8> {
+fn revcomp(b: &[u8]) -> Option<Vec<u8>> {
     b.iter()
         .rev()
-        .map(|c| match c {
-            b'A' => b'T',
-            b'T' => b'A',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'a' => b'u',
-            b'u' => b'a',
-            b'c' => b'g',
-            b'g' => b'c',
-            other => *other,
-        })
+        .map(|base| crate::sequence::complement_base(*base))
         .collect()
 }
 
-/// Watson-Crick complement of a single base (DNA + RNA), identity otherwise.
-fn comp(b: u8) -> u8 {
-    match b {
-        b'A' => b'T',
-        b'T' => b'A',
-        b'C' => b'G',
-        b'G' => b'C',
-        b'a' => b'u',
-        b'u' => b'a',
-        b'c' => b'g',
-        b'g' => b'c',
-        other => other,
-    }
+/// The applier's fallible DNA complement, with exact alternate-byte matching.
+fn comp(b: u8) -> Option<u8> {
+    crate::sequence::complement_base(b)
 }
 
-/// Longest common substring of `r` and `a` as `(r_off, a_off, len)`, deterministic
-/// (first maximal in scan order), `None` if nothing matches.
-fn lcs_substring(r: &[u8], a: &[u8]) -> Option<(usize, usize, usize)> {
+/// Find the first longest run under a per-column match predicate.
+fn lcs_substring_by<F: Fn(u8, u8) -> bool>(
+    r: &[u8],
+    a: &[u8],
+    matches: F,
+) -> Option<(usize, usize, usize)> {
     if r.is_empty() || a.is_empty() {
         return None;
     }
@@ -108,7 +91,7 @@ fn lcs_substring(r: &[u8], a: &[u8]) -> Option<(usize, usize, usize)> {
     for i in 1..=r.len() {
         cur[0] = 0;
         for j in 1..=a.len() {
-            cur[j] = if r[i - 1] == a[j - 1] {
+            cur[j] = if matches(r[i - 1], a[j - 1]) {
                 prev[j - 1] + 1
             } else {
                 0
@@ -403,7 +386,7 @@ fn type_run(reference: &[u8], rs: usize, re: usize, alt: &[u8], out: &mut Vec<Me
         });
         return;
     }
-    if alt.len() == span && span >= 2 && *alt == *revcomp(&reference[rs..re]) {
+    if alt.len() == span && span >= 2 && revcomp(&reference[rs..re]).is_some_and(|rc| alt == rc) {
         out.push(Member {
             kind: EditKind::Inv,
             ref_start: rs,
@@ -502,7 +485,7 @@ impl OperatorExtractL2 {
         }
 
         // 0. Whole-span inversion.
-        if r_len >= 2 && r_len == a_len && *a == *revcomp(r) {
+        if r_len >= 2 && r_len == a_len && revcomp(r).is_some_and(|rc| a == rc) {
             out.push(Member {
                 kind: EditKind::Inv,
                 ref_start: rs,
@@ -527,16 +510,16 @@ impl OperatorExtractL2 {
         //    (`whole-span-reverse-complement-types-as-inv` supplies rule 0's
         //    unconditional whole-span case; here we adjudicate a SUB-span inversion.)
         if allow_inv && r_len >= 2 {
-            // Minor 6: allocate the revcomp only on the inv-anchor path, not for
-            // every no-inv alternative decomposition.
-            let rc = revcomp(r);
+            // Unknown bytes block only their own DP columns, not modeled anchors
+            // elsewhere. Retain the original reverse-reference scan and tie order.
+            let reversed: Vec<_> = r.iter().rev().copied().collect();
             // Minor 2 (NOTE, not fixed): only the SINGLE longest revcomp run is tried as
             // the inv anchor. If it fails the flank guard or the majority-identity veto,
             // a shorter genuine revcomp run with a clean flank is never considered. This
             // is rare (the longest run is almost always the real inversion when there is
             // one), and a multi-run search is a behaviour change that needs its own
             // measurement, so it is documented rather than done here.
-            if let Some((x, u, n)) = lcs_substring(&rc, a) {
+            if let Some((x, u, n)) = lcs_substring_by(&reversed, a, |r, a| comp(r) == Some(a)) {
                 if n >= self.inv_min {
                     // revcomp(r)[x..x+n] == a[u..u+n]; ref span [r_len-x-n, r_len-x].
                     let mut ref_lo = rs + (r_len - x - n);
@@ -549,7 +532,7 @@ impl OperatorExtractL2 {
                     while ref_lo > rs0
                         && res_hi < se0
                         && (ref_lo > rs || res_hi < se)
-                        && resulting[res_hi] == comp(reference[ref_lo - 1])
+                        && Some(resulting[res_hi]) == comp(reference[ref_lo - 1])
                     {
                         ref_lo -= 1;
                         res_hi += 1;
@@ -557,7 +540,7 @@ impl OperatorExtractL2 {
                     while ref_hi < re0
                         && res_lo > ss0
                         && (ref_hi < re || res_lo > ss)
-                        && resulting[res_lo - 1] == comp(reference[ref_hi])
+                        && Some(resulting[res_lo - 1]) == comp(reference[ref_hi])
                     {
                         ref_hi += 1;
                         res_lo -= 1;
@@ -990,6 +973,169 @@ impl L2Typer for OperatorExtractL2 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn review_round6_floored_suffix_copy_has_a_renderable_kind_and_slot() {
+        use crate::normalize::merge::{render_member_via_adapter, render_partition_via_adapter};
+        use crate::partition::block_ctx::{BlockCtx, Molecule, Provenance};
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        use crate::partition::output::Partition;
+
+        let frame = FrameContext::NonCoding;
+        let provenance = Provenance::none();
+        let arm = crate::partition::registry::arm("trim-only/op-extract-v2/ledger-r5").unwrap();
+        let ctx = BlockCtx {
+            reference: b"ACG",
+            resulting: b"TTTCGCG",
+            frame: &frame,
+            molecule: Molecule::Dna,
+            provenance: &provenance,
+        };
+        let partition = arm.partition(&ctx).unwrap();
+        assert_eq!(
+            RefApplier.apply(ctx.reference, &partition),
+            Some(b"TTTCGCG".to_vec())
+        );
+        for member in &partition.members {
+            if member.kind == EditKind::Dup {
+                assert_eq!(member.ref_start, member.ref_end);
+                let source_start = member
+                    .ref_start
+                    .checked_sub(member.inserted.len())
+                    .expect("a Dup source must fit before its insertion slot");
+                assert_eq!(
+                    &ctx.reference[source_start..member.ref_start],
+                    member.inserted
+                );
+            }
+            assert!(
+                render_member_via_adapter(member, ctx.reference).is_ok(),
+                "{member:?}"
+            );
+        }
+        // No new partition preference: both repairs named in the finding are
+        // representable. Pin their exact geometry/rendering independently, without
+        // requiring the arm to select one rather than the other.
+        for (kind, slot, text) in [
+            (EditKind::Ins, 1, "g.[1delinsTTT;1_2insCG]"),
+            (EditKind::Dup, 3, "g.[1delinsTTT;2_3dup]"),
+        ] {
+            let legal = Partition {
+                members: vec![
+                    Member {
+                        kind: EditKind::Delins,
+                        ref_start: 0,
+                        ref_end: 1,
+                        inserted: b"TTT".to_vec(),
+                    },
+                    Member {
+                        kind,
+                        ref_start: slot,
+                        ref_end: slot,
+                        inserted: b"CG".to_vec(),
+                    },
+                ],
+            };
+            assert_eq!(
+                RefApplier.apply(ctx.reference, &legal),
+                Some(b"TTTCGCG".to_vec())
+            );
+            assert_eq!(
+                render_partition_via_adapter(&legal, ctx.reference),
+                Ok(text.into())
+            );
+        }
+        assert!(
+            render_partition_via_adapter(&partition, ctx.reference).is_ok(),
+            "{partition:?}"
+        );
+
+        // A genuine copy still produces a valid Dup at its source's
+        // 3' boundary, rather than demoting every copied flank to Ins.
+        let ctx = BlockCtx {
+            resulting: b"ACGCG",
+            ..ctx
+        };
+        let expected = Partition {
+            members: vec![Member {
+                kind: EditKind::Dup,
+                ref_start: 3,
+                ref_end: 3,
+                inserted: b"CG".to_vec(),
+            }],
+        };
+        assert_eq!(arm.partition(&ctx), Ok(expected.clone()));
+        assert_eq!(
+            RefApplier.apply(ctx.reference, &expected),
+            Some(b"ACGCG".to_vec())
+        );
+        assert_eq!(
+            render_partition_via_adapter(&expected, ctx.reference),
+            Ok("g.[2_3dup]".into())
+        );
+    }
+
+    #[test]
+    fn review_round5_inversion_anchor_ties_keep_reverse_reference_scan_order() {
+        for (reference, resulting, expected) in [
+            (b"ACAC".as_slice(), b"GT".as_slice(), (2, 0, 2)),
+            (b"AC", b"GTGT", (0, 0, 2)),
+        ] {
+            let reversed: Vec<_> = reference.iter().rev().copied().collect();
+            let actual = lcs_substring_by(&reversed, resulting, |r, a| comp(r) == Some(a))
+                .map(|(x, a, n)| (reference.len() - x - n, a, n));
+            assert_eq!(actual, Some(expected));
+        }
+    }
+
+    #[test]
+    fn review_round5_unknown_deleted_neighbor_preserves_modeled_anchor() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        use crate::partition::output::Partition;
+        for deleted in [b"TTT".as_slice(), b"XXX"] {
+            let reference = [b"ACGTACGTAC".as_slice(), deleted, b"AACCGGTTCAGCATGCATGC"].concat();
+            let resulting = b"ACGTACGTACTGAACCGGTTGCATGCATGC";
+            let expected = Partition {
+                members: vec![
+                    Member {
+                        kind: EditKind::Del,
+                        ref_start: 10,
+                        ref_end: 13,
+                        inserted: Vec::new(),
+                    },
+                    Member {
+                        kind: EditKind::Inv,
+                        ref_start: 13,
+                        ref_end: 23,
+                        inserted: Vec::new(),
+                    },
+                ],
+            };
+            assert_eq!(
+                RefApplier.apply(&reference, &expected),
+                Some(resulting.to_vec())
+            );
+            let segment = Segment {
+                ref_start: 0,
+                ref_end: reference.len(),
+                res_start: 0,
+                res_end: resulting.len(),
+            };
+            let actual = Partition {
+                members: OperatorExtractL2::v2(4, 2, "probe").type_segment(
+                    &segment,
+                    &reference,
+                    resulting,
+                    &FrameContext::NonCoding,
+                ),
+            };
+            assert_eq!(
+                RefApplier.apply(&reference, &actual),
+                Some(resulting.to_vec())
+            );
+            assert_eq!(actual, expected, "deleted={deleted:?}");
+        }
+    }
+
     /// Run the typer over a whole block and return its members.
     fn members_of(t: &OperatorExtractL2, r: &[u8], a: &[u8]) -> Vec<Member> {
         let mut out = Vec::new();
@@ -1009,7 +1155,7 @@ mod tests {
             match m.kind {
                 EditKind::Identity => out.extend_from_slice(&reference[m.ref_start..m.ref_end]),
                 EditKind::Del => {}
-                EditKind::Inv => out.extend(revcomp(&reference[m.ref_start..m.ref_end])),
+                EditKind::Inv => out.extend(revcomp(&reference[m.ref_start..m.ref_end]).unwrap()),
                 _ => out.extend_from_slice(&m.inserted),
             }
             cursor = m.ref_end;

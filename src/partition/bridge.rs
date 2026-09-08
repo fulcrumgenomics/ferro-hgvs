@@ -60,6 +60,11 @@ pub(crate) fn cut_to_pieces(cut: &Cut) -> Vec<Piece> {
         .collect()
 }
 
+/// Infer an unlabelled run's public kind with the production geometry recognizers.
+pub(crate) fn public_kind(run: &Run, reference: &[u8]) -> crate::partition::output::EditKind {
+    merge::replacement_kind(run.ref_start, run.ref_end, &run.alt, reference)
+}
+
 /// Lift a `Vec<Piece>` a legacy pass produced back to a validated [`Cut`].
 ///
 /// Every piece becomes an [`Run::unlabelled`] run — so the returned cut is entirely
@@ -92,6 +97,7 @@ thread_local! {
 /// `ctx.resulting`) still refuses here, is counted, and the driver declines the
 /// block (`Err(Unrenderable)`) so the wiring falls back to the shipping chain —
 /// byte-identical by construction. Measured `0` over the corpus either way.
+#[cfg(test)]
 pub(crate) fn lift(ctx: &BlockCtx, pieces: Vec<Piece>) -> Option<Cut> {
     match pieces_to_cut(ctx, pieces) {
         Ok(cut) => Some(cut),
@@ -210,7 +216,7 @@ fn lift_typed(
             })
             .collect();
     match Cut::new(ctx, runs) {
-        Ok(cut) => Some(cut),
+        Ok(cut) => Some(cut.retain_codon_merges(incoming)),
         Err(_) => {
             LIFT_REFUSALS.with(|c| c.set(c.get() + 1));
             None
@@ -274,33 +280,42 @@ fn absorbed_a_lock(incoming: &Cut, pieces: &[Piece]) -> bool {
 pub(crate) fn shift(cut: Cut, ctx: &BlockCtx, direction: ShuffleDirection) -> Cut {
     let mut pieces = cut_to_pieces(&cut);
     merge::shift_pieces(&mut pieces, ctx.reference, direction);
-    lift(ctx, pieces).unwrap_or(cut)
+    lift_relabel(ctx, &cut, pieces, preserve_only).unwrap_or(cut)
 }
 
 /// Place every run in `direction` — the final, per-run 3'/5' placement (design
 /// §4.7's step-7 placement) — **preserving each run's label and lock**.
 ///
-/// Unlike [`shift`], which drops labels through the label-blind `Piece` bridge,
-/// this re-attaches them by index: [`merge::shift_pieces`] moves each run within
-/// its own walls without changing the run count, the run order, or any payload, so
-/// the *i*-th placed piece is the *i*-th input run with its coordinates moved. Two
+/// Unlike [`shift`], which retains labels only on identical geometry,
+/// this re-attaches them by index: [`merge::shift_pieces_with_dups`] moves each run within
+/// its own walls without changing the run count or order. Ordinary insertion
+/// payloads may rotate to preserve the splice; the *i*-th placed piece still
+/// corresponds to the *i*-th input run. Two
 /// properties follow, and they are what let step 7 retire the direction mirror:
 /// placement is **label-preserving** (a locked `Inv`/`Dup` stays locked and typed
 /// through it) and **member-count-preserving** (a placement can never change how
 /// many members there are). So the 5' arm is the 3' partition re-placed 5', and the
 /// #1542 direction-symmetry of the member count holds by construction rather than
 /// by mirroring.
-pub(crate) fn place_only(cut: Cut, ctx: &BlockCtx, direction: ShuffleDirection) -> Cut {
+pub(crate) fn place_only(
+    cut: Cut,
+    ctx: &BlockCtx,
+    direction: ShuffleDirection,
+) -> Result<Cut, PartitionError> {
     let input_runs = cut.runs().to_vec();
     let labels: Vec<_> = input_runs.iter().map(|r| (r.label, r.locked)).collect();
     let mut pieces = cut_to_pieces(&cut);
-    merge::shift_pieces(&mut pieces, ctx.reference, direction);
+    let duplications: Vec<_> = input_runs
+        .iter()
+        .map(|run| run.label == Label::Dup)
+        .collect();
+    merge::shift_pieces_with_dups(&mut pieces, ctx.reference, direction, &duplications);
     debug_assert_eq!(
         pieces.len(),
         labels.len(),
         "a placement shift never changes the run count",
     );
-    let mut runs: Vec<Run> = pieces
+    let runs: Vec<Run> = pieces
         .into_iter()
         .zip(labels)
         .map(|(p, (label, locked))| Run {
@@ -311,72 +326,7 @@ pub(crate) fn place_only(cut: Cut, ctx: &BlockCtx, direction: ShuffleDirection) 
             locked,
         })
         .collect();
-    // F2b (#1542): a `Dup` is placed by WHOLE UNITS, not the base-by-base insertion
-    // shuffle `shift_pieces` applied. `shift_pieces` treats a dup as a generic
-    // insertion and can roll it mid-tract, off any valid dup slot, so it renders as
-    // a plain `ins` — which the downstream `merge_consecutive_edits` then folds into
-    // a `delins`, changing the MEMBER COUNT with direction (`5' g.[21del;24delinsAAC]`
-    // vs `3' g.[21del;24G>A;25_26dup]`). A dup must stay a dup: re-place it from its
-    // canonical (3'-most, the input) insertion interbase — 3' keeps that slot; a
-    // LONE dup (no member abutting its 3' side) walks 5' to the 5'-most copy of the
-    // unit in the reference tandem tract. The payload is the reference unit verbatim
-    // (unit steps never rotate it), so the resulting sequence, the label and the
-    // count are all preserved by construction;
-    // `separation-is-a-property-of-the-spelling-not-of-the-variant` requires exactly
-    // this direction-independence of the count.
-    //
-    // A dup that was PEELED beside a change (`peel_tandem_dup_beside_change`, #2175)
-    // is a different case: the peel's descending scan places it 3'-most, ABUTTING the
-    // change, and takes no direction — the peeled shape is direction-independent
-    // (`issue_2175_dup_abutting_change`, `fragmentation_corpus`). Walking such a dup
-    // 5' would detach it from the change and give the 5' arm a different member
-    // spelling than the 3' arm. So a dup that abuts a 3' sibling (a following run
-    // starting at the dup's interbase) is frozen at its 3'-most slot; only a lone dup
-    // shuffles.
-    // F2b sibling clamp: track the highest reference offset a preceding run has
-    // claimed, exactly as the render seam's `dup_source_overlaps_prior_piece`
-    // does (`previous_ref_end`), so the 5' whole-unit walk below cannot step a
-    // dup onto a source a sibling overwrote. `runs` is ascending and
-    // non-overlapping (a placement preserves both), so this reassigned-each-run
-    // value is the running maximum the renderer sees.
-    let mut previous_ref_end = 0usize;
-    for i in 0..runs.len() {
-        if matches!(runs[i].label, Label::Dup) {
-            let input = &input_runs[i];
-            let k = input.alt.len();
-            let mut p = input.ref_start; // == ref_end: a dup is a zero-width insertion
-            debug_assert_eq!(input.ref_start, input.ref_end, "a Dup run is zero-width");
-            // A dup peeled beside a change abuts a following run that starts at the
-            // dup's interbase; such a dup is frozen at its 3'-most slot (see above).
-            let abuts_three_prime_sibling = input_runs
-                .get(i + 1)
-                .is_some_and(|next| next.ref_start == input.ref_start);
-            if k > 0 && direction == ShuffleDirection::FivePrime && !abuts_three_prime_sibling {
-                // Step 5' by whole units while another copy of the unit sits just
-                // before the current source `[p-k, p)` AND the stepped-to source
-                // `[p-2k, p-k)` does not reach into a sibling run's territory
-                // (`previous_ref_end`). Without the clamp the dup can walk onto a
-                // source a preceding edit overwrote, which the render seam then
-                // refuses (`dup_source_overlaps_prior_piece`) and falls back to
-                // the per-member pipeline — the s02 5' F2b defect. The 3'-most
-                // input slot is sound by construction, and stepping 5' only
-                // lowers `p`, so the clamp keeps every placed dup renderable.
-                while p >= 2 * k
-                    && ctx.reference[p - 2 * k..p - k] == input.alt[..]
-                    && p - 2 * k >= previous_ref_end
-                {
-                    p -= k;
-                }
-            }
-            runs[i].ref_start = p;
-            runs[i].ref_end = p;
-            runs[i].alt = input.alt.clone();
-        }
-        previous_ref_end = runs[i].ref_end;
-    }
-    // A placement preserves the splice, so lifting back cannot fail; the fallback
-    // to the input is belt-and-braces and never a silent change of geometry.
-    Cut::new(ctx, runs).unwrap_or(cut)
+    Cut::new(ctx, runs).map(|next| next.retain_codon_merges(&cut))
 }
 
 #[cfg(test)]
@@ -401,6 +351,384 @@ mod tests {
     }
 
     #[test]
+    fn review_round6_followup_three_prime_placement_reaches_fixed_point_in_one_call() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        use crate::partition::output::{EditKind, Member, Partition};
+        use crate::partition::partitioner::validate_sound;
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"CAAAAG", b"CATAAAAAG", &frame, &prov);
+        let runs = vec![
+            Run {
+                ref_start: 1,
+                ref_end: 1,
+                alt: b"AT".to_vec(),
+                label: Label::Ins,
+                locked: false,
+            },
+            Run {
+                ref_start: 2,
+                ref_end: 2,
+                alt: b"A".to_vec(),
+                label: Label::Ins,
+                locked: false,
+            },
+        ];
+        let expected_runs = vec![
+            Run {
+                ref_start: 2,
+                ref_end: 2,
+                alt: b"TA".to_vec(),
+                label: Label::Ins,
+                locked: false,
+            },
+            Run {
+                ref_start: 5,
+                ref_end: 5,
+                alt: b"A".to_vec(),
+                label: Label::Ins,
+                locked: false,
+            },
+        ];
+        let expected = Partition {
+            members: vec![
+                Member {
+                    kind: EditKind::Ins,
+                    ref_start: 2,
+                    ref_end: 2,
+                    inserted: b"TA".to_vec(),
+                },
+                Member {
+                    kind: EditKind::Ins,
+                    ref_start: 5,
+                    ref_end: 5,
+                    inserted: b"A".to_vec(),
+                },
+            ],
+        };
+        // Initial: C | AT | A | A | AAAG. Final: CA | TA | AAA | A | G.
+        // The A can reach slot 5; then AT can rotate once, but T stops at slot 2.
+        assert_eq!(
+            [b"C".as_slice(), b"AT", b"A", b"A", b"AAAG"].concat(),
+            c.resulting
+        );
+        assert_eq!(
+            [b"CA".as_slice(), b"TA", b"AAA", b"A", b"G"].concat(),
+            c.resulting
+        );
+        assert_eq!(
+            RefApplier.apply(c.reference, &expected),
+            Some(b"CATAAAAAG".to_vec())
+        );
+        validate_sound(&c, expected.clone()).unwrap();
+        let cut = Cut::new(&c, runs.clone()).unwrap();
+        assert_eq!(cut.runs(), runs);
+        assert_eq!(
+            RefApplier.apply(c.reference, &cut.to_partition()),
+            Some(b"CATAAAAAG".to_vec())
+        );
+        let placed = place_only(cut, &c, ShuffleDirection::ThreePrime).unwrap();
+        assert_eq!(placed.runs(), expected_runs);
+        assert_eq!(placed.to_partition(), expected);
+        assert_eq!(
+            RefApplier.apply(c.reference, &placed.to_partition()),
+            Some(b"CATAAAAAG".to_vec())
+        );
+        let twice = place_only(placed.clone(), &c, ShuffleDirection::ThreePrime).unwrap();
+        assert_eq!(twice, placed);
+    }
+
+    #[test]
+    fn review_round6_followup_three_prime_placement_respects_fixed_occupied_slot() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        use crate::partition::output::{EditKind, Member, Partition};
+        use crate::partition::partitioner::validate_sound;
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"CAAG", b"CAAAAG", &frame, &prov);
+        let dup = Run {
+            ref_start: 3,
+            ref_end: 3,
+            alt: b"A".to_vec(),
+            label: Label::Dup,
+            locked: true,
+        };
+        let runs = vec![
+            Run {
+                ref_start: 1,
+                ref_end: 1,
+                alt: b"A".to_vec(),
+                label: Label::Ins,
+                locked: false,
+            },
+            dup.clone(),
+        ];
+        let expected_runs = vec![
+            Run {
+                ref_start: 2,
+                ref_end: 2,
+                alt: b"A".to_vec(),
+                label: Label::Ins,
+                locked: false,
+            },
+            dup,
+        ];
+        let expected = Partition {
+            members: vec![
+                Member {
+                    kind: EditKind::Ins,
+                    ref_start: 2,
+                    ref_end: 2,
+                    inserted: b"A".to_vec(),
+                },
+                Member {
+                    kind: EditKind::Dup,
+                    ref_start: 3,
+                    ref_end: 3,
+                    inserted: b"A".to_vec(),
+                },
+            ],
+        };
+        assert_eq!(
+            [b"CA".as_slice(), b"A", b"A", b"A", b"G"].concat(),
+            c.resulting
+        );
+        assert_eq!(
+            RefApplier.apply(c.reference, &expected),
+            Some(b"CAAAAG".to_vec())
+        );
+        validate_sound(&c, expected.clone()).unwrap();
+        let cut = Cut::new(&c, runs).unwrap();
+        assert_eq!(
+            RefApplier.apply(c.reference, &cut.to_partition()),
+            Some(b"CAAAAG".to_vec())
+        );
+        let placed = place_only(cut, &c, ShuffleDirection::ThreePrime).unwrap();
+        assert_eq!(placed.runs(), expected_runs);
+        assert_eq!(placed.to_partition(), expected);
+        assert_eq!(
+            RefApplier.apply(c.reference, &placed.to_partition()),
+            Some(b"CAAAAG".to_vec())
+        );
+        assert_eq!(
+            place_only(placed.clone(), &c, ShuffleDirection::ThreePrime).unwrap(),
+            placed
+        );
+    }
+
+    #[test]
+    fn review_round6_followup_three_prime_reference_consuming_boundary_control() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        use crate::partition::output::{EditKind, Member, Partition};
+        use crate::partition::partitioner::validate_sound;
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"CAAG", b"CATAG", &frame, &prov);
+        let deletion = Run {
+            ref_start: 2,
+            ref_end: 3,
+            alt: Vec::new(),
+            label: Label::Del,
+            locked: false,
+        };
+        let cut = Cut::new(
+            &c,
+            vec![
+                Run {
+                    ref_start: 1,
+                    ref_end: 1,
+                    alt: b"AT".to_vec(),
+                    label: Label::Ins,
+                    locked: false,
+                },
+                deletion.clone(),
+            ],
+        )
+        .unwrap();
+        let expected_runs = vec![
+            Run {
+                ref_start: 2,
+                ref_end: 2,
+                alt: b"TA".to_vec(),
+                label: Label::Ins,
+                locked: false,
+            },
+            deletion,
+        ];
+        let expected = Partition {
+            members: vec![
+                Member {
+                    kind: EditKind::Ins,
+                    ref_start: 2,
+                    ref_end: 2,
+                    inserted: b"TA".to_vec(),
+                },
+                Member {
+                    kind: EditKind::Del,
+                    ref_start: 2,
+                    ref_end: 3,
+                    inserted: Vec::new(),
+                },
+            ],
+        };
+        // A span's left boundary is available; it is not an occupied insertion slot.
+        assert_eq!([b"CA".as_slice(), b"TA", b"G"].concat(), c.resulting);
+        assert_eq!(
+            RefApplier.apply(c.reference, &cut.to_partition()),
+            Some(b"CATAG".to_vec())
+        );
+        assert_eq!(
+            RefApplier.apply(c.reference, &expected),
+            Some(b"CATAG".to_vec())
+        );
+        validate_sound(&c, expected.clone()).unwrap();
+        let placed = place_only(cut, &c, ShuffleDirection::ThreePrime).unwrap();
+        assert_eq!(placed.runs(), expected_runs);
+        assert_eq!(placed.to_partition(), expected);
+        assert_eq!(
+            RefApplier.apply(c.reference, &placed.to_partition()),
+            Some(b"CATAG".to_vec())
+        );
+    }
+
+    #[test]
+    fn review_round6_final_placement_stops_before_an_occupied_insertion_slot() {
+        use crate::partition::metrics::{RefApplier, SequenceApplier};
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"CAAG", b"CCATAAG", &frame, &prov);
+        let dup = Run {
+            ref_start: 1,
+            ref_end: 1,
+            alt: b"C".to_vec(),
+            label: Label::Dup,
+            locked: true,
+        };
+        let insertion = Run {
+            ref_start: 2,
+            ref_end: 2,
+            alt: b"TA".to_vec(),
+            label: Label::Ins,
+            locked: false,
+        };
+        let expected = vec![dup.clone(), insertion];
+        let cut = Cut::new(&c, expected.clone()).unwrap();
+        let placed = place_only(cut, &c, ShuffleDirection::FivePrime).unwrap();
+        assert_eq!(placed.runs(), expected);
+        assert_eq!(
+            RefApplier.apply(c.reference, &placed.to_partition()),
+            Some(b"CCATAAG".to_vec())
+        );
+
+        // Reaching a reference-consuming neighbor's boundary is legal: only
+        // another zero-width, content-bearing insertion occupies the slot.
+        let c = ctx(b"CAAG", b"ATAAG", &frame, &prov);
+        let deletion = Run {
+            ref_start: 0,
+            ref_end: 1,
+            alt: Vec::new(),
+            label: Label::Del,
+            locked: false,
+        };
+        let cut = Cut::new(
+            &c,
+            vec![
+                deletion.clone(),
+                Run {
+                    ref_start: 2,
+                    ref_end: 2,
+                    alt: b"TA".to_vec(),
+                    label: Label::Ins,
+                    locked: false,
+                },
+            ],
+        )
+        .unwrap();
+        let placed = place_only(cut, &c, ShuffleDirection::FivePrime).unwrap();
+        assert_eq!(
+            placed.runs(),
+            &[
+                deletion,
+                Run {
+                    ref_start: 1,
+                    ref_end: 1,
+                    alt: b"AT".to_vec(),
+                    label: Label::Ins,
+                    locked: false,
+                }
+            ]
+        );
+        assert_eq!(
+            RefApplier.apply(c.reference, &placed.to_partition()),
+            Some(b"ATAAG".to_vec())
+        );
+
+        // Deliberately coincident INPUTS still fold, unlike distinct runs brought
+        // together by a placement that promises to preserve membership and locks.
+        let c = ctx(b"CAAG", b"CCATAAG", &frame, &prov);
+        let folded = Cut::new(
+            &c,
+            vec![
+                dup,
+                Run {
+                    ref_start: 1,
+                    ref_end: 1,
+                    alt: b"AT".to_vec(),
+                    label: Label::Ins,
+                    locked: false,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            folded.runs(),
+            &[Run {
+                ref_start: 1,
+                ref_end: 1,
+                alt: b"CAT".to_vec(),
+                label: Label::Ins,
+                locked: false,
+            }]
+        );
+        assert_eq!(
+            RefApplier.apply(c.reference, &folded.to_partition()),
+            Some(b"CCATAAG".to_vec())
+        );
+    }
+
+    #[test]
+    fn review_round5_place_only_uses_frozen_dups_final_bound() {
+        let frame = FrameContext::NonCoding;
+        let prov = Provenance::none();
+        let c = ctx(b"TAAAACG", b"TAACG", &frame, &prov);
+        let cut = Cut::new(
+            &c,
+            vec![
+                Run {
+                    ref_start: 2,
+                    ref_end: 2,
+                    alt: b"A".to_vec(),
+                    label: Label::Dup,
+                    locked: true,
+                },
+                Run::unlabelled(2, 5, Vec::new()),
+            ],
+        )
+        .unwrap();
+        let before = lift_refusals();
+        let placed = place_only(cut.clone(), &c, ShuffleDirection::FivePrime).unwrap();
+        assert_eq!(placed.runs(), cut.runs());
+        assert_eq!(lift_refusals(), before);
+        // A different result cannot be silently accepted as the original valid cut.
+        let bad_ctx = ctx(b"TAAAACG", b"TCG", &frame, &prov);
+        let rejected = place_only(cut, &bad_ctx, ShuffleDirection::FivePrime);
+        assert!(
+            rejected.is_err(),
+            "invalid final geometry must not masquerade as success"
+        );
+    }
+
+    #[test]
     fn place_only_keeps_a_dup_on_its_slot_in_both_directions() {
         // F2b (#1542): a `Dup` is placed by whole units, so it stays a dup in both
         // directions instead of `shift_pieces` rolling it off its tandem slot into
@@ -420,14 +748,14 @@ mod tests {
         };
         let cut = Cut::new(&c, vec![dup]).expect("sound 3'-most dup");
         // 3' keeps the canonical (3'-most) slot.
-        let three = place_only(cut.clone(), &c, ShuffleDirection::ThreePrime);
+        let three = place_only(cut.clone(), &c, ShuffleDirection::ThreePrime).unwrap();
         assert_eq!((three.runs()[0].ref_start, three.runs()[0].ref_end), (5, 5));
         assert!(
             matches!(three.runs()[0].label, Label::Dup),
             "stays a dup at 3'"
         );
         // 5' walks it one whole unit to interbase 3, still a valid dup.
-        let five = place_only(cut, &c, ShuffleDirection::FivePrime);
+        let five = place_only(cut, &c, ShuffleDirection::FivePrime).unwrap();
         let r = &five.runs()[0];
         assert_eq!(
             (r.ref_start, r.ref_end),
@@ -477,7 +805,7 @@ mod tests {
             ],
         )
         .expect("sound s02 3' cut");
-        let placed = place_only(cut, &c, ShuffleDirection::FivePrime);
+        let placed = place_only(cut, &c, ShuffleDirection::FivePrime).unwrap();
         assert!(
             !merge::dup_source_overlaps_prior_piece(&cut_to_pieces(&placed), reference),
             "the sibling clamp must keep the placed dup off a source a sibling overwrote, so the \
