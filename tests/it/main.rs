@@ -13,6 +13,8 @@
 
 mod adjacency_confluence;
 mod adjacency_confluence_proptest;
+mod clean_dup_not_repartitioned;
+mod coding_frame_merge_sub_ins_sibling;
 mod common;
 mod copy_range_payload_corpus;
 mod five_prime_boundary_delins_unification;
@@ -71,6 +73,13 @@ mod issue_2281_insertion_inside_identity;
 mod issue_2292_annotate_vcf_per_alt;
 mod issue_2294_vcf_build_flag;
 mod issue_2321_vcf_json_escape;
+#[cfg(feature = "dev")]
+mod partition_adapter_kind_directed;
+#[cfg(feature = "dev")]
+mod partition_critical_pair_census;
+#[cfg(feature = "dev")]
+mod partition_registry_equivalence;
+mod partition_relocation;
 mod recommended_form_pins;
 mod repeat_input_idempotency;
 mod repeat_lowering_sibling_junction;
