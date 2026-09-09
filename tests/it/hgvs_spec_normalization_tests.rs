@@ -1489,9 +1489,11 @@ const RULING_STATUSES: &[(&str, &str)] = &[
     // The payload-coincidence carve-out's two numbers are house choices:
     // `max_separation = 5` is the spec's own FLOOR (`delins.md:44`'s worked example
     // splits at gaps 4/5/3, so bridging its single delins needs >= 5), and the value
-    // above the floor is a disclosed open item; `mismatch_budget = 1` is forced by F2
-    // codon-first (`< 2`) and the budget-0 degeneracy. Rule-6 house choice, ratified
-    // by the partitioner bake-off sweep (2026-08-25). Never conformance.
+    // above the floor is a disclosed open item; the ratified `mismatch_budget = 1`
+    // is retained, with codon-first enforced independently after the claimed global
+    // mismatch bound was disproved. Higher budgets remain unselected, not evaluated
+    // here. Rule-6 house choice, ratified by the partitioner bake-off sweep. Never
+    // conformance.
     (
         "payload-coincidence-separation-and-budget-are-house-choices",
         "decided",
