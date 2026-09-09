@@ -289,6 +289,20 @@ impl Cut {
         &self.runs
     }
 
+    /// Heap bytes this cut owns: every vector's allocation (the runs, the codon-merge
+    /// record and the cached public kinds) plus each run's payload allocation. What a
+    /// cache holding the cut retains, for a caller that bounds its cache by memory
+    /// rather than by entry count.
+    pub fn owned_bytes(&self) -> usize {
+        let runs_bytes = |runs: &Vec<Run>| {
+            runs.capacity() * std::mem::size_of::<Run>()
+                + runs.iter().map(|r| r.alt.capacity()).sum::<usize>()
+        };
+        runs_bytes(&self.runs)
+            + runs_bytes(&self.codon_merges)
+            + self.public_kinds.capacity() * std::mem::size_of::<EditKind>()
+    }
+
     /// Project to the neutral [`Partition`] for rendering / metrics. Explicit labels
     /// are preserved; unlabelled runs use the geometry-derived kinds cached at
     /// construction. Locks are dropped (they are a partition-stage concern only).
