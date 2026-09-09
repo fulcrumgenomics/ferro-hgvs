@@ -73,12 +73,13 @@ impl Default for CoincidenceParams {
 impl CoincidenceParams {
     /// The RATIFIED coincidence parameters (operator decision, 2026-08-25, closing the
     /// Step-7+ deferred-plan item 2 confluence sweep). `max_separation = 5`,
-    /// `mismatch_budget = 1` — derived from first principles, owing nothing to
-    /// production's `(8, 1)` default:
+    /// `mismatch_budget = 1`. These selected values are retained:
     ///
-    /// * **`mismatch_budget = 1`** is forced by the F2 codon-first ceiling
-    ///   (`codon-exception-vs-coincidence-carve-out-precedence`, `budget < 2`) plus the
-    ///   fact that `budget = 0` is a degenerate (inert) C2 column.
+    /// * **`mismatch_budget = 1`** remains the ratified choice. The original
+    ///   universal codon-first ceiling was disproved by the pinned global-embedding
+    ///   witness; production now enforces codon-first independently. No higher
+    ///   budget is selected or evaluated here; changing it needs a separate
+    ///   operator-led change.
     /// * **`max_separation = 5`** is the spec-grounded FLOOR: `delins.md:44-47`'s own
     ///   worked example is a chain of gaps 4/5/3, and reproducing its single spanning
     ///   `delins` requires bridging the widest gap, 5 (`bounded_gap_runs_over` needs

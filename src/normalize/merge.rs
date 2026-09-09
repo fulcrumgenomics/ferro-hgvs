@@ -23438,6 +23438,102 @@ mod tests {
             assert!(!payload_embeds_within_budget(b"ACGT", b"TA", 0));
         }
 
+        /// The decided codon-first precedence must hold for supplied cuts in
+        /// either pass order, even when a global embedding bypasses both locally
+        /// substituted positions. This does not claim the aligner emits these cuts.
+        #[test]
+        fn codon_exception_composes_first_regardless_of_pass_order() {
+            for (reference, gap_end, gap_alt, codon_start) in [
+                (b"AAACCC".as_slice(), 3, b"A".as_slice(), 3),
+                (b"ACACGCGACCCC".as_slice(), 8, b"T".as_slice(), 9),
+            ] {
+                let gap = Piece {
+                    ref_start: 0,
+                    ref_end: gap_end,
+                    alt: gap_alt.to_vec(),
+                };
+                let original = vec![
+                    gap.clone(),
+                    Piece {
+                        ref_start: codon_start,
+                        ref_end: codon_start + 1,
+                        alt: b"G".to_vec(),
+                    },
+                    Piece {
+                        ref_start: codon_start + 2,
+                        ref_end: codon_start + 3,
+                        alt: b"G".to_vec(),
+                    },
+                ];
+                let codon_first = vec![
+                    gap,
+                    Piece {
+                        ref_start: codon_start,
+                        ref_end: codon_start + 3,
+                        alt: b"GCG".to_vec(),
+                    },
+                ];
+                assert!(split_carries_a_gap_bearing_insert(&original));
+                let mut forward = original.clone();
+                coalesce_payload_alignment_split(
+                    &mut forward,
+                    reference,
+                    &FrameContext::coding(0, Some(0), None),
+                );
+                assert_eq!(
+                    forward, original,
+                    "C2 must leave a pending codon pair intact"
+                );
+                apply_coding_codon_exception(&mut forward, true, 1, reference, None);
+                assert_eq!(forward, codon_first);
+                let mut backward = original;
+                apply_coding_codon_exception(&mut backward, true, 1, reference, None);
+                assert_eq!(backward, codon_first);
+                coalesce_payload_alignment_split(
+                    &mut backward,
+                    reference,
+                    &FrameContext::coding(0, Some(0), None),
+                );
+                assert_eq!(
+                    backward, codon_first,
+                    "C2 must preserve an already merged codon pair"
+                );
+            }
+        }
+
+        /// This particular span has no G, so its payload really needs two
+        /// mismatches. That fact is not a lower bound for other reference spans.
+        #[test]
+        fn a_substitution_pair_codon_merge_needs_two_mismatches_to_embed() {
+            assert!(!payload_embeds_within_budget(
+                b"AAACCC",
+                b"AGCG",
+                COALESCE_MISMATCH_BUDGET
+            ));
+            assert!(payload_embeds_within_budget(b"AAACCC", b"AGCG", 2));
+        }
+
+        #[test]
+        fn two_local_substitutions_do_not_bound_global_embedding_cost() {
+            let reference = b"ACACGCGACCCC";
+            let payload = b"TCGCG";
+            let embedding: Vec<_> = [0, 1, 4, 5, 6].map(|index| reference[index]).into();
+            assert_eq!(embedding, b"ACGCG");
+            assert_eq!(
+                payload
+                    .iter()
+                    .zip(&embedding)
+                    .filter(|(a, b)| a != b)
+                    .count(),
+                1
+            );
+            assert!(payload_embeds_within_budget(
+                reference,
+                payload,
+                COALESCE_MISMATCH_BUDGET
+            ));
+        }
+
         /// A deterministic, seeded byte drawn from a small alphabet.
         ///
         /// Not `rand`: the table must enumerate the *same* cases on every run, or
