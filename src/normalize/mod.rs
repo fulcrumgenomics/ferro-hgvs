@@ -16259,7 +16259,10 @@ fn has_single_edit(variant: &HgvsVariant) -> bool {
 /// wrapper — when it is `Mu::Certain`. `Mu::Unknown` is left alone, and so is
 /// every variant kind without a single `loc_edit` (alleles, fusions, rings),
 /// which `wrap_allele_if_split` never receives as a lone split member.
-fn mark_edit_uncertain(variant: &mut HgvsVariant) {
+///
+/// Also used by the projector to mark each edit of a predicted member it folds
+/// into an `n.` allele (#2276).
+pub(crate) fn mark_edit_uncertain(variant: &mut HgvsVariant) {
     fn mark<E>(edit: &mut Mu<E>) {
         if let Mu::Certain(_) = edit {
             if let Mu::Certain(inner) = std::mem::replace(edit, Mu::Unknown) {

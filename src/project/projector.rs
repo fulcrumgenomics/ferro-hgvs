@@ -8,11 +8,12 @@ use crate::hgvs::accession_identity::{ensembl_par_y_base_version, AccessionIdent
 use crate::hgvs::edit::{NaEdit, ProteinEdit};
 use crate::hgvs::interval::{CdsInterval, TxInterval};
 use crate::hgvs::location::{CdsPos, GenomePos, TxPos};
+use crate::hgvs::uncertainty::Mu;
 use crate::hgvs::variant::{
     is_frameshift, Accession, AllelePhase, AlleleVariant, CdsVariant, HgvsVariant, LocEdit,
     TxVariant,
 };
-use crate::normalize::{NormalizeConfig, Normalizer, RepartitionMode};
+use crate::normalize::{mark_edit_uncertain, NormalizeConfig, Normalizer, RepartitionMode};
 use crate::project::accession::{
     par_y_identity_decline, parse_accession, PAR_Y_IDENTITY_DECLINE_PREFIX,
 };
@@ -484,52 +485,84 @@ fn normalize_or_fallback_with<Q: ReferenceProvider>(
     })
 }
 
-/// Settle the members of an assembled `n.` allele that came back as alleles of
-/// their own — a `c.` edit the `n.` axis re-derives into several (#1712) —
-/// against the `phase` of the allele being built.
+/// Assemble the `n.` allele of `phase` from its members' `n.` forms, settling
+/// those that came back as alleles of their own: a `c.` edit the `n.` axis
+/// re-derives into several (#1712).
+///
+/// A split member is certain (`n.[4C>A;6C>A]`) or, when the `c.` edit was
+/// predicted, predicted as a whole (`n.[(4C>A;6C>A)]`, #2276). Certainty belongs
+/// to each member, so the edits of a predicted one are each marked wherever the
+/// whole-allele wrapper cannot be written: `[(a;b)]` is readable only as a
+/// complete allele, never inside or beside another bracket.
 ///
 /// - **cis**: the member's edits are on the same molecule as every other
-///   member's, so they become members of the outer allele
-///   (`n.[4C>A;6C>A;8A>G]`, the shape a `g.` input's own genomic axis takes)
-///   rather than a bracket inside a bracket, which renders as
-///   `[NM_…:n.[4C>A;6C>A];NM_…:n.8A>G]`.
+///   member's, so they become members of the outer allele (`n.[4C>A;6C>A;8A>G]`,
+///   the shape a `g.` input's own genomic axis takes) rather than a bracket
+///   inside a bracket, which renders as `[NM_…:n.[4C>A;6C>A];NM_…:n.8A>G]`. A
+///   predicted member gives `n.[(4C>A);(6C>A);8A>G]`. A member with no sibling
+///   is the whole allele and is returned as it is, so a predicted one keeps
+///   `n.[(4C>A;6C>A)]`.
 /// - **trans**: each member is one haplotype, and a haplotype of several edits
 ///   is exactly what a cis allele inside a trans allele denotes
 ///   (`c.[296T>G;476T>C;1083A>C];[296T>G;1083A>C]`, `DNA/alleles.md:56`), so
-///   the member is kept whole: `n.[4C>A;6C>A];[8A>G]`.
+///   the member is kept whole: `n.[4C>A;6C>A];[8A>G]`, or
+///   `n.[(4C>A);(6C>A)];[8A>G]` when it was predicted.
 /// - **any other phase**: the flat spelling `n.[4C>A;6C>A](;)8A>G` does not
 ///   parse, and the form that does read back keeps a bracket inside a bracket
 ///   (`[NM_…:n.[4C>A;6C>A](;)NM_…:n.8A>G]`). Which of those the axis should
-///   emit is not settled, so the axis is refused with the reason instead.
+///   emit is not settled, so the axis is refused with the reason instead,
+///   whether the member was certain or predicted.
 ///
 /// The edits are not re-normalized across members, as the `c.` and `g.` allele
 /// axes are not: each member is already normalized on its own reference.
 fn fold_split_allele_members(
     variants: Vec<HgvsVariant>,
     phase: AllelePhase,
-) -> Result<Vec<HgvsVariant>, String> {
+) -> Result<AlleleVariant, String> {
     // What the `n.` derivation returns for one edit it re-derives into several.
-    let is_split = |a: &AlleleVariant| a.phase == AllelePhase::Cis && !a.uncertain;
-    match phase {
-        AllelePhase::Cis => Ok(variants
-            .into_iter()
-            .flat_map(|v| match v {
-                HgvsVariant::Allele(a) if is_split(&a) => a.variants,
-                other => vec![other],
-            })
-            .collect()),
-        AllelePhase::Trans => Ok(variants),
-        other
-            if variants
-                .iter()
-                .any(|v| matches!(v, HgvsVariant::Allele(a) if is_split(a))) =>
-        {
-            Err(format!(
-                "an allele member's n. form is several edits, which has no flat \
-                 form inside an allele of {other} phase"
-            ))
+    let is_split =
+        |v: &HgvsVariant| matches!(v, HgvsVariant::Allele(a) if a.phase == AllelePhase::Cis);
+    let mark_each_edit = |mut split: AlleleVariant| {
+        if std::mem::take(&mut split.uncertain) {
+            split.variants.iter_mut().for_each(mark_edit_uncertain);
         }
-        _ => Ok(variants),
+        split
+    };
+    match phase {
+        AllelePhase::Cis => {
+            if let [HgvsVariant::Allele(only)] = variants.as_slice() {
+                if only.phase == AllelePhase::Cis {
+                    return Ok(only.clone());
+                }
+            }
+            let members = variants
+                .into_iter()
+                .flat_map(|v| match v {
+                    HgvsVariant::Allele(a) if a.phase == AllelePhase::Cis => {
+                        mark_each_edit(a).variants
+                    }
+                    other => vec![other],
+                })
+                .collect();
+            Ok(AlleleVariant::new(members, phase))
+        }
+        AllelePhase::Trans => {
+            let haplotypes = variants
+                .into_iter()
+                .map(|v| match v {
+                    HgvsVariant::Allele(a) if a.phase == AllelePhase::Cis => {
+                        HgvsVariant::Allele(mark_each_edit(a))
+                    }
+                    other => other,
+                })
+                .collect();
+            Ok(AlleleVariant::new(haplotypes, phase))
+        }
+        other if variants.iter().any(is_split) => Err(format!(
+            "an allele member's n. form is several edits, which has no flat \
+             form inside an allele of {other} phase"
+        )),
+        _ => Ok(AlleleVariant::new(variants, phase)),
     }
 }
 
@@ -4991,8 +5024,6 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         variant: &HgvsVariant,
         transcript_id: &str,
     ) -> Option<VariantProjection> {
-        use crate::hgvs::uncertainty::Mu;
-
         let HgvsVariant::Rna(rna) = variant else {
             return None;
         };
@@ -5135,13 +5166,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         let (noncoding, split_member_decline) = match noncoding_variants
             .map(|variants| fold_split_allele_members(variants, allele.phase))
         {
-            Some(Ok(variants)) => (
-                Some(HgvsVariant::Allele(AlleleVariant::new(
-                    variants,
-                    allele.phase,
-                ))),
-                None,
-            ),
+            Some(Ok(noncoding)) => (Some(HgvsVariant::Allele(noncoding)), None),
             Some(Err(reason)) => (None, Some(reason)),
             None => (None, None),
         };
@@ -6225,7 +6250,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         transcript_id: &str,
         cds_start: &CdsPos,
         cds_end: &CdsPos,
-        c_edit: &NaEdit,
+        c_edit: &Mu<NaEdit>,
         gene_symbol: Option<String>,
     ) -> (Option<HgvsVariant>, Option<String>) {
         let tx = match self.cached_get_transcript_for_variant(normalized, transcript_id) {
@@ -6464,7 +6489,9 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             transcript_id,
             &cds_start,
             &cds_end,
-            &edit,
+            // The input's `Mu`, not the bare `edit` above: a predicted `c.(…)`
+            // stays predicted on `n.` (#2276).
+            &cds.loc_edit.edit,
             cds.gene_symbol.clone(),
         );
 
@@ -7476,6 +7503,15 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
 
         // Transform the edit for the transcript strand.
         let c_edit = transform_edit_for_strand(&edit, strand);
+        // The same edit under the pivot's own certainty, for the two transcript
+        // axes. `edit` above was taken out of its `Mu` with `.inner()`, and
+        // rebuilding the axes from it with `LocEdit::new` made every one of
+        // them certain: a predicted `g.(1004G>T)` or `NC_(NM_):c.(5G>T)` came
+        // back as an observed `c.5G>T` / `n.5G>T` beside a `g.(1004G>T)` that
+        // kept its wrapper (#2276). `project_to_genomic_nc` already carries the
+        // input's `Mu` onto the pivot, so reusing it here is what makes the
+        // axes agree.
+        let c_edit_mu = genome_variant.loc_edit.edit.clone().map(|_| c_edit.clone());
 
         // Build the c./n. HGVS variant returned in `VariantProjection.coding`.
         // Built bare-accession (no NC_* wrapper) here; the caller-visible
@@ -7488,7 +7524,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             HgvsVariant::Cds(CdsVariant {
                 accession: parse_accession(transcript_id),
                 gene_symbol: gene_symbol.clone(),
-                loc_edit: LocEdit::new(interval, c_edit.clone()),
+                loc_edit: LocEdit::with_uncertainty(interval, c_edit_mu.clone()),
             })
         } else {
             let tx_start = TxPos::new(cds_start.base);
@@ -7496,7 +7532,10 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             HgvsVariant::Tx(TxVariant {
                 accession: parse_accession(transcript_id),
                 gene_symbol: gene_symbol.clone(),
-                loc_edit: LocEdit::new(TxInterval::new(tx_start, tx_end), c_edit.clone()),
+                loc_edit: LocEdit::with_uncertainty(
+                    TxInterval::new(tx_start, tx_end),
+                    c_edit_mu.clone(),
+                ),
             })
         };
 
@@ -7586,7 +7625,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
                 transcript_id,
                 &cds_start,
                 &cds_end,
-                &c_edit,
+                &c_edit_mu,
                 gene_symbol.clone(),
             )
         } else {

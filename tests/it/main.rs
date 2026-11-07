@@ -602,6 +602,7 @@ mod issue_1831_applier_member_order;
 mod issue_1832_reanchor_empty_alternate;
 mod issue_2000_nextest_stall_phase;
 mod issue_2034_mosaic_chimeric_reference_first;
+mod issue_2276_predicted_wrapper_on_transcript_axes;
 mod issue_2325_utr3_intron_anchor;
 mod issue_2340_lrg_transcript_introns;
 mod issue_2341_transcript_id_rendering;
