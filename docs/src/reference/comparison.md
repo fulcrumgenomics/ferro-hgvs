@@ -10,13 +10,14 @@ ferro-hgvs provides the most comprehensive HGVS variant normalization across all
 |--------------|:-----:|:---------:|:----------:|:-------:|
 | Genomic (g.) | ✓ | ✓ | ✓ | ✓ |
 | Coding (c.) exonic | ✓ | ✓ | ✓ | ✓ |
-| Coding (c.) intronic | ✓ | ✓** | ✗ | ✗ |
+| Coding (c.) intronic | ✓ | ✓** | ✗ | ✓*** |
 | Non-coding (n.) | ✓ | ✓ | ✓ | ✓ |
 | RNA (r.) | ✓ | ✓ | ✓ | ✓ |
 | Protein (p.) | ✓ | Net* | ✗ | ✗ |
 
 \* mutalyzer protein normalization requires network access for NP_→NM_ lookups (cannot be cached locally).
 \*\* mutalyzer intronic support is enabled by default via genomic-context rewriting; disable with --no-rewrite-intronic.
+\*\*\* hgvs-rs (v0.20.0+) normalizes a c./n. variant that lies within one intron through a genomic round trip in its AssemblyMapper; a variant that crosses an exon boundary, or a failed round trip, comes back unchanged with only a logged warning. Its low-level Normalizer, which ferro's hgvs-rs adapter calls, rejects intronic variants outright, so the benchmark harness counts hgvs-rs intronic rows as failures and ferro-web's health check marks them N/A (#2284).
 <!-- END tool-support:normalization_capabilities -->
 
 ## Performance Comparison

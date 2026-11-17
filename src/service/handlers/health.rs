@@ -252,8 +252,8 @@ fn is_na_error(error: &str) -> bool {
         // Specific tool messages
         "ereferenceerror",           // mutalyzer reference error (not mismatch)
         "eintronic", // mutalyzer: intronic position on non-genomic reference (needs --rewrite-intronic)
-        "cannot normalize intronic", // hgvs-rs: intronic variants not supported
-        "problem accessing data", // hgvs-rs: reference data not available in SeqRepo/UTA
+        "cannot normalize intronic", // hgvs-rs: src/benchmark/hgvs_rs.rs calls the low-level Normalizer, which rejects intronic variants (#2284)
+        "problem accessing data",    // hgvs-rs: reference data not available in SeqRepo/UTA
         "no exon",
         "no cds",
         // Tool/package not available

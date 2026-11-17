@@ -28,10 +28,17 @@ fn adjudicated_cells_are_correct() {
     let intronic = m.find_row("coordinate_types", "intronic").unwrap();
     assert_eq!(intronic.support["ferro"].normalize, Normalize::Full);
     assert_eq!(intronic.support["biocommons"].normalize, Normalize::No);
+    // #2261: upstream capability, qualified by the `roundtrip` footnote.
+    assert_eq!(intronic.support["hgvs-rs"].normalize, Normalize::Full);
     assert_eq!(
-        intronic.support["hgvs-rs"].normalize,
-        Normalize::UnsupportedByDesign
+        intronic.support["hgvs-rs"].footnote.as_deref(),
+        Some("roundtrip")
     );
+    // The footnote is the only thing qualifying `Full` here, so pin its caveat
+    // that ferro's own adapter does not get the round trip.
+    let roundtrip = &m.footnotes["roundtrip"];
+    assert!(roundtrip.contains("Its low-level Normalizer, which ferro's hgvs-rs adapter calls, rejects intronic variants outright"));
+    assert!(roundtrip.contains("ferro-web's health check marks them N/A"));
 
     let r = m.find_row("coordinate_types", "r").unwrap();
     assert_eq!(r.support["hgvs-rs"].normalize, Normalize::Full);
@@ -51,7 +58,7 @@ fn normalization_view_renders_expected() {
 |--------------|:-----:|:---------:|:----------:|:-------:|
 | Genomic (g.) | ✓ | ✓ | ✓ | ✓ |
 | Coding (c.) exonic | ✓ | ✓ | ✓ | ✓ |
-| Coding (c.) intronic | ✓ | ✓** | ✗ | ✗ |
+| Coding (c.) intronic | ✓ | ✓** | ✗ | ✓*** |
 | Non-coding (n.) | ✓ | ✓ | ✓ | ✓ |
 | RNA (r.) | ✓ | ✓ | ✓ | ✓ |
 | Protein (p.) | ✓ | Net* | ✗ | ✗ |
@@ -60,9 +67,15 @@ fn normalization_view_renders_expected() {
     // asserted separately to avoid coupling to exact footnote prose).
     let table: String = out.lines().take(8).collect::<Vec<_>>().join("\n");
     assert_eq!(table, expected.trim_end());
-    // Canonical marker order (sorted keys: `net` < `rewrite`): * = net, ** = rewrite.
+    // Canonical marker order (sorted keys: `net` < `rewrite` < `roundtrip`):
+    // * = net, ** = rewrite, *** = roundtrip.
     assert!(out.contains("\\* mutalyzer protein normalization requires network access"));
-    assert!(out.contains("\\*\\* mutalyzer intronic support is enabled by default"));
+    assert!(out.contains(
+        "\\*\\* mutalyzer intronic support is enabled by default via genomic-context rewriting; disable with --no-rewrite-intronic."
+    ));
+    assert!(out.contains(
+        "\\*\\*\\* hgvs-rs (v0.20.0+) normalizes a c./n. variant that lies within one intron"
+    ));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "_comment": "SOURCE OF TRUTH for tool-support tables. Edit cells here, then run: cargo run --features dev --example generate_tool_support_tables. Every cell is source-verified; each non-obvious value carries a 'note' citing the deciding behavior.",
+  "_comment": "SOURCE OF TRUTH for tool-support tables. Edit cells here, then run: cargo run --features dev --example generate_tool_support_tables. Every cell is source-verified; each non-obvious value carries a 'note' citing the deciding behavior. hgvs-rs cells describe the hgvs crate's AssemblyMapper::maybe_normalize, which delegates to the low-level Normalizer except for its intronic round trip; the footnote on that cell names where ferro's adapter (low-level Normalizer) differs.",
   "tools": [
     { "id": "ferro", "name": "ferro", "version": "0.7.0", "url": "https://github.com/fulcrumgenomics/ferro-hgvs" },
     { "id": "mutalyzer", "name": "mutalyzer", "version": "3.1.1", "url": "https://mutalyzer.nl/" },
@@ -9,7 +9,8 @@
   ],
   "footnotes": {
     "rewrite": "mutalyzer intronic support is enabled by default via genomic-context rewriting; disable with --no-rewrite-intronic.",
-    "net": "mutalyzer protein normalization requires network access for NP_→NM_ lookups (cannot be cached locally)."
+    "net": "mutalyzer protein normalization requires network access for NP_→NM_ lookups (cannot be cached locally).",
+    "roundtrip": "hgvs-rs (v0.20.0+) normalizes a c./n. variant that lies within one intron through a genomic round trip in its AssemblyMapper; a variant that crosses an exon boundary, or a failed round trip, comes back unchanged with only a logged warning. Its low-level Normalizer, which ferro's hgvs-rs adapter calls, rejects intronic variants outright, so the benchmark harness counts hgvs-rs intronic rows as failures and ferro-web's health check marks them N/A (#2284)."
   },
   "categories": [
     {
@@ -49,8 +50,8 @@
           "support": { "ferro": {"validate":"yes","normalize":"full"}, "mutalyzer": {"validate":"yes","normalize":"full"}, "biocommons": {"validate":"yes","normalize":"full"}, "hgvs-rs": {"validate":"permissive","normalize":"full"} } },
         { "key": "r", "label": "RNA", "example": "r.76a>u", "spec_url": "https://hgvs-nomenclature.org/stable/recommendations/RNA/", "last_reviewed": "2026-06-09",
           "support": { "ferro": {"validate":"yes","normalize":"full"}, "mutalyzer": {"validate":"yes","normalize":"full"}, "biocommons": {"validate":"yes","normalize":"full"}, "hgvs-rs": {"validate":"permissive","normalize":"full"} } },
-        { "key": "intronic", "label": "Intronic positions", "example": "c.100+5G>A", "last_reviewed": "2026-06-09",
-          "support": { "ferro": {"validate":"yes","normalize":"full"}, "mutalyzer": {"validate":"yes","normalize":"full","footnote":"rewrite"}, "biocommons": {"validate":"yes","normalize":"no"}, "hgvs-rs": {"validate":"permissive","normalize":"unsupported_by_design"} } }
+        { "key": "intronic", "label": "Intronic positions", "example": "c.100+5G>A", "last_reviewed": "2026-11-16",
+          "support": { "ferro": {"validate":"yes","normalize":"full"}, "mutalyzer": {"validate":"yes","normalize":"full","footnote":"rewrite"}, "biocommons": {"validate":"yes","normalize":"no"}, "hgvs-rs": {"validate":"permissive","normalize":"full","footnote":"roundtrip","note":"introduced in v0.20.0 (hgvs-rs #257, 712bb81). Verified in the hgvs 0.22.0 source that ferro locks (src/mapper/assembly.rs, AssemblyMapper::maybe_normalize -> normalize_intronic); the tools[] version 0.20.2 is the benchmark checkout, not this check. Adapter routing: #2284."} } }
       ]
     },
     {
