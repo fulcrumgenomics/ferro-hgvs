@@ -569,7 +569,20 @@ pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVa
     let ref_len = ref_trimmed.len();
     let alt_len = alt_trimmed.len();
 
-    let edit = if ref_len == 1 && alt_len == 1 {
+    let edit = if vcf.reference.eq_ignore_ascii_case(alt) {
+        if vcf.reference.is_empty() {
+            return Err(FerroError::ConversionError {
+                msg: "Empty REF and ALT name no bases, so they cannot be an identity".to_string(),
+            });
+        }
+        let seq = Sequence::from_str(&vcf.reference).map_err(|_| FerroError::ConversionError {
+            msg: format!("Invalid sequence: {}", vcf.reference),
+        })?;
+        NaEdit::Identity {
+            sequence: Some(seq),
+            whole_entity: false,
+        }
+    } else if ref_len == 1 && alt_len == 1 {
         let ref_base = Base::from_char(ref_trimmed.chars().next().unwrap()).ok_or_else(|| {
             FerroError::ConversionError {
                 msg: format!("Invalid reference base: {}", ref_trimmed),
@@ -617,12 +630,21 @@ pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVa
         }
     };
 
-    // Build genomic interval
-    let start_pos = vcf.pos + prefix_len as u64;
-    let end_pos = if ref_len == 0 {
-        start_pos
+    let pos_after_prefix = vcf.pos + prefix_len as u64;
+    let (start_pos, end_pos) = if vcf.reference.eq_ignore_ascii_case(alt) {
+        (vcf.pos, vcf.pos + vcf.reference.len() as u64 - 1)
+    } else if ref_len == 0 {
+        if pos_after_prefix < 2 {
+            return Err(FerroError::ConversionError {
+                msg: format!(
+                    "Insertion before position 1 on {} has no flanking base to anchor it",
+                    vcf.chrom
+                ),
+            });
+        }
+        (pos_after_prefix - 1, pos_after_prefix)
     } else {
-        start_pos + ref_len as u64 - 1
+        (pos_after_prefix, pos_after_prefix + ref_len as u64 - 1)
     };
 
     let interval = if start_pos == end_pos {
@@ -714,9 +736,69 @@ mod tests {
 
     #[test]
     fn test_vcf_to_genomic_insertion() {
+        // Left-anchored insertion
         let vcf = VcfRecord::insertion("chr1", 12345, 'A', "TG");
         let variant = vcf_to_genomic_hgvs(&vcf, 0).unwrap();
-        assert_eq!(variant.to_string(), "NC_000001.11:g.12346insTG");
+        assert_eq!(variant.to_string(), "NC_000001.11:g.12345_12346insTG");
+
+        // Right-anchored insertion
+        let after = VcfRecord::new(
+            "chr1".to_string(),
+            12345,
+            "A".to_string(),
+            vec!["TGA".to_string()],
+        );
+        assert_eq!(
+            vcf_to_genomic_hgvs(&after, 0).unwrap().to_string(),
+            "NC_000001.11:g.12344_12345insTG"
+        );
+
+        // An insertion before position 1: R
+        let first = VcfRecord::new(
+            "chr1".to_string(),
+            1,
+            "A".to_string(),
+            vec!["TGA".to_string()],
+        );
+        assert!(matches!(
+            vcf_to_genomic_hgvs(&first, 0),
+            Err(FerroError::ConversionError { .. })
+        ));
+    }
+
+    #[test]
+    fn test_vcf_to_genomic_identity() {
+        // 1-base identity
+        let one = VcfRecord::new(
+            "chr1".to_string(),
+            12345,
+            "A".to_string(),
+            vec!["A".to_string()],
+        );
+        let variant = vcf_to_genomic_hgvs(&one, 0).unwrap();
+        assert_eq!(variant.to_string(), "NC_000001.11:g.12345A=");
+
+        // A multi-base identity
+        let span = VcfRecord::new(
+            "chr1".to_string(),
+            12345,
+            "ACG".to_string(),
+            vec!["ACG".to_string()],
+        );
+        let variant = vcf_to_genomic_hgvs(&span, 0).unwrap();
+        assert_eq!(variant.to_string(), "NC_000001.11:g.12345_12347ACG=");
+
+        // Empty REF and ALT name no bases, so there is nothing to be an identity over.
+        let empty = VcfRecord::new(
+            "chr1".to_string(),
+            12345,
+            String::new(),
+            vec![String::new()],
+        );
+        assert!(matches!(
+            vcf_to_genomic_hgvs(&empty, 0),
+            Err(FerroError::ConversionError { .. })
+        ));
     }
 
     // ----- #804: genomic axis emits build-appropriate RefSeq NC_ accessions -----
