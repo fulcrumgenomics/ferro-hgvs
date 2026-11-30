@@ -8,8 +8,8 @@
 use clap::{Parser, Subcommand};
 use ferro_hgvs::cli::{
     normalize_tsv_row, normalize_tsv_summary, output_error as cli_output_error,
-    output_error_with_context as cli_output_error_with_context, parse_genome_build, parse_vcf_line,
-    process_input_line, OutputFormat, NORMALIZE_TSV_HEADER,
+    output_error_with_context as cli_output_error_with_context, parse_genome_build,
+    parse_vcf_line_with_build, process_input_line, OutputFormat, NORMALIZE_TSV_HEADER,
 };
 use ferro_hgvs::config::{apply_override, FerroConfig, OverrideSource};
 use ferro_hgvs::error_handling::{
@@ -1144,7 +1144,7 @@ fn run_annotate_vcf(
             } else {
                 in_header = false;
                 // Parse and annotate in place (we own the parsed record).
-                if let Ok(mut record) = parse_vcf_line(&line) {
+                if let Ok(mut record) = parse_vcf_line_with_build(&line, genome_build) {
                     annotator.annotate_into(&mut record)?;
                     writeln!(writer, "{}", record)?;
                 } else {
@@ -1154,7 +1154,7 @@ fn run_annotate_vcf(
         }
     } else {
         // Read from file using noodles
-        let reader = open_vcf(input)?;
+        let reader = open_vcf(input)?.with_genome_build(genome_build);
 
         // Write new header with INFO fields
         writeln!(writer, "##fileformat=VCFv4.2")?;
@@ -1242,13 +1242,13 @@ fn run_vcf_to_hgvs(
         for line in stdin.lock().lines() {
             let line = line?;
             if !line.starts_with('#') && !line.is_empty() {
-                if let Ok(record) = parse_vcf_line(&line) {
+                if let Ok(record) = parse_vcf_line_with_build(&line, genome_build) {
                     output_vcf_hgvs(&record, &db, format, &mut handle)?;
                 }
             }
         }
     } else {
-        let reader = open_vcf(input)?;
+        let reader = open_vcf(input)?.with_genome_build(genome_build);
         for record in reader.records() {
             let record = record?;
             output_vcf_hgvs(&record, &db, format, &mut handle)?;
