@@ -119,6 +119,7 @@ mod cli_parallel_annotate;
 mod cli_parallel_normalize;
 mod cli_parallel_parse;
 mod cli_project;
+mod cli_vcf_position_overflow;
 mod clinical_genes_tests;
 mod clinvar_hgvs_tests;
 mod clinvar_tests;
