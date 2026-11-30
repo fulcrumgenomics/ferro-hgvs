@@ -19,7 +19,8 @@ use ferro_hgvs::error_handling::{
 use ferro_hgvs::reference::transcript::GenomeBuild;
 use ferro_hgvs::reference::TranscriptDb;
 use ferro_hgvs::vcf::{
-    generate_info_header_lines, open_vcf, AlleleFailure, VcfAnnotator, VcfRecord,
+    generate_info_header_lines, is_reserved_allele, open_vcf, AlleleFailure, VcfAnnotator,
+    VcfRecord,
 };
 use ferro_hgvs::{parse_hgvs, FerroError, NormalizeConfig, Normalizer};
 use flate2::read::MultiGzDecoder;
@@ -1144,6 +1145,10 @@ fn run_annotate_vcf(
         Box::new(BufWriter::new(io::stdout()))
     };
 
+    // Without a transcript database nothing is annotated, so there is nothing
+    // to report per allele either.
+    let mut diagnostics = AlleleDiagnostics::new(!db.is_empty());
+
     // Read VCF and annotate
     if input.to_string_lossy() == "-" {
         // Read from stdin
@@ -1171,13 +1176,16 @@ fn run_annotate_vcf(
                 match parse_vcf_line_with_build(&line, genome_build) {
                     Ok(mut record) => {
                         let failures = annotator.annotate_into_with_failures(&mut record)?;
-                        report_allele_failures(&record, &failures);
+                        diagnostics.record(&record, &failures, &[]);
                         writeln!(writer, "{}", record)?;
                     }
                     Err(e) => {
                         // A blank line is not a record; pass it through quietly.
+                        // Written through `diagnostics` so it stays in order
+                        // with the per-allele warnings.
                         if !line.is_empty() {
-                            eprintln!(
+                            let _ = writeln!(
+                                diagnostics.stderr,
                                 "WARNING (line {}): passed through unannotated: {} - {}",
                                 line_num + 1,
                                 line,
@@ -1238,7 +1246,7 @@ fn run_annotate_vcf(
                 });
                 for (record, res) in chunk.iter().zip(annotated) {
                     let (line, failures) = res?;
-                    report_allele_failures(record, &failures);
+                    diagnostics.record(record, &failures, &[]);
                     writeln!(writer, "{}", line)?;
                 }
             }
@@ -1246,7 +1254,7 @@ fn run_annotate_vcf(
             for record in reader.records() {
                 let mut record = record?;
                 let failures = annotator.annotate_into_with_failures(&mut record)?;
-                report_allele_failures(&record, &failures);
+                diagnostics.record(&record, &failures, &[]);
                 writeln!(writer, "{}", record)?;
             }
         }
@@ -1255,42 +1263,140 @@ fn run_annotate_vcf(
     // Flush the BufWriter explicitly so a write error surfaces here rather than
     // being silently swallowed by the drop-time flush.
     writer.flush()?;
+    diagnostics.finish();
     Ok(())
 }
 
-/// Report, on stderr, the alternate alleles of `record` that could not be
-/// annotated (#2292).
+/// Reports, on stderr, the alternate alleles `annotate-vcf` and `vcf-to-hgvs`
+/// did not annotate (#2292).
 ///
-/// The record's other alleles are still annotated, so this is a warning rather
-/// than a failed record, and it does not change the exit status: a
-/// spanning-deletion `*` is routine in a multi-sample VCF, and failing the run
-/// on every such file would make the command unusable on them. Stderr keeps the
-/// VCF (or `vcf-to-hgvs --format json`) stream on stdout parseable.
+/// A record's other alleles are still annotated, so none of this is an error
+/// and none of it changes the exit status. Two kinds are told apart:
 ///
-/// One line per (allele, error): an allele that fails the same way on several
-/// overlapping transcripts names them all on one line, so a `*` overlapping ten
-/// isoforms is one warning, not ten.
-fn report_allele_failures(record: &VcfRecord, failures: &[AlleleFailure]) {
-    let mut groups: Vec<(usize, &str, &str, Vec<&str>)> = Vec::new();
-    for f in failures {
-        match groups
-            .iter_mut()
-            .find(|(i, _, e, _)| *i == f.alt_index && *e == f.error)
-        {
-            Some(group) => group.3.push(&f.transcript),
-            None => groups.push((f.alt_index, &f.alt, &f.error, vec![&f.transcript])),
+/// - A **reserved** ALT (`*`, `<NON_REF>`, any `<...>`, a breakend; see
+///   [`is_reserved_allele`]) is not a sequence and is routine in gVCF and
+///   joint-called data, so it is only counted. A missing ALT `.` is not an
+///   allele at all and is not counted.
+/// - A **literal** ALT that fails to convert gets one `WARNING:` line per
+///   record and (allele, error): an allele that fails the same way on several
+///   overlapping transcripts names them all on one line. It is counted only
+///   when no transcript annotated it: an allele annotated on another
+///   transcript is still in the output. `vcf-to-hgvs` also counts an allele
+///   its genomic conversion rejects, after an `ERROR:` line from
+///   [`genomic_failure`](Self::genomic_failure).
+///
+/// [`finish`](Self::finish) prints one summary line with both counts, only
+/// when either is nonzero. Writes are buffered for the run and their errors
+/// ignored, so a closed stderr cannot abort or truncate the VCF output.
+struct AlleleDiagnostics {
+    /// Off for `annotate-vcf` without a transcript database: then no allele
+    /// is annotated and per-allele counts would only restate that.
+    /// `vcf-to-hgvs` is always on, since its genomic conversion skips
+    /// reserved ALTs too.
+    active: bool,
+    stderr: BufWriter<io::Stderr>,
+    reserved: u64,
+    failed: u64,
+}
+
+/// One `WARNING:` line: an (ALT, error) and every transcript it failed on.
+struct FailureGroup<'a> {
+    failure: &'a AlleleFailure,
+    transcripts: Vec<&'a str>,
+}
+
+impl AlleleDiagnostics {
+    fn new(active: bool) -> Self {
+        Self {
+            active,
+            stderr: BufWriter::new(io::stderr()),
+            reserved: 0,
+            failed: 0,
         }
     }
-    for (alt_index, alt, error, transcripts) in groups {
-        eprintln!(
-            "WARNING: {}:{} ALT {} ({}) not annotated on {}: {}",
-            record.chrom,
-            record.pos,
-            alt_index + 1,
-            alt,
-            transcripts.join(","),
-            error
+
+    /// Report an ALT that `vcf-to-hgvs`'s genomic conversion rejected. Written
+    /// here rather than to stdout so stdout carries only results (a stray line
+    /// there breaks `--format json`), and in order with the other lines.
+    fn genomic_failure(&mut self, record: &VcfRecord, error: &impl std::fmt::Display) {
+        let _ = writeln!(
+            self.stderr,
+            "ERROR: {}:{} - {}",
+            record.chrom, record.pos, error
         );
+    }
+
+    /// Count `record`'s reserved ALTs and warn about its `failures`.
+    ///
+    /// `genomic_failed` holds the indices of the ALTs the genomic conversion
+    /// rejected (`vcf-to-hgvs` only). An ALT is counted as failed once, if
+    /// either the genomic conversion rejected it or no transcript annotated it.
+    fn record(&mut self, record: &VcfRecord, failures: &[AlleleFailure], genomic_failed: &[usize]) {
+        if !self.active {
+            return;
+        }
+        self.reserved += record
+            .alternate
+            .iter()
+            .filter(|alt| alt.as_str() != "." && is_reserved_allele(alt))
+            .count() as u64;
+
+        // Group in first-seen order, so the lines are deterministic and follow
+        // the order the annotator reported them in.
+        let mut groups: Vec<FailureGroup> = Vec::new();
+        for f in failures {
+            match groups
+                .iter_mut()
+                .find(|g| g.failure.alt_index == f.alt_index && g.failure.error == f.error)
+            {
+                Some(group) => group.transcripts.push(&f.transcript),
+                None => groups.push(FailureGroup {
+                    failure: f,
+                    transcripts: vec![&f.transcript],
+                }),
+            }
+        }
+
+        let mut failed_alts: Vec<usize> = failures
+            .iter()
+            .filter(|f| !f.annotated_elsewhere)
+            .map(|f| f.alt_index)
+            .chain(genomic_failed.iter().copied())
+            .collect();
+        failed_alts.sort_unstable();
+        failed_alts.dedup();
+        self.failed += failed_alts.len() as u64;
+
+        let note = if record.alternate.len() > 1 {
+            "; the record's other ALTs are annotated independently"
+        } else {
+            ""
+        };
+        for group in groups {
+            // Render through `AlleleFailure`'s `Display`, so the CLI line and
+            // the library's `warnings` entry cannot drift apart.
+            let mut merged = group.failure.clone();
+            merged.transcript = group.transcripts.join(",");
+            let _ = writeln!(
+                self.stderr,
+                "WARNING: {}:{} {}{}",
+                record.chrom, record.pos, merged, note
+            );
+        }
+    }
+
+    /// Print the run's summary line (when anything was not annotated) and
+    /// flush.
+    fn finish(mut self) {
+        let total = self.reserved + self.failed;
+        if total > 0 {
+            let _ = writeln!(
+                self.stderr,
+                "Alleles not annotated: {} ({} reserved ALTs skipped, {} failed to convert)",
+                total, self.reserved, self.failed
+            );
+        }
+        let _ = self.stderr.flush();
     }
 }
 
@@ -1316,6 +1422,9 @@ fn run_vcf_to_hgvs(
     // Read VCF
     let stdout = io::stdout();
     let mut handle = stdout.lock();
+    // Reserved ALTs are skipped by the genomic conversion too, so they are
+    // counted with or without a transcript database.
+    let mut diagnostics = AlleleDiagnostics::new(true);
 
     // Lines on stdin that do not parse as a VCF record used to be dropped with no
     // diagnostic and exit 0. They are reported the way `hgvs-to-vcf`, `normalize`,
@@ -1331,10 +1440,14 @@ fn run_vcf_to_hgvs(
             let line = line?;
             if !line.starts_with('#') && !line.is_empty() {
                 match parse_vcf_line_with_build(&line, genome_build) {
-                    Ok(record) => output_vcf_hgvs(&record, &db, format, &mut handle)?,
+                    Ok(record) => {
+                        output_vcf_hgvs(&record, &db, format, &mut handle, &mut diagnostics)?
+                    }
                     Err(e) => {
+                        // Through `diagnostics`, so it stays in order with the
+                        // per-allele `ERROR:`/`WARNING:` lines.
                         let _ = cli_output_error_with_context(
-                            &mut io::stderr(),
+                            &mut diagnostics.stderr,
                             &line,
                             &e,
                             out_format,
@@ -1349,10 +1462,11 @@ fn run_vcf_to_hgvs(
         let reader = open_vcf(input)?.with_genome_build(genome_build);
         for record in reader.records() {
             let record = record?;
-            output_vcf_hgvs(&record, &db, format, &mut handle)?;
+            output_vcf_hgvs(&record, &db, format, &mut handle, &mut diagnostics)?;
         }
     }
 
+    diagnostics.finish();
     if skipped > 0 {
         Err(format!("{skipped} VCF line(s) failed to parse").into())
     } else {
@@ -1365,11 +1479,18 @@ fn output_vcf_hgvs(
     db: &TranscriptDb,
     format: &str,
     handle: &mut impl Write,
+    diagnostics: &mut AlleleDiagnostics,
 ) -> io::Result<()> {
     use ferro_hgvs::vcf::vcf_to_genomic_hgvs;
 
-    // Convert to genomic HGVS
-    for i in 0..record.alternate.len() {
+    // Convert to genomic HGVS. A reserved ALT (`*`, `<NON_REF>`, ...) is not a
+    // sequence: skip it rather than report an error, and let `diagnostics`
+    // count it below.
+    let mut genomic_failed: Vec<usize> = Vec::new();
+    for (i, alt) in record.alternate.iter().enumerate() {
+        if is_reserved_allele(alt) {
+            continue;
+        }
         match vcf_to_genomic_hgvs(record, i) {
             Ok(variant) => {
                 let hgvs = variant.to_string();
@@ -1378,38 +1499,35 @@ fn output_vcf_hgvs(
                         writeln!(
                             handle,
                             r#"{{"chrom": "{}", "pos": {}, "ref": "{}", "alt": "{}", "hgvs": "{}"}}"#,
-                            record.chrom,
-                            record.pos,
-                            record.reference,
-                            record.alternate.get(i).unwrap_or(&String::new()),
-                            hgvs
+                            record.chrom, record.pos, record.reference, alt, hgvs
                         )?;
                     }
                     _ => {
                         writeln!(
                             handle,
                             "{}:{} {}/{} -> {}",
-                            record.chrom,
-                            record.pos,
-                            record.reference,
-                            record.alternate.get(i).unwrap_or(&String::new()),
-                            hgvs
+                            record.chrom, record.pos, record.reference, alt, hgvs
                         )?;
                     }
                 }
             }
             Err(e) => {
-                writeln!(handle, "ERROR: {}:{} - {}", record.chrom, record.pos, e)?;
+                diagnostics.genomic_failure(record, &e);
+                genomic_failed.push(i);
             }
         }
     }
 
     // Also try transcript-specific conversion if DB is available
-    if !db.is_empty() {
+    if db.is_empty() {
+        diagnostics.record(record, &[], &genomic_failed);
+    } else {
         use ferro_hgvs::vcf::MultiIsoformAnnotator;
         let annotator = MultiIsoformAnnotator::new(db);
-        if let Ok((result, failures)) = annotator.annotate_with_failures(record) {
-            report_allele_failures(record, &failures);
+        let annotated = annotator.annotate_with_failures(record);
+        let failures = annotated.as_ref().map_or(&[][..], |(_, f)| f.as_slice());
+        diagnostics.record(record, failures, &genomic_failed);
+        if let Ok((result, _)) = &annotated {
             for ann in &result.annotations {
                 let hgvs = ann.hgvs_string();
                 match format {

@@ -342,6 +342,10 @@ impl<'a> VcfAnnotator<'a> {
     }
 
     /// Configure whether to include all transcripts
+    ///
+    /// When `false`, the separate INFO fields carry only the first
+    /// transcript's annotation of each ALT. The `ANN` field always carries
+    /// every annotation.
     pub fn include_all_transcripts(mut self, include: bool) -> Self {
         self.include_all_transcripts = include;
         self
@@ -354,6 +358,13 @@ impl<'a> VcfAnnotator<'a> {
     }
 
     /// Annotate a VCF record with INFO fields
+    ///
+    /// A literal ALT that cannot be converted is omitted and the record's
+    /// other ALTs are still annotated; reserved ALTs (`*`, `<NON_REF>`, …; see
+    /// [`is_reserved_allele`](super::is_reserved_allele)) are skipped. Nothing
+    /// in the returned record says which ALTs were omitted: use
+    /// [`annotate_into_with_failures`](Self::annotate_into_with_failures) for
+    /// that.
     pub fn annotate(&self, vcf: &VcfRecord) -> Result<VcfRecord, FerroError> {
         let mut annotated = vcf.clone();
         self.annotate_into(&mut annotated)?;
@@ -368,11 +379,12 @@ impl<'a> VcfAnnotator<'a> {
     /// record — chrom/ref/alt/id strings plus the INFO map. Records with no
     /// overlapping transcript are left untouched (and pay no allocation).
     ///
-    /// An alternate allele that cannot be annotated (a spanning-deletion `*`,
-    /// `<NON_REF>`, a symbolic `<DEL>`) is left out and the record's other
-    /// alleles are still annotated. Use
+    /// A literal alternate allele that cannot be converted is left out and the
+    /// record's other alleles are still annotated; reserved ALTs (`*`,
+    /// `<NON_REF>`, a symbolic `<DEL>`, breakends; see
+    /// [`is_reserved_allele`](super::is_reserved_allele)) are skipped. Use
     /// [`annotate_into_with_failures`](Self::annotate_into_with_failures) to
-    /// learn which alleles were left out.
+    /// learn which literal alleles were left out.
     pub fn annotate_into(&self, vcf: &mut VcfRecord) -> Result<(), FerroError> {
         self.annotate_into_with_failures(vcf).map(|_| ())
     }
@@ -381,16 +393,19 @@ impl<'a> VcfAnnotator<'a> {
     /// annotated.
     ///
     /// Same effect on `vcf` as [`annotate_into`](Self::annotate_into). Each
-    /// returned [`AlleleFailure`] names an (allele, transcript) pair that
-    /// contributed no annotation; the INFO fields carry the annotations of
-    /// every allele that did convert (#2292).
+    /// returned [`AlleleFailure`] names a literal (allele, transcript) pair that
+    /// could not be converted; the INFO fields carry the annotations of every
+    /// allele that did convert (#2292). Reserved ALTs are skipped and are not
+    /// returned as failures.
     ///
     /// A failed allele is **omitted** from the INFO fields rather than written
     /// as a `.` placeholder. None of the fields is `Number=A`: each is
     /// `Number=.`, a de-duplicated list across every (transcript, allele)
     /// pair (`GENE`, `TRANSCRIPT` and `CONSEQUENCE` are sets), so a value's
     /// position does not identify an allele and a placeholder would be read as
-    /// an annotation value without saying which allele it stood for.
+    /// an annotation value without saying which allele it stood for. With
+    /// [`use_ann_field`](Self::use_ann_field), each `ANN` entry's Allele
+    /// subfield names the ALT it was computed from.
     pub fn annotate_into_with_failures(
         &self,
         vcf: &mut VcfRecord,
@@ -398,18 +413,22 @@ impl<'a> VcfAnnotator<'a> {
         let annotator = MultiIsoformAnnotator::new(self.db);
         // `result` is owned (does not borrow `vcf`), so we can mutate `vcf`
         // below without a borrow conflict.
-        let (result, failures) = annotator.annotate_with_failures(vcf)?;
+        let detailed = annotator.annotate_detailed(vcf)?;
+        let (result, failures) = (detailed.result, detailed.failures);
 
         if result.annotations.is_empty() {
             return Ok(failures);
         }
 
         if self.use_ann_field {
-            // Build VEP/SnpEff-style ANN field
+            // Build VEP/SnpEff-style ANN field. Now that a record can be
+            // partly annotated, entries are no longer one per ALT in order, so
+            // the Allele subfield names the ALT each entry came from.
             let ann_values: Vec<String> = result
                 .annotations
                 .iter()
-                .map(|ann| self.build_ann_value(ann))
+                .zip(&detailed.alt_indices)
+                .map(|(ann, &alt_index)| self.build_ann_value(ann, &vcf.alternate[alt_index]))
                 .collect();
 
             vcf.info.insert(
@@ -418,21 +437,40 @@ impl<'a> VcfAnnotator<'a> {
             );
         } else {
             // Use separate INFO fields
-            self.add_info_fields(vcf, &result.annotations);
+            self.add_info_fields(vcf, &result.annotations, &detailed.alt_indices);
         }
 
         Ok(failures)
     }
 
     /// Add individual INFO fields from annotations
-    fn add_info_fields(&self, vcf: &mut VcfRecord, annotations: &[HgvsAnnotation]) {
+    ///
+    /// `alt_indices[i]` is the ALT that `annotations[i]` was computed from.
+    /// Without [`include_all_transcripts`](Self::include_all_transcripts), each
+    /// ALT contributes only its first annotation, so every converted ALT is
+    /// still represented.
+    fn add_info_fields(
+        &self,
+        vcf: &mut VcfRecord,
+        annotations: &[HgvsAnnotation],
+        alt_indices: &[usize],
+    ) {
         // Collect values for each field
         let mut genes: Vec<String> = Vec::new();
         let mut hgvs_c: Vec<String> = Vec::new();
         let mut consequences: Vec<String> = Vec::new();
         let mut transcripts: Vec<String> = Vec::new();
 
-        for ann in annotations {
+        let mut seen_alts: Vec<usize> = Vec::new();
+        for (ann, &alt_index) in annotations.iter().zip(alt_indices) {
+            // Only the first annotation of each ALT if not including all
+            if !self.include_all_transcripts {
+                if seen_alts.contains(&alt_index) {
+                    continue;
+                }
+                seen_alts.push(alt_index);
+            }
+
             // Gene
             if let Some(ref gene) = ann.gene_symbol {
                 if !genes.contains(gene) {
@@ -469,11 +507,6 @@ impl<'a> VcfAnnotator<'a> {
             if !consequences.contains(&cons_str) {
                 consequences.push(cons_str);
             }
-
-            // Only include first if not including all
-            if !self.include_all_transcripts {
-                break;
-            }
         }
 
         // Add non-empty fields
@@ -503,7 +536,7 @@ impl<'a> VcfAnnotator<'a> {
     }
 
     /// Build a VEP/SnpEff-style ANN value
-    fn build_ann_value(&self, ann: &HgvsAnnotation) -> String {
+    fn build_ann_value(&self, ann: &HgvsAnnotation, allele: &str) -> String {
         // Format: Allele|Consequence|IMPACT|Gene|Gene_ID|Feature_Type|Feature|Biotype|HGVS.c|HGVS.p|...
         let consequence = determine_consequence(ann);
         let gene = ann.gene_symbol.as_deref().unwrap_or("");
@@ -517,7 +550,7 @@ impl<'a> VcfAnnotator<'a> {
 
         format!(
             "{}|{}|{}|{}||transcript|{}|{}|{}|",
-            "", // Allele (empty, use VCF ALT)
+            allele,
             consequence.so_term(),
             consequence.impact(),
             gene,
@@ -528,6 +561,9 @@ impl<'a> VcfAnnotator<'a> {
     }
 
     /// Annotate multiple records
+    ///
+    /// Each record is annotated as by [`annotate`](Self::annotate): an
+    /// unconvertible ALT is omitted without being reported.
     pub fn annotate_batch(&self, records: &[VcfRecord]) -> Vec<Result<VcfRecord, FerroError>> {
         records.iter().map(|vcf| self.annotate(vcf)).collect()
     }
@@ -567,6 +603,7 @@ pub fn generate_info_header_lines() -> Vec<String> {
 mod tests {
     use super::*;
     use crate::reference::transcript::{Exon, GenomeBuild, ManeStatus, Strand, Transcript};
+    use crate::vcf::test_support::record_with_alts;
     use std::sync::OnceLock;
 
     fn create_test_db() -> TranscriptDb {
@@ -642,21 +679,20 @@ mod tests {
         assert!(annotated.info.contains_key(INFO_ANN));
     }
 
-    fn record_with_alts(alts: &[&str]) -> VcfRecord {
-        VcfRecord::new(
-            "chr1".to_string(),
-            1050,
-            "A".to_string(),
-            alts.iter().map(|a| a.to_string()).collect(),
-        )
-    }
-
-    /// #2292: `G,*` must carry the same INFO fields as `G` alone (it used to
-    /// carry none), and the `*` is returned as a failure rather than dropped
-    /// silently. Holds for both the separate-field and the `ANN` layouts.
+    /// #2292: a record must carry the same INFO fields as its valid ALT alone
+    /// (it used to carry none) whether its other ALT is reserved (`*`,
+    /// skipped silently) or a literal that fails to convert (`X`, returned as
+    /// a failure). Holds for both the separate-field and the `ANN` layouts.
     #[test]
     fn unconvertible_alt_does_not_blank_the_info_fields() {
         let db = create_test_db();
+        let x_failure = AlleleFailure {
+            alt_index: 1,
+            alt: "X".to_string(),
+            transcript: "NM_000088.3".to_string(),
+            error: "Coordinate conversion error: Invalid alternate base: X".to_string(),
+            annotated_elsewhere: false,
+        };
         for use_ann in [false, true] {
             let annotator = VcfAnnotator::new(&db).use_ann_field(use_ann);
 
@@ -665,32 +701,60 @@ mod tests {
                 .annotate_into_with_failures(&mut alone)
                 .unwrap()
                 .is_empty());
-
-            let mut with_star = record_with_alts(&["G", "*"]);
-            let failures = annotator
-                .annotate_into_with_failures(&mut with_star)
-                .unwrap();
-
             assert!(!alone.info.is_empty(), "ann={use_ann}");
-            assert_eq!(with_star.info, alone.info, "ann={use_ann}");
-            assert_eq!(
-                failures,
-                vec![AlleleFailure {
-                    alt_index: 1,
-                    alt: "*".to_string(),
-                    transcript: "NM_000088.3".to_string(),
-                    error: "Coordinate conversion error: Invalid alternate base: *".to_string(),
-                }],
-                "ann={use_ann}"
-            );
+
+            for (bad, expected) in [("*", vec![]), ("X", vec![x_failure.clone()])] {
+                let mut record = record_with_alts(&["G", bad]);
+                let failures = annotator.annotate_into_with_failures(&mut record).unwrap();
+                assert_eq!(record.info, alone.info, "ann={use_ann} bad={bad}");
+                assert_eq!(failures, expected, "ann={use_ann} bad={bad}");
+            }
         }
 
         let annotator = VcfAnnotator::new(&db);
-        let annotated = annotator.annotate(&record_with_alts(&["G", "*"])).unwrap();
+        let annotated = annotator.annotate(&record_with_alts(&["G", "X"])).unwrap();
         assert_eq!(
             annotated.get_info_str(INFO_HGVS_C).as_deref(),
             Some("NM_000088.3:c.2A>G")
         );
+    }
+
+    /// A record whose only ALTs are reserved is left untouched, with no
+    /// failure: there is nothing to annotate and nothing went wrong.
+    #[test]
+    fn reserved_only_record_keeps_empty_info_and_reports_no_failure() {
+        let db = create_test_db();
+        for use_ann in [false, true] {
+            let annotator = VcfAnnotator::new(&db).use_ann_field(use_ann);
+            for alts in [&["*"][..], &["<NON_REF>"], &["*", "<NON_REF>"]] {
+                let mut record = record_with_alts(alts);
+                let failures = annotator.annotate_into_with_failures(&mut record).unwrap();
+                assert!(record.info.is_empty(), "ann={use_ann} {alts:?}");
+                assert!(failures.is_empty(), "ann={use_ann} {alts:?}");
+            }
+        }
+    }
+
+    /// With `ANN`, each entry's Allele subfield names the ALT it came from, so
+    /// a partly annotated record still says which ALT each entry describes.
+    #[test]
+    fn ann_allele_subfield_names_the_source_alt() {
+        let db = create_test_db();
+        let annotator = VcfAnnotator::new(&db).use_ann_field(true);
+
+        let alleles = |alts: &[&str]| -> Vec<String> {
+            let annotated = annotator.annotate(&record_with_alts(alts)).unwrap();
+            annotated
+                .get_info_str(INFO_ANN)
+                .unwrap()
+                .split(',')
+                .map(|entry| entry.split('|').next().unwrap().to_string())
+                .collect()
+        };
+
+        assert_eq!(alleles(&["G", "C"]), vec!["G", "C"]);
+        assert_eq!(alleles(&["X", "C"]), vec!["C"]);
+        assert_eq!(alleles(&["*", "G"]), vec!["G"]);
     }
 
     #[test]
@@ -784,6 +848,44 @@ mod tests {
         let annotator = VcfAnnotator::new(&db).include_all_transcripts(false);
         let annotated = annotator.annotate(&vcf).unwrap();
         assert!(annotated.info.contains_key(INFO_GENE));
+    }
+
+    /// With `include_all_transcripts(false)` every converted ALT contributes
+    /// its first transcript's annotation; the limit is per ALT, not per
+    /// record, so the second ALT is not dropped (#2292).
+    #[test]
+    fn first_transcript_limit_applies_per_alt() {
+        let mut db = create_test_db();
+        let mut second = db.get("NM_000088.3").unwrap().clone();
+        second.id = "NM_000089.1".to_string();
+        db.add(second);
+
+        let info = |all: bool, alts: &[&str]| -> (Vec<String>, String) {
+            let annotator = VcfAnnotator::new(&db).include_all_transcripts(all);
+            let annotated = annotator.annotate(&record_with_alts(alts)).unwrap();
+            let hgvs_c = annotated
+                .get_info_str(INFO_HGVS_C)
+                .unwrap()
+                .split(',')
+                .map(str::to_string)
+                .collect();
+            (hgvs_c, annotated.get_info_str(INFO_TRANSCRIPT).unwrap())
+        };
+
+        let first_only = (
+            vec![
+                "NM_000088.3:c.2A>G".to_string(),
+                "NM_000088.3:c.2A>C".to_string(),
+            ],
+            "NM_000088.3".to_string(),
+        );
+        assert_eq!(info(false, &["G", "C"]), first_only);
+        assert_eq!(info(false, &["X", "G", "C"]), first_only);
+        assert_eq!(info(false, &["*", "G", "C"]), first_only);
+
+        let (all_c, all_tx) = info(true, &["G", "C"]);
+        assert_eq!(all_c.len(), 4, "{all_c:?}");
+        assert_eq!(all_tx, "NM_000088.3,NM_000089.1");
     }
 
     #[test]

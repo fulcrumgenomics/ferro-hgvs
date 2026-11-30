@@ -9,6 +9,28 @@ use std::fmt;
 
 use crate::reference::transcript::GenomeBuild;
 
+/// Whether `alt` is an ALT value the VCF specification reserves for something
+/// other than a literal allele sequence, so it can never be written as an HGVS
+/// variant:
+///
+/// - `.`, the missing value (a monomorphic site);
+/// - `*`, an allele missing because of an overlapping deletion;
+/// - a symbolic allele in angle brackets: `<NON_REF>`, `<*>`, `<DEL>`, …;
+/// - a breakend: `G]17:198982]`, `[13:123456[T`, or a single breakend such as
+///   `G.` or `.A`.
+///
+/// These are routine in gVCF and joint-called data. Annotation skips them
+/// without reporting an [`AlleleFailure`](super::AlleleFailure); that type is
+/// reserved for a literal allele that could not be converted.
+pub fn is_reserved_allele(alt: &str) -> bool {
+    alt == "."
+        || alt == "*"
+        || (alt.len() >= 2 && alt.starts_with('<') && alt.ends_with('>'))
+        || alt.contains('[')
+        || alt.contains(']')
+        || (alt.len() >= 2 && (alt.starts_with('.') || alt.ends_with('.')))
+}
+
 /// A single VCF record representing one variant
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VcfRecord {
@@ -263,7 +285,13 @@ impl fmt::Display for VcfRecord {
             self.pos,
             self.id.as_deref().unwrap_or("."),
             self.reference,
-            self.alternate.join(","),
+            // An empty ALT list is a monomorphic site; VCF spells it `.`, and
+            // an empty column would make the line unparseable.
+            if self.alternate.is_empty() {
+                ".".to_string()
+            } else {
+                self.alternate.join(",")
+            },
             self.quality.map_or(".".to_string(), |q| q.to_string()),
             self.filter.as_deref().unwrap_or("PASS"),
         )?;
@@ -313,6 +341,39 @@ impl fmt::Display for VcfRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_alleles_are_classified() {
+        for alt in [
+            ".",
+            "*",
+            "<NON_REF>",
+            "<*>",
+            "<DEL>",
+            "<INS:ME:ALU>",
+            "G]17:198982]",
+            "]13:123456]T",
+            "C[2:321682[",
+            "[17:198983[A",
+            "G.",
+            ".A",
+        ] {
+            assert!(is_reserved_allele(alt), "{alt} should be reserved");
+        }
+        for alt in ["A", "G", "ACGT", "N", "X", "", "<", "É"] {
+            assert!(!is_reserved_allele(alt), "{alt} is a literal allele");
+        }
+    }
+
+    /// A monomorphic site has no ALT; the ALT column must read `.`, not be
+    /// empty (an empty column is not valid VCF).
+    #[test]
+    fn display_writes_a_missing_alt_as_dot() {
+        let record = VcfRecord::new("chr1".to_string(), 100, "A".to_string(), Vec::new());
+        let line = record.to_string();
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols[4], ".", "{line}");
+    }
 
     #[test]
     fn test_new_record() {

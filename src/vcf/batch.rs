@@ -97,6 +97,13 @@ impl BatchConfig {
 }
 
 /// Batch processor for VCF records
+///
+/// Records are annotated with [`VcfAnnotator::annotate`], so within a record a
+/// literal ALT that cannot be converted is omitted from the INFO fields while
+/// the record's other ALTs are still annotated, and reserved ALTs (`*`,
+/// `<NON_REF>`, …) are skipped. The omitted alleles are not reported here; use
+/// [`VcfAnnotator::annotate_into_with_failures`] per record to learn which they
+/// were.
 pub struct BatchProcessor<'a> {
     /// Transcript database
     db: &'a TranscriptDb,
