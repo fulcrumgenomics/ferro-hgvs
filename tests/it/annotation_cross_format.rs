@@ -631,7 +631,7 @@ fn annotate_vcf_minus_strand_agrees_across_formats() {
             1640,
             "AAC",
             "A",
-            "NM_000002.1:c.9_10delGT",
+            "NM_000002.1:c.9_10del",
             "frameshift_variant",
         ),
         // Deletes g.1652-1653, c.-2 and c.-3: wholly in the 5' UTR.
@@ -639,7 +639,7 @@ fn annotate_vcf_minus_strand_agrees_across_formats() {
             1651,
             "ACG",
             "A",
-            "NM_000002.1:c.-3_-2delCG",
+            "NM_000002.1:c.-3_-2del",
             "5_prime_UTR_variant",
         ),
         // Replaces g.1640-1641, c.11 and c.10; the delins classifier reports
@@ -658,7 +658,7 @@ fn annotate_vcf_minus_strand_agrees_across_formats() {
             1649,
             "AAC",
             "A",
-            "NM_000002.1:c.-1_1delGT",
+            "NM_000002.1:c.-1_1del",
             "frameshift_variant",
         ),
         // Replaces g.1650-1651, c.1 and c.-1: two bases for two, in frame
@@ -703,14 +703,31 @@ fn annotate_vcf_minus_strand_agrees_across_formats() {
 }
 
 /// A deletion crossing an exon/intron edge names both ends, read from GFF3
-/// and from GTF, instead of collapsing onto its exonic end (#2291), and one
-/// that removes a canonical splice-site base is a splice-site variant.
+/// and from GTF, instead of collapsing onto its exonic end (#2291), states no
+/// deleted bases (#2293), and one that removes a canonical splice-site base is
+/// a splice-site variant.
 #[test]
 fn annotate_vcf_range_deletion_across_an_exon_edge_agrees_across_formats() {
     use ferro_hgvs::vcf::{
-        percent_decode_info_value, InfoValue, VcfAnnotator, VcfRecord, INFO_CONSEQUENCE,
+        percent_decode_info_value, InfoValue, VcfAnnotator, VcfRecord, INFO_ANN, INFO_CONSEQUENCE,
         INFO_HGVS_C,
     };
+
+    // ANN is an alternative output mode, not an extra field on the default output.
+    fn assert_high_ann_impact(
+        db: &ferro_hgvs::reference::loader::TranscriptDb,
+        record: &VcfRecord,
+        format: &str,
+    ) {
+        let annotated = VcfAnnotator::new(db)
+            .use_ann_field(true)
+            .annotate(record)
+            .unwrap();
+        let ann = annotated
+            .get_info_str(INFO_ANN)
+            .unwrap_or_else(|| panic!("{format} expected ANN string"));
+        assert_eq!(ann.split('|').nth(2), Some("HIGH"), "{format}");
+    }
 
     let (gff, gtf) = two_exon_coding_transcript_files();
     let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
@@ -729,12 +746,9 @@ fn annotate_vcf_range_deletion_across_an_exon_edge_agrees_across_formats() {
             Some(InfoValue::String(s)) => percent_decode_info_value(s),
             other => panic!("{format} {key}: got {other:?}"),
         };
-        assert_eq!(
-            get(INFO_HGVS_C),
-            "NM_000001.1:c.150_151+2delAAAA",
-            "{format}"
-        );
+        assert_eq!(get(INFO_HGVS_C), "NM_000001.1:c.150_151+2del", "{format}");
         assert_eq!(get(INFO_CONSEQUENCE), "splice_region_variant", "{format}");
+        assert_high_ann_impact(db, &record, format);
     }
 
     // Deletes g.300-450: c.151 through c.152-50. It removes +1, so it is a
@@ -749,12 +763,13 @@ fn annotate_vcf_range_deletion_across_an_exon_edge_agrees_across_formats() {
         };
         assert_eq!(get(INFO_HGVS_C), "NM_000001.1:c.151_152-50del", "{format}");
         assert_eq!(get(INFO_CONSEQUENCE), "splice_region_variant", "{format}");
+        assert_high_ann_impact(db, &record, format);
     }
 
     // Over a 2-bp intron (g.2100-2101), a 4-base deletion of g.2099-2102
     // is c.90, the whole intron and c.91. The transcript interval holds two
-    // bases, so the four deleted ones are not stated (a deletion this short
-    // otherwise keeps them).
+    // bases, and like every deletion (#2293) it states none of the deleted
+    // ones.
     let gff = write_with_suffix(
         ".gff3",
         "##gff-version 3\n\
@@ -783,14 +798,13 @@ fn annotate_vcf_range_deletion_across_an_exon_edge_agrees_across_formats() {
     );
     for (format, db) in [("GFF3", &db_gff), ("GTF", &db_gtf)] {
         let annotated = VcfAnnotator::new(db).annotate(&record).unwrap();
-        match annotated.info.get(INFO_HGVS_C) {
-            Some(InfoValue::String(s)) => assert_eq!(
-                percent_decode_info_value(s),
-                "NM_000003.1:c.90_91del",
-                "{format}"
-            ),
-            other => panic!("{format} HGVS_C: got {other:?}"),
-        }
+        let get = |key: &str| match annotated.info.get(key) {
+            Some(InfoValue::String(s)) => percent_decode_info_value(s),
+            other => panic!("{format} {key}: got {other:?}"),
+        };
+        assert_eq!(get(INFO_HGVS_C), "NM_000003.1:c.90_91del", "{format}");
+        assert_eq!(get(INFO_CONSEQUENCE), "splice_region_variant", "{format}");
+        assert_high_ann_impact(db, &record, format);
     }
 }
 
@@ -803,9 +817,7 @@ fn one_base_exon_intronic_deletion_round_trips_across_formats() {
     use ferro_hgvs::hgvs::variant::HgvsVariant;
     use ferro_hgvs::vcf::{VcfRecord, VcfToHgvsConverter};
 
-    for (strand, pos, expected_bases, expected_end) in
-        [("+", 1999, "AA", 2001), ("-", 1998, "TT", 1999)]
-    {
+    for (strand, pos, expected_end) in [("+", 1999, 2001), ("-", 1998, 1999)] {
         let mut gff = format!(
             "##gff-version 3\nchr1\t.\tncRNA\t1000\t3099\t.\t{strand}\t.\tID=NR_000001.1\n"
         );
@@ -835,10 +847,7 @@ fn one_base_exon_intronic_deletion_round_trips_across_formats() {
             );
             let annotations = VcfToHgvsConverter::new(tx).convert(&record).unwrap();
             assert_eq!(annotations.len(), 1);
-            assert_eq!(
-                annotations[0].hgvs_string(),
-                format!("NR_000001.1:n.101_101+1del{expected_bases}")
-            );
+            assert_eq!(annotations[0].hgvs_string(), "NR_000001.1:n.101_101+1del");
             let HgvsVariant::Tx(v) = &annotations[0].variant else {
                 panic!("expected n. annotation")
             };
@@ -905,9 +914,9 @@ fn annotate_vcf_deletion_across_the_stop_codon_agrees_across_formats() {
     let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
     // (VCF POS, HGVS_C, CONSEQUENCE) for `AAA` > `A`, deleting POS+1 and POS+2.
     let cases = [
-        (648, "NM_000001.1:c.301_302delAA", "frameshift_variant"),
-        (649, "NM_000001.1:c.302_*1delAA", "sequence_variant"),
-        (650, "NM_000001.1:c.*1_*2delAA", "3_prime_UTR_variant"),
+        (648, "NM_000001.1:c.301_302del", "frameshift_variant"),
+        (649, "NM_000001.1:c.302_*1del", "sequence_variant"),
+        (650, "NM_000001.1:c.*1_*2del", "3_prime_UTR_variant"),
     ];
     for (format, db) in [("GFF3", &db_gff), ("GTF", &db_gtf)] {
         for (pos, expected_hgvs, expected_consequence) in cases {
