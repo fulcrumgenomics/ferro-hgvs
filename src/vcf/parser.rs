@@ -12,7 +12,7 @@ use nvcf::variant::record::{AlternateBases, Filters, Ids};
 use crate::error::FerroError;
 use crate::reference::transcript::GenomeBuild;
 
-use super::record::{InfoValue, VcfRecord};
+use super::record::{percent_encode_info_value, InfoValue, VcfRecord};
 
 /// A parsed VCF file header
 #[derive(Debug, Clone)]
@@ -92,18 +92,24 @@ impl<R: BufRead> VcfReader<R> {
 
     /// Read the next VCF record
     pub fn read_record(&mut self) -> Result<Option<VcfRecord>, FerroError> {
-        let mut record = nvcf::variant::RecordBuf::default();
-
-        match self.inner.read_record_buf(&self.header.inner, &mut record) {
-            Ok(0) => Ok(None), // EOF
-            Ok(_) => {
-                let vcf_record = convert_record(&record, self.genome_build, &self.header)?;
-                Ok(Some(vcf_record))
-            }
-            Err(e) => Err(FerroError::Io {
-                msg: format!("Failed to parse VCF record: {}", e),
-            }),
+        let io_error = |e: std::io::Error| FerroError::Io {
+            msg: format!("Failed to parse VCF record: {}", e),
+        };
+        // Read the raw line first, so INFO string values can be kept as
+        // written (see `convert_info_value`), then build the typed record.
+        let mut raw = nvcf::Record::default();
+        if self.inner.read_record(&mut raw).map_err(io_error)? == 0 {
+            return Ok(None); // EOF
         }
+        let record = nvcf::variant::RecordBuf::try_from_variant_record(&self.header.inner, &raw)
+            .map_err(io_error)?;
+        let vcf_record = convert_record(
+            &record,
+            raw.info().as_ref(),
+            self.genome_build,
+            &self.header,
+        )?;
+        Ok(Some(vcf_record))
     }
 
     /// Iterate over all records in the VCF file
@@ -160,6 +166,7 @@ impl<R: BufRead> Iterator for VcfRecordIterator<R> {
 /// Convert a noodles VCF record to our VcfRecord type
 fn convert_record(
     record: &nvcf::variant::RecordBuf,
+    raw_info: &str,
     genome_build: GenomeBuild,
     header: &VcfHeader,
 ) -> Result<VcfRecord, FerroError> {
@@ -224,12 +231,17 @@ fn convert_record(
         }
     };
 
-    // INFO fields - use the RecordBuf's typed info field directly
+    // INFO fields - use the RecordBuf's typed info field directly, with each
+    // value's text as written in the line for string values.
+    let raw_values: std::collections::HashMap<&str, &str> = raw_info
+        .split(';')
+        .filter_map(|field| field.split_once('='))
+        .collect();
     let mut info = std::collections::HashMap::new();
     for (key, value) in record.info().as_ref() {
         let key_str = key.to_string();
         if let Some(v) = value {
-            let info_value = convert_info_value(v);
+            let info_value = convert_info_value(v, raw_values.get(key.as_str()).copied());
             info.insert(key_str, info_value);
         } else {
             info.insert(key_str, InfoValue::Flag);
@@ -294,7 +306,23 @@ fn convert_record(
 }
 
 /// Convert a noodles INFO value to our InfoValue type
-fn convert_info_value(value: &nvcf::variant::record_buf::info::field::Value) -> InfoValue {
+///
+/// noodles percent-decodes string and character values on read. A
+/// [`InfoValue::Character`] is encoded again when written (see its `Display`),
+/// and a character array is held encoded like a string array. An
+/// [`InfoValue::String`] or [`InfoValue::StringArray`] holds the text as
+/// written to the file instead, like the values the annotator adds, so
+/// `VcfRecord`'s `Display` writes each unchanged: a decoded `=`, `;` or `,`
+/// would otherwise end the value early. That text comes from `raw`, the value
+/// as it appears in the record's INFO column, through [`encode_raw_info_value`]
+/// rather than by re-encoding the decoded value: re-encoding cannot restore an
+/// escape for a character [`percent_encode_info_value`] leaves literal, such
+/// as `%7C` for a `|` inside one ANN subfield, which would otherwise come back
+/// as an extra ANN field. Without `raw` the decoded value is re-encoded.
+fn convert_info_value(
+    value: &nvcf::variant::record_buf::info::field::Value,
+    raw: Option<&str>,
+) -> InfoValue {
     use nvcf::variant::record_buf::info::field::Value;
 
     match value {
@@ -302,7 +330,9 @@ fn convert_info_value(value: &nvcf::variant::record_buf::info::field::Value) -> 
         Value::Float(v) => InfoValue::Float(*v as f64),
         Value::Flag => InfoValue::Flag,
         Value::Character(v) => InfoValue::Character(*v),
-        Value::String(v) => InfoValue::String(v.clone()),
+        Value::String(v) => InfoValue::String(
+            raw.map_or_else(|| percent_encode_info_value(v), encode_raw_info_value),
+        ),
         Value::Array(arr) => {
             use nvcf::variant::record_buf::info::field::value::Array;
             match arr {
@@ -318,17 +348,55 @@ fn convert_info_value(value: &nvcf::variant::record_buf::info::field::Value) -> 
                 Array::Character(vals) => {
                     let chars: Vec<String> = vals
                         .iter()
-                        .filter_map(|v| v.map(|c| c.to_string()))
+                        .filter_map(|v| v.map(|c| percent_encode_info_value(&c.to_string())))
                         .collect();
                     InfoValue::StringArray(chars)
                 }
                 Array::String(vals) => {
-                    let strs: Vec<String> = vals.iter().filter_map(|v| v.clone()).collect();
+                    // A missing element (`.`) is dropped, as noodles reads it
+                    // as `None`.
+                    let strs: Vec<String> = match raw {
+                        Some(raw) => raw
+                            .split(',')
+                            .filter(|v| *v != ".")
+                            .map(encode_raw_info_value)
+                            .collect(),
+                        None => vals
+                            .iter()
+                            .filter_map(|v| v.as_deref().map(percent_encode_info_value))
+                            .collect(),
+                    };
                     InfoValue::StringArray(strs)
                 }
             }
         }
     }
+}
+
+/// Encode one INFO value as written in the input line for VCF 4.3 output.
+///
+/// The `%XX` escapes already in `raw` are kept as written, so `%7C` stays
+/// `%7C`. A reserved character the input wrote literally, which a VCF 4.2
+/// file may do (`=`, or `,` in a `Number=1` value), is encoded as
+/// [`percent_encode_info_value`] would, as is a `%` that does not start an
+/// escape.
+fn encode_raw_info_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut start = 0;
+    for (i, c) in raw.char_indices() {
+        let is_escape = c == '%'
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit);
+        if is_escape || !matches!(c, '%' | ';' | '=' | ',' | '\r' | '\n' | '\t') {
+            continue;
+        }
+        out.push_str(&raw[start..i]);
+        out.push_str(&percent_encode_info_value(&raw[i..i + c.len_utf8()]));
+        start = i + c.len_utf8();
+    }
+    out.push_str(&raw[start..]);
+    out
 }
 
 /// Format a per-sample FORMAT field value as canonical VCF text.
@@ -353,17 +421,33 @@ fn format_sample_value(value: &nvcf::variant::record_buf::samples::sample::Value
             .join(",")
     }
 
+    /// noodles percent-decodes a string or character value on read; encode
+    /// it again, including `:`, which separates sample fields.
+    fn encode(value: &str) -> String {
+        percent_encode_info_value(value).replace(':', "%3A")
+    }
+
     match value {
         Value::Integer(v) => v.to_string(),
         Value::Float(v) => v.to_string(),
-        Value::Character(v) => v.to_string(),
-        Value::String(v) => v.clone(),
+        Value::Character(v) => encode(&v.to_string()),
+        Value::String(v) => encode(v),
         Value::Genotype(genotype) => format_genotype(genotype),
         Value::Array(array) => match array {
             Array::Integer(values) => join_array(values),
             Array::Float(values) => join_array(values),
-            Array::Character(values) => join_array(values),
-            Array::String(values) => join_array(values),
+            Array::Character(values) => join_array(
+                &values
+                    .iter()
+                    .map(|v| v.map(|c| encode(&c.to_string())))
+                    .collect::<Vec<_>>(),
+            ),
+            Array::String(values) => join_array(
+                &values
+                    .iter()
+                    .map(|v| v.as_deref().map(encode))
+                    .collect::<Vec<_>>(),
+            ),
         },
     }
 }
@@ -616,6 +700,114 @@ chr1	100	.	A	G,T	30	PASS	DP=50;AF=0.1,0.2
 
         // Second record should have empty INFO
         assert!(records[1].info.is_empty() || !records[1].info.contains_key("DP"));
+    }
+
+    /// A string INFO value keeps its `%XX` escapes from read to write, so a
+    /// reserved character inside a value cannot end the value, the key/value
+    /// pair or the list element early when the record is written back out.
+    #[test]
+    fn test_string_info_values_keep_percent_encoding_through_write() {
+        let vcf = "##fileformat=VCFv4.3\n\
+                   ##contig=<ID=chr1,length=1000>\n\
+                   ##INFO=<ID=NOTE,Number=1,Type=String,Description=\"n\">\n\
+                   ##INFO=<ID=L,Number=.,Type=String,Description=\"l\">\n\
+                   #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                   chr1\t151\t.\tA\tG\t.\tPASS\tNOTE=a%3Db%3Bc;L=x%2Cy,z\n";
+        let records: Vec<_> = parse_vcf_string(vcf)
+            .unwrap()
+            .records()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let line = records[0].to_string();
+        let info = line.split('\t').nth(7).unwrap();
+        assert_eq!(info, "L=x%2Cy,z;NOTE=a%3Db%3Bc");
+    }
+
+    /// An escape for a character the encoder leaves literal (`%7C` for `|`)
+    /// is kept as written too, so a `|` inside one ANN subfield does not add a
+    /// field when the record is written back out.
+    #[test]
+    fn test_string_info_values_keep_escapes_the_encoder_leaves_literal() {
+        let vcf = "##fileformat=VCFv4.3\n\
+                   ##INFO=<ID=ANN,Number=.,Type=String,Description=\"a\">\n\
+                   ##INFO=<ID=NOTE,Number=1,Type=String,Description=\"n\">\n\
+                   #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                   chr1\t151\t.\tA\tG\t.\tPASS\tANN=G|x|A%7CB|y,T|z;NOTE=p%3Eq%7Cr\n";
+        let records: Vec<_> = parse_vcf_string(vcf)
+            .unwrap()
+            .records()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let line = records[0].to_string();
+        let info = line.split('\t').nth(7).unwrap();
+        assert_eq!(info, "ANN=G|x|A%7CB|y,T|z;NOTE=p%3Eq%7Cr");
+    }
+
+    /// A VCF 4.2 input may write a reserved character literally; it is
+    /// encoded on output, under the VCF 4.3 header, while the escapes the
+    /// input already wrote are kept.
+    #[test]
+    fn test_string_info_values_encode_literal_reserved_characters() {
+        let vcf = "##fileformat=VCFv4.2\n\
+                   ##INFO=<ID=NOTE,Number=1,Type=String,Description=\"n\">\n\
+                   ##INFO=<ID=L,Number=.,Type=String,Description=\"l\">\n\
+                   #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                   chr1\t151\t.\tA\tG\t.\tPASS\tNOTE=c.2A=,x%7Cy 50%;L=a=b,c%3Dd\n";
+        let records: Vec<_> = parse_vcf_string(vcf)
+            .unwrap()
+            .records()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let line = records[0].to_string();
+        let info = line.split('\t').nth(7).unwrap();
+        assert_eq!(info, "L=a%3Db,c%3Dd;NOTE=c.2A%3D%2Cx%7Cy 50%25");
+    }
+
+    /// A string FORMAT value keeps its escapes too, `%3A` included: a decoded
+    /// `:` would split the sample column into one more field than FORMAT has.
+    #[test]
+    fn test_string_sample_values_keep_percent_encoding_through_write() {
+        let vcf = "##fileformat=VCFv4.3\n\
+                   ##contig=<ID=chr1,length=1000>\n\
+                   ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+                   ##FORMAT=<ID=N,Number=1,Type=String,Description=\"n\">\n\
+                   #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+                   chr1\t151\t.\tA\tG\t.\tPASS\t.\tGT:N\t0/1:a%3Ab%3Dc\n";
+        let records: Vec<_> = parse_vcf_string(vcf)
+            .unwrap()
+            .records()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let line = records[0].to_string();
+        let columns: Vec<&str> = line.split('\t').collect();
+        assert_eq!(columns[9], "0/1:a%3Ab%3Dc");
+    }
+
+    /// noodles percent-decodes a `Character` value on the raw-record path
+    /// too, so a decoded `;`, `,` or `=` in INFO, or `:` in FORMAT, is encoded
+    /// again on output rather than ending the value or adding a sample field.
+    /// An ordinary character is written unchanged.
+    #[test]
+    fn test_character_values_are_encoded_through_write() {
+        let vcf = "##fileformat=VCFv4.3\n\
+                   ##contig=<ID=chr1,length=1000>\n\
+                   ##INFO=<ID=C,Number=1,Type=Character,Description=\"c\">\n\
+                   ##INFO=<ID=O,Number=1,Type=Character,Description=\"o\">\n\
+                   ##INFO=<ID=CL,Number=.,Type=Character,Description=\"l\">\n\
+                   ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+                   ##FORMAT=<ID=FC,Number=1,Type=Character,Description=\"f\">\n\
+                   ##FORMAT=<ID=FL,Number=.,Type=Character,Description=\"f\">\n\
+                   #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+                   chr1\t151\t.\tA\tG\t.\tPASS\tC=%3B;CL=%3D,x;O=x\tGT:FC:FL\t0/1:%3A:%3A,y\n";
+        let records: Vec<_> = parse_vcf_string(vcf)
+            .unwrap()
+            .records()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let line = records[0].to_string();
+        let columns: Vec<&str> = line.split('\t').collect();
+        assert_eq!(columns[7], "C=%3B;CL=%3D,x;O=x");
+        assert_eq!(columns[9], "0/1:%3A:%3A,y");
     }
 
     /// VCF with FORMAT and per-sample genotype columns for sample-value tests.

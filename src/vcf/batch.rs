@@ -9,7 +9,9 @@ use std::path::Path;
 use crate::error::FerroError;
 use crate::reference::loader::TranscriptDb;
 
-use super::annotate::VcfAnnotator;
+use super::annotate::{
+    generate_info_header_lines, is_annotation_info_header_line, VcfAnnotator, VCF_FILEFORMAT_LINE,
+};
 use super::record::VcfRecord;
 
 /// Statistics from batch processing
@@ -159,6 +161,11 @@ impl<'a> BatchProcessor<'a> {
     }
 
     /// Stream process from reader to writer
+    ///
+    /// The output starts with [`VCF_FILEFORMAT_LINE`] and the annotation INFO
+    /// definitions, followed by the input's other header lines. An input
+    /// definition of one of the annotation INFO fields is replaced by the
+    /// generated one rather than repeated.
     pub fn process_stream<R: Read, W: Write>(
         &mut self,
         reader: R,
@@ -169,12 +176,22 @@ impl<'a> BatchProcessor<'a> {
 
         let mut batch = Vec::with_capacity(self.config.batch_size);
 
+        // The output declares VCF 4.3 because the INFO values the annotator
+        // writes are percent-encoded, and defines the fields it adds. The
+        // input's own `##fileformat=` line is replaced rather than repeated.
+        writeln!(buf_writer, "{}", VCF_FILEFORMAT_LINE)?;
+        for header in generate_info_header_lines() {
+            writeln!(buf_writer, "{}", header)?;
+        }
+
         for line in buf_reader.lines() {
             let line = line?;
 
             if line.starts_with('#') {
-                // Pass through header lines
-                writeln!(buf_writer, "{}", line)?;
+                // Pass through the other header lines
+                if !line.starts_with("##fileformat=") && !is_annotation_info_header_line(&line) {
+                    writeln!(buf_writer, "{}", line)?;
+                }
                 continue;
             }
 
@@ -585,6 +602,66 @@ mod tests {
 
         let stats = result.unwrap();
         assert!(stats.total > 0 || stats.failed > 0);
+    }
+
+    /// The output declares VCF 4.3, once and first, because the annotator's
+    /// INFO values are percent-encoded, and defines the INFO fields it adds.
+    #[test]
+    fn test_batch_processor_process_stream_writes_vcf_4_3_header() {
+        let db = create_test_db();
+        let mut processor = BatchProcessor::new(&db);
+
+        let input = b"##fileformat=VCFv4.2\n##source=x\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t1050\t.\tA\tG\t.\t.\t.\n";
+        let mut output = Vec::new();
+        processor.process_stream(&input[..], &mut output).unwrap();
+        let out = String::from_utf8(output).unwrap();
+
+        assert_eq!(out.lines().next(), Some(VCF_FILEFORMAT_LINE));
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.starts_with("##fileformat="))
+                .count(),
+            1
+        );
+        for header in generate_info_header_lines() {
+            assert!(out.lines().any(|l| l == header), "missing {header}");
+        }
+        assert!(out.lines().any(|l| l == "##source=x"));
+    }
+
+    /// An input that already defines an annotation INFO field (here `ANN`,
+    /// as a previously annotated file does) gets one definition of it, not
+    /// two, so the output still reads as VCF.
+    #[test]
+    fn test_batch_processor_process_stream_replaces_annotation_info_definitions() {
+        use crate::vcf::parse_vcf_string;
+
+        let db = create_test_db();
+        let mut processor = BatchProcessor::new(&db);
+
+        let input = b"##fileformat=VCFv4.3\n##INFO=<ID=ANN,Number=.,Type=String,Description=\"old\">\n##INFO=<ID=DP,Number=1,Type=Integer,Description=\"depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t1050\t.\tA\tG\t.\t.\t.\n";
+        let mut output = Vec::new();
+        processor.process_stream(&input[..], &mut output).unwrap();
+        let out = String::from_utf8(output).unwrap();
+
+        for header in generate_info_header_lines() {
+            assert_eq!(out.lines().filter(|l| *l == header).count(), 1, "{header}");
+        }
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.starts_with("##INFO=<ID=ANN,"))
+                .count(),
+            1
+        );
+        assert!(out
+            .lines()
+            .any(|l| l == "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"depth\">"));
+        let records: Vec<_> = parse_vcf_string(&out)
+            .unwrap()
+            .records()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(records.len(), 1);
     }
 
     #[test]

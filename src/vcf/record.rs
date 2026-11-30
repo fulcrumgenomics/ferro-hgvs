@@ -84,15 +84,19 @@ pub enum InfoValue {
     Integer(i64),
     /// Float value
     Float(f64),
-    /// String value
+    /// String value, held percent-encoded as written to the file (see
+    /// [`percent_encode_info_value`]); decode it with
+    /// [`percent_decode_info_value`] to read the text.
     String(String),
-    /// Character value
+    /// Character value, held decoded; `Display` percent-encodes it like a
+    /// string value (see [`percent_encode_info_value`]).
     Character(char),
     /// Multiple integer values
     IntegerArray(Vec<i64>),
     /// Multiple float values
     FloatArray(Vec<f64>),
-    /// Multiple string values
+    /// Multiple string values, each held percent-encoded like
+    /// [`InfoValue::String`].
     StringArray(Vec<String>),
 }
 
@@ -103,7 +107,9 @@ impl fmt::Display for InfoValue {
             InfoValue::Integer(v) => write!(f, "{}", v),
             InfoValue::Float(v) => write!(f, "{}", v),
             InfoValue::String(v) => write!(f, "{}", v),
-            InfoValue::Character(v) => write!(f, "{}", v),
+            InfoValue::Character(v) => {
+                write!(f, "{}", percent_encode_info_value(&v.to_string()))
+            }
             InfoValue::IntegerArray(v) => {
                 let s: Vec<_> = v.iter().map(|x| x.to_string()).collect();
                 write!(f, "{}", s.join(","))
@@ -115,6 +121,62 @@ impl fmt::Display for InfoValue {
             InfoValue::StringArray(v) => write!(f, "{}", v.join(",")),
         }
     }
+}
+
+/// Percent-encode one INFO value for VCF 4.3 output.
+///
+/// Encodes `%`, `;`, `=` and `,`, along with CR, LF and TAB, as `%XX`:
+/// the characters that would end an INFO entry, a key/value pair or a list
+/// value early, plus `%` itself so the escape stays unambiguous. HGVS uses
+/// `=` for an identity (`c.2A=`). VCF 4.3 (section 1.2) also lists `:`, but
+/// it is left literal: it is not a separator inside INFO, and HGVS_C keeps
+/// its usual `NM_...:c.` form, as VEP and SnpEff write it. Encode each value
+/// separately, before joining a `Number=.` list with `,` or an ANN entry with
+/// `|`: those separators must stay literal. Every other character is copied
+/// unchanged, including `|`, so a field inside an ANN entry must also have
+/// its `|` encoded (as `%7C`) or it adds a field.
+pub fn percent_encode_info_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ';' => out.push_str("%3B"),
+            '=' => out.push_str("%3D"),
+            ',' => out.push_str("%2C"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            '\t' => out.push_str("%09"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Decode `%XX` escapes in one INFO value.
+///
+/// The inverse of [`percent_encode_info_value`]. It also decodes escapes
+/// for characters that encoder leaves literal, such as `%3A` for `:` or
+/// VEP's `%3E` for `>`. Split the INFO list on `,` (and an ANN entry on `|`)
+/// before decoding, so an encoded `%2C` stays inside its value. A `%` not
+/// followed by two hex digits is kept as written. If the decoded bytes are not
+/// valid UTF-8 (for example a lone `%FF`), the value is returned undecoded.
+pub fn percent_decode_info_value(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| value.to_string())
 }
 
 impl VcfRecord {
@@ -373,6 +435,36 @@ mod tests {
         let line = record.to_string();
         let cols: Vec<&str> = line.split('\t').collect();
         assert_eq!(cols[4], ".", "{line}");
+    }
+
+    #[test]
+    fn test_percent_encode_info_value_reserved_characters() {
+        assert_eq!(percent_encode_info_value("c.2A="), "c.2A%3D");
+        assert_eq!(
+            percent_encode_info_value("NM_1.1:c.2A=;x,y%\r\n\t"),
+            "NM_1.1:c.2A%3D%3Bx%2Cy%25%0D%0A%09"
+        );
+        // `:` stays literal, as do `|` and `>`, which VCF 4.3 does not reserve.
+        assert_eq!(percent_encode_info_value("c.1A>G|x"), "c.1A>G|x");
+    }
+
+    #[test]
+    fn test_percent_decode_info_value_round_trips() {
+        for value in ["c.2A=", "NM_1.1:c.2A=;x,y%\r\n\t", "c.1A>G|x", "", "100%"] {
+            assert_eq!(
+                percent_decode_info_value(&percent_encode_info_value(value)),
+                value
+            );
+        }
+        // Any escape decodes, including `%3A` from a writer that encodes `:`
+        // and VEP's `%3E` for `>`; a `%` without two hex digits is kept.
+        assert_eq!(
+            percent_decode_info_value("NM_1.1%3Ac.2A%3D"),
+            "NM_1.1:c.2A="
+        );
+        assert_eq!(percent_decode_info_value("p.Leu2%3DArg%3E"), "p.Leu2=Arg>");
+        assert_eq!(percent_decode_info_value("50%x"), "50%x");
+        assert_eq!(percent_decode_info_value("5%"), "5%");
     }
 
     #[test]

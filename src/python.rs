@@ -6247,7 +6247,8 @@ impl PyVcfRecord {
 ///     HgvsVariant object
 ///
 /// Raises:
-///     ValueError: If conversion fails
+///     ProjectionError: If conversion fails (a subclass of ValueError and
+///         RuntimeError).
 #[pyfunction]
 #[pyo3(signature = (record, alt_index=0))]
 fn vcf_to_genomic_hgvs(record: &PyVcfRecord, alt_index: usize) -> PyResult<PyHgvsVariant> {

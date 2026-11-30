@@ -3,6 +3,7 @@
 //! This module provides functionality to add HGVS annotations as VCF INFO fields,
 //! following conventions similar to VEP and SnpEff.
 
+use crate::convert::noncoding::IntronicConsequence;
 use crate::error::FerroError;
 use crate::hgvs::edit::{NaEdit, ProteinEdit};
 use crate::hgvs::location::AminoAcid;
@@ -10,8 +11,36 @@ use crate::hgvs::variant::{is_frameshift, HgvsVariant};
 use crate::reference::loader::TranscriptDb;
 
 use super::annotator::{AlleleFailure, MultiIsoformAnnotator};
-use super::record::{InfoValue, VcfRecord};
+use super::record::{percent_encode_info_value, InfoValue, VcfRecord};
 use super::to_hgvs::HgvsAnnotation;
+
+/// The `##fileformat` line `annotate-vcf` writes.
+///
+/// Version 4.3 is the first that lets an INFO value carry a reserved
+/// character as a `%XX` escape, and HGVS needs one: an identity such as
+/// `c.2A=` contains `=`. Every INFO value this module writes is encoded with
+/// [`percent_encode_info_value`].
+pub const VCF_FILEFORMAT_LINE: &str = "##fileformat=VCFv4.3";
+
+/// Encode each value and join them into one `Number=.` INFO list.
+fn encoded_list(values: &[String]) -> String {
+    values
+        .iter()
+        .map(|v| percent_encode_info_value(v))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Encode one `|`-separated ANN field.
+///
+/// Applies [`percent_encode_info_value`] and also encodes `|` as `%7C`, so a
+/// value taken from an annotation file (a GFF3 `Name=A%7CB` loads as `A|B`)
+/// cannot add a field and shift the ones after it. `percent_decode_info_value`
+/// restores it. When an annotated file is read back, `VcfReader` keeps each
+/// INFO string value as written, so the `%7C` survives a second pass.
+fn encode_ann_field(value: &str) -> String {
+    percent_encode_info_value(value).replace('|', "%7C")
+}
 
 /// INFO field key for coding HGVS notation
 pub const INFO_HGVS_C: &str = "HGVS_C";
@@ -48,6 +77,9 @@ pub enum Consequence {
     InframeDeletion,
     /// Splice site variant
     SpliceSite,
+    /// Splice region variant that leaves the donor and acceptor dinucleotides
+    /// intact, such as an insertion between an exon's last base and +1
+    SpliceRegion,
     /// Intronic variant
     Intronic,
     /// 5' UTR variant
@@ -77,6 +109,7 @@ impl Consequence {
             Consequence::InframeInsertion => "inframe_insertion",
             Consequence::InframeDeletion => "inframe_deletion",
             Consequence::SpliceSite => "splice_region_variant",
+            Consequence::SpliceRegion => "splice_region_variant",
             Consequence::Intronic => "intron_variant",
             Consequence::FivePrimeUtr => "5_prime_UTR_variant",
             Consequence::ThreePrimeUtr => "3_prime_UTR_variant",
@@ -98,6 +131,7 @@ impl Consequence {
             Consequence::InframeInsertion => "inframe_insertion",
             Consequence::InframeDeletion => "inframe_deletion",
             Consequence::SpliceSite => "splice_site",
+            Consequence::SpliceRegion => "splice_region",
             Consequence::Intronic => "intronic",
             Consequence::FivePrimeUtr => "5_prime_UTR",
             Consequence::ThreePrimeUtr => "3_prime_UTR",
@@ -120,7 +154,7 @@ impl Consequence {
             Consequence::Missense
             | Consequence::InframeInsertion
             | Consequence::InframeDeletion => "MODERATE",
-            Consequence::Synonymous => "LOW",
+            Consequence::Synonymous | Consequence::SpliceRegion => "LOW",
             Consequence::Intronic
             | Consequence::FivePrimeUtr
             | Consequence::ThreePrimeUtr
@@ -165,6 +199,43 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
 
     // Check if intronic
     if ann.is_intronic {
+        // An insertion's interval names the two bases around the insertion
+        // point, not a base it changes, and an identity changes nothing, so
+        // the offsets in their HGVS strings do not say whether a splice site is
+        // hit (`c.51+2_51+3insT` leaves the +1/+2 dinucleotide intact). Read
+        // the converter's typed consequence for these two instead. A canonical
+        // donor or acceptor site is `SpliceSite` (`HIGH`). An insertion
+        // between an exon's last base and +1 (`c.51_51+1insT`), which the
+        // converter reports as `SpliceRegionVariant` because one flank is
+        // exonic, leaves the dinucleotide intact, so it is `SpliceRegion`
+        // (`LOW`, as VEP reports it). Both are `splice_region_variant`. The converter
+        // also reports `SpliceRegionVariant` for an insertion with both flanks
+        // at +7 to +20 (or -20 to -13), from the offset alone; that one stays
+        // intronic (`c.51+7_51+8insT`), as any other edit there does. Other
+        // edits keep the string match below until #2304.
+        if let HgvsVariant::Cds(v) = &ann.variant {
+            if matches!(
+                v.loc_edit.edit.inner(),
+                Some(NaEdit::Insertion { .. }) | Some(NaEdit::Identity { .. })
+            ) {
+                let location = &v.loc_edit.location;
+                let has_exonic_flank = [location.start.inner(), location.end.inner()]
+                    .into_iter()
+                    .flatten()
+                    .any(|p| p.offset.is_none_or(|o| o == 0));
+                return match ann.intronic_consequence {
+                    Some(
+                        IntronicConsequence::SpliceDonorVariant
+                        | IntronicConsequence::SpliceAcceptorVariant,
+                    ) => Consequence::SpliceSite,
+                    Some(IntronicConsequence::SpliceRegionVariant) if has_exonic_flank => {
+                        Consequence::SpliceRegion
+                    }
+                    _ => Consequence::Intronic,
+                };
+            }
+        }
+
         // Check for splice site (within 2bp of exon boundary)
         let hgvs = ann.hgvs_string();
         if hgvs.contains("+1") || hgvs.contains("+2") || hgvs.contains("-1") || hgvs.contains("-2")
@@ -180,6 +251,23 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
             }
         }
         return Consequence::Intronic;
+    }
+
+    // An insertion names the two bases it falls between. One whose flank is
+    // in the 3' UTR sits after the stop codon's last base (`c.302_*1insT`),
+    // so it leaves the coding sequence intact. The string match below misses
+    // it: the interval starts at a coding base, so `c.*` does not appear.
+    if let HgvsVariant::Cds(v) = &ann.variant {
+        if matches!(v.loc_edit.edit.inner(), Some(NaEdit::Insertion { .. })) {
+            let location = &v.loc_edit.location;
+            if [location.start.inner(), location.end.inner()]
+                .into_iter()
+                .flatten()
+                .any(|p| p.utr3)
+            {
+                return Consequence::ThreePrimeUtr;
+            }
+        }
     }
 
     // Check HGVS string for clues
@@ -511,26 +599,30 @@ impl<'a> VcfAnnotator<'a> {
 
         // Add non-empty fields
         if !genes.is_empty() {
-            vcf.info
-                .insert(INFO_GENE.to_string(), InfoValue::String(genes.join(",")));
+            vcf.info.insert(
+                INFO_GENE.to_string(),
+                InfoValue::String(encoded_list(&genes)),
+            );
         }
 
         if !hgvs_c.is_empty() {
-            vcf.info
-                .insert(INFO_HGVS_C.to_string(), InfoValue::String(hgvs_c.join(",")));
+            vcf.info.insert(
+                INFO_HGVS_C.to_string(),
+                InfoValue::String(encoded_list(&hgvs_c)),
+            );
         }
 
         if !transcripts.is_empty() {
             vcf.info.insert(
                 INFO_TRANSCRIPT.to_string(),
-                InfoValue::String(transcripts.join(",")),
+                InfoValue::String(encoded_list(&transcripts)),
             );
         }
 
         if !consequences.is_empty() {
             vcf.info.insert(
                 INFO_CONSEQUENCE.to_string(),
-                InfoValue::String(consequences.join(",")),
+                InfoValue::String(encoded_list(&consequences)),
             );
         }
     }
@@ -548,15 +640,17 @@ impl<'a> VcfAnnotator<'a> {
             "processed_transcript"
         };
 
+        // Each `|`-separated field is encoded on its own, so the `|`
+        // separators, and the `,` between entries, stay literal.
         format!(
             "{}|{}|{}|{}||transcript|{}|{}|{}|",
-            allele,
-            consequence.so_term(),
-            consequence.impact(),
-            gene,
-            transcript,
+            encode_ann_field(allele),
+            encode_ann_field(consequence.so_term()),
+            encode_ann_field(consequence.impact()),
+            encode_ann_field(gene),
+            encode_ann_field(transcript),
             biotype,
-            hgvs,
+            encode_ann_field(&hgvs),
         )
     }
 
@@ -567,6 +661,29 @@ impl<'a> VcfAnnotator<'a> {
     pub fn annotate_batch(&self, records: &[VcfRecord]) -> Vec<Result<VcfRecord, FerroError>> {
         records.iter().map(|vcf| self.annotate(vcf)).collect()
     }
+}
+
+/// Whether `line` is an input `##INFO` definition for one of the fields
+/// [`generate_info_header_lines`] defines.
+///
+/// A writer that passes the input's header through drops these, because the
+/// generated definitions are written as well and a second definition of the
+/// same ID makes the header invalid (noodles rejects it as
+/// `DuplicateInfoId`).
+pub fn is_annotation_info_header_line(line: &str) -> bool {
+    line.strip_prefix("##INFO=<ID=")
+        .and_then(|rest| rest.split([',', '>']).next())
+        .is_some_and(|id| {
+            [
+                INFO_HGVS_C,
+                INFO_HGVS_P,
+                INFO_GENE,
+                INFO_CONSEQUENCE,
+                INFO_TRANSCRIPT,
+                INFO_ANN,
+            ]
+            .contains(&id)
+        })
 }
 
 /// Generate VCF header lines for HGVS INFO fields
@@ -651,6 +768,7 @@ mod tests {
         assert_eq!(Consequence::Frameshift.impact(), "HIGH");
         assert_eq!(Consequence::Missense.impact(), "MODERATE");
         assert_eq!(Consequence::Synonymous.impact(), "LOW");
+        assert_eq!(Consequence::SpliceRegion.impact(), "LOW");
         assert_eq!(Consequence::Intronic.impact(), "MODIFIER");
     }
 
@@ -758,6 +876,30 @@ mod tests {
     }
 
     #[test]
+    fn test_ann_field_escapes_pipe_in_gene_and_transcript() {
+        // A GFF3 `Name=A%7CB` loads as the symbol `A|B`. A literal `|` would add
+        // an ANN field and shift HGVS.c and HGVS.p for `extract-hgvs`.
+        let mut db = TranscriptDb::with_build(GenomeBuild::GRCh38);
+        let mut tx = create_test_db().get("NM_000088.3").unwrap().clone();
+        tx.gene_symbol = Some("A|B".to_string());
+        tx.id = "NM_000088.3|x".to_string();
+        db.add(tx);
+        let annotator = VcfAnnotator::new(&db).use_ann_field(true);
+
+        let vcf = VcfRecord::snv("chr1", 1050, 'A', 'G');
+        let annotated = annotator.annotate(&vcf).unwrap();
+        let ann = match annotated.info.get(INFO_ANN) {
+            Some(InfoValue::String(s)) => s.clone(),
+            other => panic!("expected an ANN string, got {other:?}"),
+        };
+        let fields: Vec<&str> = ann.split('|').collect();
+        assert_eq!(fields.len(), 10, "ANN entry has extra fields: {ann}");
+        assert_eq!(fields[3], "A%7CB");
+        assert_eq!(fields[6], "NM_000088.3%7Cx");
+        assert_eq!(crate::vcf::percent_decode_info_value(fields[3]), "A|B");
+    }
+
+    #[test]
     fn test_generate_info_header_lines() {
         let headers = generate_info_header_lines();
         assert!(!headers.is_empty());
@@ -788,6 +930,7 @@ mod tests {
             "inframe_deletion"
         );
         assert_eq!(Consequence::SpliceSite.display_name(), "splice_site");
+        assert_eq!(Consequence::SpliceRegion.display_name(), "splice_region");
         assert_eq!(Consequence::Intronic.display_name(), "intronic");
         assert_eq!(Consequence::FivePrimeUtr.display_name(), "5_prime_UTR");
         assert_eq!(Consequence::ThreePrimeUtr.display_name(), "3_prime_UTR");
@@ -803,6 +946,7 @@ mod tests {
         assert_eq!(Consequence::InframeInsertion.so_term(), "inframe_insertion");
         assert_eq!(Consequence::InframeDeletion.so_term(), "inframe_deletion");
         assert_eq!(Consequence::SpliceSite.so_term(), "splice_region_variant");
+        assert_eq!(Consequence::SpliceRegion.so_term(), "splice_region_variant");
         assert_eq!(Consequence::FivePrimeUtr.so_term(), "5_prime_UTR_variant");
         assert_eq!(Consequence::ThreePrimeUtr.so_term(), "3_prime_UTR_variant");
         assert_eq!(Consequence::StartLoss.so_term(), "start_lost");
@@ -918,11 +1062,75 @@ mod tests {
     }
 
     #[test]
+    fn test_is_annotation_info_header_line() {
+        for header in generate_info_header_lines() {
+            assert!(is_annotation_info_header_line(&header), "{header}");
+        }
+        assert!(is_annotation_info_header_line(
+            "##INFO=<ID=ANN,Number=.,Type=String,Description=\"x\">"
+        ));
+        for other in [
+            "##INFO=<ID=ANNOTATED,Number=1,Type=Flag,Description=\"x\">",
+            "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"x\">",
+            "##FORMAT=<ID=ANN,Number=1,Type=String,Description=\"x\">",
+            "##fileformat=VCFv4.3",
+        ] {
+            assert!(!is_annotation_info_header_line(other), "{other}");
+        }
+    }
+
+    #[test]
     fn test_generate_info_header_lines_all_fields() {
         let headers = generate_info_header_lines();
         assert_eq!(headers.len(), 6);
         assert!(headers.iter().any(|h| h.contains("TRANSCRIPT")));
         assert!(headers.iter().any(|h| h.contains("ANN")));
+    }
+
+    #[test]
+    fn test_determine_consequence_intronic_insertion_and_identity_use_the_typed_consequence() {
+        use crate::hgvs::parser::parse_hgvs;
+
+        let ann = |hgvs: &str, typed: Option<IntronicConsequence>| HgvsAnnotation {
+            variant: parse_hgvs(hgvs).unwrap(),
+            gene_symbol: None,
+            transcript_accession: Some("NM_000088.3".to_string()),
+            is_coding: true,
+            is_intronic: true,
+            mane_status: ManeStatus::None,
+            intron_number: Some(1),
+            intron_position: None,
+            intronic_consequence: typed,
+        };
+        // Between +2 and +3: the GT is intact, although the string holds `+2`.
+        assert!(matches!(
+            determine_consequence(&ann(
+                "NM_000088.3:c.100+2_100+3insT",
+                Some(IntronicConsequence::SpliceDonorRegionVariant)
+            )),
+            Consequence::Intronic
+        ));
+        // Between +1 and +2: inside the donor dinucleotide.
+        assert!(matches!(
+            determine_consequence(&ann(
+                "NM_000088.3:c.100+1_100+2insT",
+                Some(IntronicConsequence::SpliceDonorVariant)
+            )),
+            Consequence::SpliceSite
+        ));
+        // Between the exon's last base and +1: the splice region.
+        assert!(matches!(
+            determine_consequence(&ann(
+                "NM_000088.3:c.100_100+1insT",
+                Some(IntronicConsequence::SpliceRegionVariant)
+            )),
+            Consequence::SpliceRegion
+        ));
+        // An identity changes nothing.
+        assert!(matches!(
+            determine_consequence(&ann("NM_000088.3:c.100+1A=", None)),
+            Consequence::Intronic
+        ));
     }
 
     #[test]

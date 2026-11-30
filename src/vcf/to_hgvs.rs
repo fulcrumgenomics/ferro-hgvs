@@ -9,11 +9,11 @@ use crate::convert::noncoding::IntronicConsequence;
 use crate::error::FerroError;
 use crate::hgvs::edit::{Base, InsertedSequence, NaEdit, Sequence};
 use crate::hgvs::interval::{CdsInterval, GenomeInterval, TxInterval};
-use crate::hgvs::location::GenomePos;
+use crate::hgvs::location::{CdsPos, GenomePos, TxPos};
 use crate::hgvs::variant::{Accession, CdsVariant, GenomeVariant, HgvsVariant, LocEdit, TxVariant};
 use crate::liftover::aliases::default_human_aliases;
 use crate::project::accession::parse_accession;
-use crate::reference::transcript::{GenomeBuild, IntronPosition, ManeStatus, Transcript};
+use crate::reference::transcript::{GenomeBuild, IntronPosition, ManeStatus, Strand, Transcript};
 
 use super::record::VcfRecord;
 
@@ -115,6 +115,27 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// caller that must not lose the convertible alleles of a multi-allelic
     /// record to one unconvertible one (a spanning-deletion `*`, `<NON_REF>`, a
     /// symbolic `<DEL>`) should use [`convert_each`](Self::convert_each).
+    ///
+    /// The edit and its genomic interval come from the same builder as
+    /// [`vcf_to_genomic_hgvs`], so REF/ALT are compared case-insensitively,
+    /// `REF == ALT` is an identity (`c.2A=`), and an insertion names its two
+    /// flanking positions (`c.2_3insTG`).
+    ///
+    /// An allele fails with `ConversionError` when it cannot be described: an
+    /// empty REF, POS 0, a position that would overflow, an insertion before
+    /// the first base of the contig, non-ASCII bases or a base other than `A`,
+    /// `C`, `G`, `T` or `N` (any case) anywhere in REF or ALT, an
+    /// insertion or identity whose interval maps onto the transcript at one end
+    /// only, or an insertion or multi-base identity on a minus-strand
+    /// transcript.
+    ///
+    /// No layer re-orients an edit for a minus-strand transcript yet (#2290):
+    /// the bases stay plus-strand and the interval is not reordered. The
+    /// minus-strand refusal covers insertions and multi-base identities, whose
+    /// interval names two positions by construction. A single-base identity
+    /// has its stated base complemented onto the transcript strand
+    /// (`c.1T=`); every other edit on a minus-strand transcript is still
+    /// emitted unoriented.
     pub fn convert(&self, vcf: &VcfRecord) -> Result<Vec<HgvsAnnotation>, FerroError> {
         let mut annotations = Vec::new();
 
@@ -142,41 +163,65 @@ impl<'a> VcfToHgvsConverter<'a> {
             .collect()
     }
 
-    /// Convert one alternate allele of `vcf`, declining a non-ASCII REF or ALT
-    /// with a [`FerroError::ConversionError`].
+    /// Convert one alternate allele of `vcf` to HGVS.
     ///
-    /// The edit builders compare and slice REF/ALT by byte, so a multi-byte
-    /// character would split mid-character and panic. Now that a failed ALT no
-    /// longer stops its siblings from being converted (#2292), such an allele
-    /// must fail on its own rather than abort the run.
+    /// A non-ASCII REF or ALT is declined with a
+    /// [`FerroError::ConversionError`] by the shared edit builder, which
+    /// slices REF/ALT by byte. Now that a failed ALT no longer stops its
+    /// siblings from being converted (#2292), such an allele fails on its own
+    /// rather than aborting the run.
     pub(crate) fn convert_allele(
         &self,
         vcf: &VcfRecord,
         alt: &str,
     ) -> Result<HgvsAnnotation, FerroError> {
-        check_ascii_alleles(&vcf.reference, alt)?;
-        self.convert_single_allele(vcf, alt)
-    }
-
-    /// Convert a single alternate allele to HGVS
-    fn convert_single_allele(
-        &self,
-        vcf: &VcfRecord,
-        alt: &str,
-    ) -> Result<HgvsAnnotation, FerroError> {
-        // Determine the edit type from REF/ALT
-        let (edit, start_pos, end_pos) = self.determine_edit(&vcf.reference, alt)?;
-
-        // Calculate genomic positions
-        let genomic_start = vcf.pos + start_pos;
-        let genomic_end = vcf.pos + end_pos;
+        // The same edit/interval builder as `vcf_to_genomic_hgvs`, so the c./n.
+        // and g. descriptions of one record cannot disagree (#2289, #2295). It
+        // works in genomic orientation; mapping onto the transcript is below,
+        // and nothing re-orients the edit for a minus-strand transcript (#2290).
+        let GenomicEdit {
+            edit,
+            start: genomic_start,
+            end: genomic_end,
+        } = genomic_edit_from_alleles(&vcf.chrom, vcf.pos, &vcf.reference, alt)?;
 
         // Try to map to transcript coordinates
         if self.transcript.has_genomic_coords() {
+            let edit = self.drop_identity_bases_over_an_intron(edit, genomic_start, genomic_end);
             self.convert_with_transcript(genomic_start, genomic_end, edit)
         } else {
             // Fall back to genomic-only representation
             self.convert_genomic_only(vcf, genomic_start, genomic_end, edit)
+        }
+    }
+
+    /// `edit` without its stated bases if it is an identity whose genomic
+    /// interval `start..=end` contains a whole intron, and `edit` unchanged
+    /// otherwise.
+    ///
+    /// Such an identity maps to a transcript interval with both ends outside
+    /// that intron (`c.51_52` for g.1099-1104 when the intron is g.1100-1103),
+    /// which does not contain the intronic bases. Stating the genomic REF
+    /// (`c.51_52AGTAGC=`) would name more bases than the interval holds, so the
+    /// bases are dropped (`c.51_52=`). An identity that ends inside an intron
+    /// names that end with an offset, and its bases match its interval.
+    fn drop_identity_bases_over_an_intron(&self, edit: NaEdit, start: u64, end: u64) -> NaEdit {
+        let NaEdit::Identity { whole_entity, .. } = edit else {
+            return edit;
+        };
+        let contains_an_intron = self.transcript.introns().iter().any(|intron| {
+            matches!(
+                (intron.genomic_start, intron.genomic_end),
+                (Some(g_start), Some(g_end)) if start < g_start && g_end < end
+            )
+        });
+        if contains_an_intron {
+            NaEdit::Identity {
+                sequence: None,
+                whole_entity,
+            }
+        } else {
+            edit
         }
     }
 
@@ -187,6 +232,34 @@ impl<'a> VcfToHgvsConverter<'a> {
         genomic_end: u64,
         edit: NaEdit,
     ) -> Result<HgvsAnnotation, FerroError> {
+        // Nothing re-orients the edit for a minus-strand transcript yet (#2290),
+        // so an insertion or a multi-base identity would come out with its
+        // endpoints reversed and plus-strand bases, which the parser can accept
+        // as a different variant. Refuse those until #2290 lands.
+        if self.transcript.strand == Strand::Minus
+            && needs_strand_reorientation(&edit, genomic_start, genomic_end)
+        {
+            let id = &self.transcript.id;
+            let what = edit_kind(&edit);
+            return Err(FerroError::ConversionError {
+                msg: format!(
+                    "Cannot describe the {what} at g.{genomic_start}_{genomic_end} on \
+                     minus-strand transcript {id}: the edit is not re-oriented to the \
+                     transcript strand"
+                ),
+            });
+        }
+
+        // A one-base identity names one position, so the guard above lets it
+        // through, but its stated base is the plus-strand REF. c./n. read on
+        // the transcript's strand, so complement it there (`c.1T=` for a
+        // genomic `A`). Other minus-strand edits are still unoriented (#2290).
+        let edit = if self.transcript.strand == Strand::Minus {
+            complement_identity_bases(edit)
+        } else {
+            edit
+        };
+
         // Map to transcript coordinates (with intronic offset support)
         let tx_start_opt = self.mapper.genomic_to_tx(genomic_start)?;
         let tx_end_opt = if genomic_start == genomic_end {
@@ -198,9 +271,21 @@ impl<'a> VcfToHgvsConverter<'a> {
         // Check if the variant is intronic
         let is_intronic = tx_start_opt.is_none() || tx_end_opt.is_none();
 
-        // Get intronic position info if applicable
+        // Get intronic position info if applicable. An edit that must map both
+        // ends (an insertion or an identity) can straddle an exon/intron edge
+        // with the exonic end first: an insertion after the last base of an
+        // exon (`c.51_51+1insT`), or an identity running from an exon into the
+        // intron (`c.50_51+1ACG=`). Look at the second end too, so the
+        // intron-aware mapping below maps both ends instead of collapsing them
+        // to the exonic one. Other range edits are left to #2291.
         let intron_position = if is_intronic {
-            self.mapper.get_intron_position(genomic_start)
+            self.mapper.get_intron_position(genomic_start).or_else(|| {
+                if must_map_both_ends(&edit) {
+                    self.mapper.get_intron_position(genomic_end)
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
@@ -271,6 +356,14 @@ impl<'a> VcfToHgvsConverter<'a> {
                     CdsInterval::new(*start, *end)
                 }
             }
+            (Some(_), None) | (None, Some(_)) if must_map_both_ends(&edit) => {
+                return Err(unmapped_end(
+                    &edit,
+                    &self.transcript.id,
+                    genomic_start,
+                    genomic_end,
+                ));
+            }
             (Some(start), None) | (None, Some(start)) => CdsInterval::point(*start),
             (None, None) => {
                 // Should not happen with intronic support, but handle gracefully
@@ -280,20 +373,14 @@ impl<'a> VcfToHgvsConverter<'a> {
             }
         };
 
+        let intronic_consequence =
+            edit_intronic_consequence(&edit, cds_start.as_ref(), cds_end.as_ref());
+
         let accession = self.build_accession();
         let variant = HgvsVariant::Cds(CdsVariant {
             accession,
             gene_symbol: self.transcript.gene_symbol.clone(),
             loc_edit: LocEdit::new(interval, edit),
-        });
-
-        // Calculate intronic consequence if applicable
-        let intronic_consequence = cds_start.as_ref().and_then(|p| {
-            if p.is_intronic() {
-                IntronicConsequence::from_cds_pos(p)
-            } else {
-                None
-            }
         });
 
         Ok(HgvsAnnotation {
@@ -347,6 +434,14 @@ impl<'a> VcfToHgvsConverter<'a> {
                     TxInterval::new(*start, *end)
                 }
             }
+            (Some(_), None) | (None, Some(_)) if must_map_both_ends(&edit) => {
+                return Err(unmapped_end(
+                    &edit,
+                    &self.transcript.id,
+                    genomic_start,
+                    genomic_end,
+                ));
+            }
             (Some(start), None) | (None, Some(start)) => TxInterval::point(*start),
             (None, None) => {
                 return Err(FerroError::ConversionError {
@@ -355,20 +450,14 @@ impl<'a> VcfToHgvsConverter<'a> {
             }
         };
 
+        let intronic_consequence =
+            edit_intronic_consequence(&edit, tx_start.as_ref(), tx_end.as_ref());
+
         let accession = self.build_accession();
         let variant = HgvsVariant::Tx(TxVariant {
             accession,
             gene_symbol: self.transcript.gene_symbol.clone(),
             loc_edit: LocEdit::new(interval, edit),
-        });
-
-        // Calculate intronic consequence if applicable
-        let intronic_consequence = tx_start.as_ref().and_then(|p| {
-            if p.is_intronic() {
-                IntronicConsequence::from_tx_pos(p)
-            } else {
-                None
-            }
         });
 
         Ok(HgvsAnnotation {
@@ -392,11 +481,7 @@ impl<'a> VcfToHgvsConverter<'a> {
         genomic_end: u64,
         edit: NaEdit,
     ) -> Result<HgvsAnnotation, FerroError> {
-        let interval = if genomic_start == genomic_end {
-            GenomeInterval::point(GenomePos::new(genomic_start))
-        } else {
-            GenomeInterval::new(GenomePos::new(genomic_start), GenomePos::new(genomic_end))
-        };
+        let interval = genome_interval(genomic_start, genomic_end);
 
         // Build the genomic accession from the chromosome name and the record's
         // genome build, e.g. chr1 + GRCh38 → NC_000001.11 (#804).
@@ -419,82 +504,6 @@ impl<'a> VcfToHgvsConverter<'a> {
             intron_position: None,
             intronic_consequence: None,
         })
-    }
-
-    /// Determine the edit type from REF and ALT alleles
-    ///
-    /// Returns the edit type and the relative position offsets for start and end
-    fn determine_edit(&self, reference: &str, alt: &str) -> Result<(NaEdit, u64, u64), FerroError> {
-        // Trim common prefix and suffix
-        let (ref_trimmed, alt_trimmed, prefix_len, _suffix_len) = trim_common_bases(reference, alt);
-
-        let ref_len = ref_trimmed.len();
-        let alt_len = alt_trimmed.len();
-
-        let edit = if ref_len == 1 && alt_len == 1 {
-            // SNV
-            let ref_base =
-                Base::from_char(ref_trimmed.chars().next().unwrap()).ok_or_else(|| {
-                    FerroError::ConversionError {
-                        msg: format!("Invalid reference base: {}", ref_trimmed),
-                    }
-                })?;
-            let alt_base =
-                Base::from_char(alt_trimmed.chars().next().unwrap()).ok_or_else(|| {
-                    FerroError::ConversionError {
-                        msg: format!("Invalid alternate base: {}", alt_trimmed),
-                    }
-                })?;
-            NaEdit::Substitution {
-                reference: ref_base,
-                alternative: alt_base,
-            }
-        } else if ref_len > 0 && alt_len == 0 {
-            // Deletion
-            let seq = if ref_len <= 10 {
-                Some(
-                    Sequence::from_str(ref_trimmed).map_err(|_| FerroError::ConversionError {
-                        msg: format!("Invalid sequence: {}", ref_trimmed),
-                    })?,
-                )
-            } else {
-                None
-            };
-            NaEdit::Deletion {
-                sequence: seq,
-                length: None,
-            }
-        } else if ref_len == 0 && alt_len > 0 {
-            // Insertion
-            let seq = Sequence::from_str(alt_trimmed).map_err(|_| FerroError::ConversionError {
-                msg: format!("Invalid sequence: {}", alt_trimmed),
-            })?;
-            NaEdit::Insertion {
-                sequence: InsertedSequence::Literal(seq),
-            }
-        } else {
-            // Delins (deletion-insertion)
-            let seq = Sequence::from_str(alt_trimmed).map_err(|_| FerroError::ConversionError {
-                msg: format!("Invalid sequence: {}", alt_trimmed),
-            })?;
-            NaEdit::Delins {
-                sequence: InsertedSequence::Literal(seq),
-                deleted: None,
-                deleted_length: None,
-                substitution_reference: None,
-            }
-        };
-
-        // Calculate position offsets
-        let start_offset = prefix_len as u64;
-        let end_offset = if ref_len == 0 {
-            // Insertion: position between two bases
-            start_offset
-        } else {
-            start_offset + ref_len as u64 - 1
-        };
-
-        Ok((edit, start_offset, end_offset))
     }
 
     /// Build an accession from the transcript ID
@@ -523,22 +532,196 @@ impl<'a> VcfToHgvsConverter<'a> {
     }
 }
 
-/// Decline a non-ASCII REF or ALT with a [`FerroError::ConversionError`].
+/// `edit` with an identity's stated bases reverse-complemented, for a
+/// minus-strand transcript; any other edit unchanged.
+fn complement_identity_bases(edit: NaEdit) -> NaEdit {
+    match edit {
+        NaEdit::Identity {
+            sequence: Some(seq),
+            whole_entity,
+        } => NaEdit::Identity {
+            sequence: Some(
+                Sequence::from_str(&crate::sequence::reverse_complement(&seq.to_string()))
+                    .expect("the complement of a nucleotide sequence is a nucleotide sequence"),
+            ),
+            whole_entity,
+        },
+        other => other,
+    }
+}
+
+/// Whether every character of `allele` is a VCF base. VCF 4.3 (section
+/// 1.6.1) allows only `A`, `C`, `G`, `T` and `N` in REF and in a base-string
+/// ALT, case-insensitively. `Base::from_char` is wider (it also takes `U` and
+/// the IUPAC ambiguity codes), so it is not used here.
+fn all_vcf_bases(allele: &str) -> bool {
+    allele
+        .bytes()
+        .all(|b| matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N'))
+}
+
+/// Whether `edit` is an insertion, whose interval names two flanking positions.
+fn is_insertion(edit: &NaEdit) -> bool {
+    matches!(edit, NaEdit::Insertion { .. })
+}
+
+/// A short name for an edit that [`needs_strand_reorientation`], for error
+/// messages.
+fn edit_kind(edit: &NaEdit) -> &'static str {
+    if is_insertion(edit) {
+        "insertion"
+    } else {
+        "identity"
+    }
+}
+
+/// Whether `edit`, over the genomic interval `start..=end`, has an interval
+/// that names two positions by construction and so must be re-oriented for a
+/// minus-strand transcript: an insertion (its two flanks) or a multi-base
+/// identity (its first and last REF base).
 ///
-/// [`trim_common_bases`] and the edit builders compare and slice REF/ALT by
-/// byte, so a multi-byte character would be split mid-character and panic.
-fn check_ascii_alleles(reference: &str, alt: &str) -> Result<(), FerroError> {
-    if !reference.is_ascii() {
-        return Err(FerroError::ConversionError {
-            msg: format!("Non-ASCII reference allele: {}", reference),
-        });
+/// Nothing re-orients an edit for a minus-strand transcript yet; that is
+/// #2290. Until it lands the converter refuses these edits there, rather than
+/// emit a reversed interval with plus-strand bases. `is_insertion` alone would
+/// miss the identities.
+fn needs_strand_reorientation(edit: &NaEdit, start: u64, end: u64) -> bool {
+    match edit {
+        NaEdit::Insertion { .. } => true,
+        NaEdit::Identity { .. } => start != end,
+        _ => false,
     }
-    if !alt.is_ascii() {
-        return Err(FerroError::ConversionError {
-            msg: format!("Non-ASCII alternate allele: {}", alt),
-        });
+}
+
+/// Whether `edit` must be refused, rather than collapsed onto its one mapped
+/// end, when only one end of its genomic interval maps onto the transcript.
+///
+/// - An insertion: the insertion point is at the transcript's 5' or 3' edge and
+///   the other flank lies outside the reference, so there is no two-position
+///   interval for it (`background/numbering.md`), and a single-position `ins`
+///   is not HGVS.
+/// - An identity: it states its REF bases, so a multi-base identity collapsed
+///   onto one position (`c.50ACG=`) would contradict its own interval.
+///
+/// Deletions, substitutions and `delins` still collapse; that is #2291, which
+/// replaces these arms for every edit kind.
+fn must_map_both_ends(edit: &NaEdit) -> bool {
+    matches!(edit, NaEdit::Insertion { .. } | NaEdit::Identity { .. })
+}
+
+/// The refusal for an edit that [`must_map_both_ends`] but maps onto
+/// `transcript_id` at one end only of its genomic interval `start..=end`.
+fn unmapped_end(edit: &NaEdit, transcript_id: &str, start: u64, end: u64) -> FerroError {
+    let what = if is_insertion(edit) {
+        "both flanking positions of the insertion"
+    } else {
+        "both ends of the identity"
+    };
+    FerroError::ConversionError {
+        msg: format!(
+            "Cannot map {what} at g.{start}_{end} onto transcript {transcript_id}: \
+             one end lies outside it"
+        ),
     }
-    Ok(())
+}
+
+/// A transcript position (`c.` or `n.`) that may carry an intronic offset.
+trait IntronicFlank {
+    /// The intronic offset, or `None` for an exonic position.
+    fn intronic_offset(&self) -> Option<i64>;
+    /// The splice consequence of this one position, if it is intronic.
+    fn consequence(&self) -> Option<IntronicConsequence>;
+}
+
+impl IntronicFlank for CdsPos {
+    fn intronic_offset(&self) -> Option<i64> {
+        self.offset.filter(|_| self.is_intronic())
+    }
+    fn consequence(&self) -> Option<IntronicConsequence> {
+        IntronicConsequence::from_cds_pos(self)
+    }
+}
+
+impl IntronicFlank for TxPos {
+    fn intronic_offset(&self) -> Option<i64> {
+        self.offset.filter(|_| self.is_intronic())
+    }
+    fn consequence(&self) -> Option<IntronicConsequence> {
+        IntronicConsequence::from_tx_pos(self)
+    }
+}
+
+/// The intronic splice consequence of `edit`, whose interval maps to `start`
+/// and `end` on the transcript.
+///
+/// - An identity changes nothing, so it has no consequence.
+/// - An insertion adds bases *between* its two flanks, so it disrupts a site
+///   only if the insertion point lies inside it, i.e. only if both flanks do.
+///   With both flanks on the same side of the intron's midpoint, it takes the
+///   consequence of the flank farther from the exon: between +1 and +2 (or -2
+///   and -1) it is a canonical splice-site variant, between +2 and +3 (or -3
+///   and -2) it is not. With the flanks on opposite sides of the midpoint,
+///   the insertion is in neither site, so it is classified one base past its
+///   nearer flank instead (the donor side on a tie). Between an exon's last
+///   base and +1 (or -1 and the exon's first base) the canonical dinucleotide
+///   is left intact and the insertion sits in the splice region, so it is a
+///   `SpliceRegionVariant`. This is VEP's insertion convention: its
+///   splice-site test is an overlap of the inserted interval with the two
+///   intronic bases, which a boundary insertion does not overlap. The rule
+///   does not depend on which flank comes first in genomic order.
+/// - Any other edit takes the consequence of its first intronic end.
+///
+/// `HgvsAnnotation::intron_position` still describes the first intronic end
+/// in genomic order, so for an insertion its offset can be one less, in
+/// absolute value, than the offset of the flank the consequence is taken from
+/// (`c.51+2_51+3insT`: offset 2, `SpliceDonorRegionVariant`).
+fn edit_intronic_consequence<P: IntronicFlank>(
+    edit: &NaEdit,
+    start: Option<&P>,
+    end: Option<&P>,
+) -> Option<IntronicConsequence> {
+    match edit {
+        NaEdit::Identity { .. } => None,
+        NaEdit::Insertion { .. } => {
+            let (start, end) = (start?, end?);
+            match (start.intronic_offset(), end.intronic_offset()) {
+                // Flanks on opposite sides of the intron's midpoint (+2 and -2
+                // in a four-base intron): the insertion point lies between the
+                // donor-side and acceptor-side bases, so inside neither
+                // dinucleotide. Classify it as an insertion just past the
+                // nearer flank on that flank's side, the donor side on a tie.
+                // An unknown offset declines, as it does for one flank.
+                (Some(s), Some(e)) if (s > 0) != (e > 0) => {
+                    start.consequence()?;
+                    end.consequence()?;
+                    let (donor, acceptor) = if s > 0 { (s, e) } else { (e, s) };
+                    let nearer = if donor.unsigned_abs() <= acceptor.unsigned_abs() {
+                        donor
+                    } else {
+                        acceptor
+                    };
+                    let past = nearer.saturating_add(nearer.signum());
+                    Some(IntronicConsequence::from_splice_site_type(
+                        crate::reference::transcript::SpliceSiteType::from_signed_offset(past),
+                    ))
+                }
+                (Some(s), Some(e)) => {
+                    let farther = if s.unsigned_abs() >= e.unsigned_abs() {
+                        start
+                    } else {
+                        end
+                    };
+                    farther.consequence()
+                }
+                (Some(_), None) | (None, Some(_)) => Some(IntronicConsequence::SpliceRegionVariant),
+                (None, None) => None,
+            }
+        }
+        _ => [start, end]
+            .into_iter()
+            .flatten()
+            .find(|p| p.intronic_offset().is_some())
+            .and_then(IntronicFlank::consequence),
+    }
 }
 
 /// Trim common prefix and suffix from REF and ALT
@@ -602,6 +785,243 @@ fn genomic_accession_for(chrom: &str, build: GenomeBuild) -> Result<Accession, F
     }
 }
 
+/// One VCF allele described as an HGVS edit on the genomic plus strand.
+///
+/// This is the edit/interval builder behind [`vcf_to_genomic_hgvs`], which
+/// wraps it in a `g.` interval, and [`VcfToHgvsConverter`], which maps `start`
+/// and `end` onto a transcript. Sharing one builder is what stops those two
+/// paths from disagreeing about the same record (#2289, #2295).
+///
+/// Everything here is in genomic orientation: the edit's bases are the
+/// plus-strand REF/ALT bases, and `start <= end`. No layer re-expresses the
+/// edit in a minus-strand transcript's orientation yet (reverse-complementing
+/// the bases and reordering the endpoints); that is #2290. Until then
+/// [`VcfToHgvsConverter`] refuses the edits whose interval names two
+/// positions by construction on a minus-strand transcript, and complements
+/// only a single-base identity's stated base there.
+#[derive(Debug)]
+struct GenomicEdit {
+    /// The edit, with upper-case plus-strand bases.
+    edit: NaEdit,
+    /// 1-based first position of the interval. For an insertion, the base
+    /// immediately before the insertion point.
+    start: u64,
+    /// 1-based last position of the interval (inclusive). For an insertion,
+    /// the base immediately after the insertion point, so `end == start + 1`:
+    /// HGVS names an insertion by its two flanking positions
+    /// (`recommendations/DNA/insertion.md`), never by one.
+    end: u64,
+}
+
+/// Build the plus-strand edit and its genomic interval from a VCF allele.
+///
+/// `chrom` is used only in error messages. REF and ALT are compared
+/// case-insensitively (VCF permits lower-case bases, e.g. from a soft-masked
+/// reference) and the edit carries upper-case bases. Bases shared by REF and
+/// ALT are trimmed from both ends; nothing is 3'-shifted, and no reference is
+/// consulted.
+///
+/// The edit kinds, after trimming:
+///
+/// - nothing left on either side: `NaEdit::Identity` over the whole REF
+///   (`g.12345A=`), rather than an empty `delins`;
+/// - one base each: a substitution;
+/// - REF only: a deletion, carrying the deleted bases when there are at most
+///   ten of them;
+/// - ALT only: an insertion between the two flanking positions;
+/// - otherwise a `delins`.
+///
+/// Returns `ConversionError` for an empty REF, POS 0 (checked before trimming,
+/// so a shared prefix cannot lift it onto position 1), a position that would
+/// overflow `u64`, an insertion before the first base of the contig,
+/// non-ASCII bases, or a base other than `A`, `C`, `G`, `T` or `N` (any case;
+/// VCF 4.3 section 1.6.1) anywhere in REF or ALT, including the shared bases
+/// that trimming removes.
+///
+/// The result is in genomic orientation only; see [`GenomicEdit`] for what
+/// that means on a minus-strand transcript (#2290).
+fn genomic_edit_from_alleles(
+    chrom: &str,
+    pos: u64,
+    reference: &str,
+    alt: &str,
+) -> Result<GenomicEdit, FerroError> {
+    // VCF requires REF to name at least one base, so an empty REF is a
+    // malformed record rather than an insertion with no anchor.
+    if reference.is_empty() {
+        return Err(FerroError::ConversionError {
+            msg: format!("Empty REF at {chrom}:{pos}; VCF requires at least one reference base"),
+        });
+    }
+
+    // HGVS genomic positions are 1-based; position 0 does not exist. Check the
+    // record's own POS before any trim offset is applied, so a shared prefix
+    // cannot shift a POS-0 record onto position 1 (`0 AC -> AG`).
+    if pos == 0 {
+        return Err(FerroError::ConversionError {
+            msg: format!("Position 0 at {chrom}:{pos} is not a valid 1-based genomic position"),
+        });
+    }
+
+    // Nucleotide bases are ASCII. Refuse anything else up front: the trim
+    // below slices by byte index and would split a multi-byte character.
+    for (field, allele) in [("reference", reference), ("alternate", alt)] {
+        if !allele.is_ascii() {
+            return Err(FerroError::ConversionError {
+                msg: format!("Non-ASCII {field} allele: {allele}"),
+            });
+        }
+    }
+
+    // VCF bases are case-insensitive. Fold once so the trim and the identity
+    // check agree (`trim_common_bases` compares bytes exactly).
+    let reference = reference.to_ascii_uppercase();
+    let alt = alt.to_ascii_uppercase();
+
+    let (ref_trimmed, alt_trimmed, prefix_len, _suffix_len) = trim_common_bases(&reference, &alt);
+
+    let ref_len = ref_trimmed.len();
+    let alt_len = alt_trimmed.len();
+    let is_identity = ref_len == 0 && alt_len == 0;
+
+    // Every base of the full REF and ALT must be a nucleotide, including the
+    // anchor bases trimmed above and a delins REF, which no edit below
+    // checks. The message names the trimmed allele when the bad base is in
+    // it, as the edit arms below always did, and the whole allele otherwise.
+    let is_substitution = ref_len == 1 && alt_len == 1;
+    for (full, trimmed, base_kind) in [
+        (&reference, ref_trimmed, "reference"),
+        (&alt, alt_trimmed, "alternate"),
+    ] {
+        if all_vcf_bases(full) {
+            continue;
+        }
+        let msg = if !all_vcf_bases(trimmed) {
+            if is_substitution {
+                format!("Invalid {base_kind} base: {trimmed}")
+            } else {
+                format!("Invalid sequence: {trimmed}")
+            }
+        } else {
+            format!("Invalid sequence: {full}")
+        };
+        return Err(FerroError::ConversionError { msg });
+    }
+
+    let position_overflow = || FerroError::ConversionError {
+        msg: format!(
+            "Position overflow at {chrom}:{pos} with REF length {}",
+            reference.len()
+        ),
+    };
+
+    let edit = if is_identity {
+        let seq = Sequence::from_str(&reference).map_err(|_| FerroError::ConversionError {
+            msg: format!("Invalid sequence: {reference}"),
+        })?;
+        NaEdit::Identity {
+            sequence: Some(seq),
+            whole_entity: false,
+        }
+    } else if ref_len == 1 && alt_len == 1 {
+        let ref_base = Base::from_char(ref_trimmed.chars().next().unwrap()).ok_or_else(|| {
+            FerroError::ConversionError {
+                msg: format!("Invalid reference base: {ref_trimmed}"),
+            }
+        })?;
+        let alt_base = Base::from_char(alt_trimmed.chars().next().unwrap()).ok_or_else(|| {
+            FerroError::ConversionError {
+                msg: format!("Invalid alternate base: {alt_trimmed}"),
+            }
+        })?;
+        NaEdit::Substitution {
+            reference: ref_base,
+            alternative: alt_base,
+        }
+    } else if ref_len > 0 && alt_len == 0 {
+        let seq = if ref_len <= 10 {
+            Some(
+                Sequence::from_str(ref_trimmed).map_err(|_| FerroError::ConversionError {
+                    msg: format!("Invalid sequence: {ref_trimmed}"),
+                })?,
+            )
+        } else {
+            None
+        };
+        NaEdit::Deletion {
+            sequence: seq,
+            length: None,
+        }
+    } else if ref_len == 0 && alt_len > 0 {
+        let seq = Sequence::from_str(alt_trimmed).map_err(|_| FerroError::ConversionError {
+            msg: format!("Invalid sequence: {alt_trimmed}"),
+        })?;
+        NaEdit::Insertion {
+            sequence: InsertedSequence::Literal(seq),
+        }
+    } else {
+        let seq = Sequence::from_str(alt_trimmed).map_err(|_| FerroError::ConversionError {
+            msg: format!("Invalid sequence: {alt_trimmed}"),
+        })?;
+        NaEdit::Delins {
+            sequence: InsertedSequence::Literal(seq),
+            deleted: None,
+            deleted_length: None,
+            substitution_reference: None,
+        }
+    };
+
+    let (start_pos, end_pos) = if is_identity {
+        // REF is non-empty here, so `len - 1` cannot underflow. The identity
+        // spans the untrimmed REF from POS, so no prefix offset is applied.
+        let end = pos
+            .checked_add(reference.len() as u64 - 1)
+            .ok_or_else(position_overflow)?;
+        (pos, end)
+    } else {
+        let pos_after_prefix = pos
+            .checked_add(prefix_len as u64)
+            .ok_or_else(position_overflow)?;
+        if ref_len == 0 {
+            // The insertion sits between `pos_after_prefix - 1` and
+            // `pos_after_prefix`. At position 1 there is no preceding base:
+            // VCF anchors such a record on the following base
+            // (`1 A -> TGA`), and HGVS has no flanking-pair notation for it.
+            // This is a house refusal, consistent with SPDI position 0 in
+            // `spdi::convert`.
+            if pos_after_prefix < 2 {
+                return Err(FerroError::ConversionError {
+                    msg: format!(
+                        "Refusing insertion before the first base of {chrom}: HGVS has no \
+                         flanking-base interval for it"
+                    ),
+                });
+            }
+            (pos_after_prefix - 1, pos_after_prefix)
+        } else {
+            let end = pos_after_prefix
+                .checked_add(ref_len as u64 - 1)
+                .ok_or_else(position_overflow)?;
+            (pos_after_prefix, end)
+        }
+    };
+
+    Ok(GenomicEdit {
+        edit,
+        start: start_pos,
+        end: end_pos,
+    })
+}
+
+/// A `g.` interval over `start..=end`: a single position when they coincide.
+fn genome_interval(start: u64, end: u64) -> GenomeInterval {
+    if start == end {
+        GenomeInterval::point(GenomePos::new(start))
+    } else {
+        GenomeInterval::new(GenomePos::new(start), GenomePos::new(end))
+    }
+}
+
 /// Convert a VCF record to a genomic HGVS variant (g. notation)
 ///
 /// This is a reference-free conversion: it needs no transcript and no genome
@@ -616,8 +1036,8 @@ fn genomic_accession_for(chrom: &str, build: GenomeBuild) -> Result<Accession, F
 ///
 /// Returns `ConversionError` when the record cannot be described: an
 /// out-of-range `alt_index`, an empty REF, POS 0, a position that would
-/// overflow, an insertion before the first base, an unknown contig, or
-/// non-nucleotide bases.
+/// overflow, an insertion before the first base, an unknown contig, or a
+/// base other than `A`, `C`, `G`, `T` or `N` (any case) in REF or ALT.
 pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVariant, FerroError> {
     let alt = vcf
         .alternate
@@ -630,151 +1050,10 @@ pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVa
             ),
         })?;
 
-    // VCF requires REF to name at least one base, so an empty REF is a
-    // malformed record rather than an insertion with no anchor.
-    if vcf.reference.is_empty() {
-        return Err(FerroError::ConversionError {
-            msg: format!(
-                "Empty REF at {}:{}; VCF requires at least one reference base",
-                vcf.chrom, vcf.pos
-            ),
-        });
-    }
+    let GenomicEdit { edit, start, end } =
+        genomic_edit_from_alleles(&vcf.chrom, vcf.pos, &vcf.reference, alt)?;
 
-    // HGVS genomic positions are 1-based; position 0 does not exist. Check the
-    // record's own POS before any trim offset is applied, so a shared prefix
-    // cannot shift a POS-0 record onto position 1 (`0 AC -> AG`).
-    if vcf.pos == 0 {
-        return Err(FerroError::ConversionError {
-            msg: format!(
-                "Position 0 at {}:{} is not a valid 1-based genomic position",
-                vcf.chrom, vcf.pos
-            ),
-        });
-    }
-
-    // A non-ASCII allele would split mid-character in `trim_common_bases`.
-    check_ascii_alleles(&vcf.reference, alt)?;
-
-    // VCF bases are case-insensitive. Fold once so the trim and the identity
-    // check agree (`trim_common_bases` compares bytes exactly).
-    let reference = vcf.reference.to_ascii_uppercase();
-    let alt = alt.to_ascii_uppercase();
-
-    let (ref_trimmed, alt_trimmed, prefix_len, _suffix_len) = trim_common_bases(&reference, &alt);
-
-    let ref_len = ref_trimmed.len();
-    let alt_len = alt_trimmed.len();
-    let is_identity = ref_len == 0 && alt_len == 0;
-
-    let position_overflow = || FerroError::ConversionError {
-        msg: format!(
-            "Position overflow at {}:{} with REF length {}",
-            vcf.chrom,
-            vcf.pos,
-            reference.len()
-        ),
-    };
-
-    let edit = if is_identity {
-        let seq = Sequence::from_str(&reference).map_err(|_| FerroError::ConversionError {
-            msg: format!("Invalid sequence: {}", reference),
-        })?;
-        NaEdit::Identity {
-            sequence: Some(seq),
-            whole_entity: false,
-        }
-    } else if ref_len == 1 && alt_len == 1 {
-        let ref_base = Base::from_char(ref_trimmed.chars().next().unwrap()).ok_or_else(|| {
-            FerroError::ConversionError {
-                msg: format!("Invalid reference base: {}", ref_trimmed),
-            }
-        })?;
-        let alt_base = Base::from_char(alt_trimmed.chars().next().unwrap()).ok_or_else(|| {
-            FerroError::ConversionError {
-                msg: format!("Invalid alternate base: {}", alt_trimmed),
-            }
-        })?;
-        NaEdit::Substitution {
-            reference: ref_base,
-            alternative: alt_base,
-        }
-    } else if ref_len > 0 && alt_len == 0 {
-        let seq = if ref_len <= 10 {
-            Some(
-                Sequence::from_str(ref_trimmed).map_err(|_| FerroError::ConversionError {
-                    msg: format!("Invalid sequence: {}", ref_trimmed),
-                })?,
-            )
-        } else {
-            None
-        };
-        NaEdit::Deletion {
-            sequence: seq,
-            length: None,
-        }
-    } else if ref_len == 0 && alt_len > 0 {
-        let seq = Sequence::from_str(alt_trimmed).map_err(|_| FerroError::ConversionError {
-            msg: format!("Invalid sequence: {}", alt_trimmed),
-        })?;
-        NaEdit::Insertion {
-            sequence: InsertedSequence::Literal(seq),
-        }
-    } else {
-        let seq = Sequence::from_str(alt_trimmed).map_err(|_| FerroError::ConversionError {
-            msg: format!("Invalid sequence: {}", alt_trimmed),
-        })?;
-        NaEdit::Delins {
-            sequence: InsertedSequence::Literal(seq),
-            deleted: None,
-            deleted_length: None,
-            substitution_reference: None,
-        }
-    };
-
-    let (start_pos, end_pos) = if is_identity {
-        // REF is non-empty here, so `len - 1` cannot underflow. The identity
-        // spans the untrimmed REF from POS, so no prefix offset is applied.
-        let end = vcf
-            .pos
-            .checked_add(reference.len() as u64 - 1)
-            .ok_or_else(position_overflow)?;
-        (vcf.pos, end)
-    } else {
-        let pos_after_prefix = vcf
-            .pos
-            .checked_add(prefix_len as u64)
-            .ok_or_else(position_overflow)?;
-        if ref_len == 0 {
-            // The insertion sits between `pos_after_prefix - 1` and
-            // `pos_after_prefix`. At position 1 there is no preceding base:
-            // VCF anchors such a record on the following base
-            // (`1 A -> TGA`), and HGVS has no flanking-pair notation for it.
-            // This is a house refusal, consistent with SPDI position 0 in
-            // `spdi::convert`.
-            if pos_after_prefix < 2 {
-                return Err(FerroError::ConversionError {
-                    msg: format!(
-                        "Refusing insertion before the first base of {}: HGVS has no \
-                         flanking-base interval for it",
-                        vcf.chrom
-                    ),
-                });
-            }
-            (pos_after_prefix - 1, pos_after_prefix)
-        } else {
-            let end = pos_after_prefix
-                .checked_add(ref_len as u64 - 1)
-                .ok_or_else(position_overflow)?;
-            (pos_after_prefix, end)
-        }
-    };
-
-    let interval = if start_pos == end_pos {
-        GenomeInterval::point(GenomePos::new(start_pos))
-    } else {
-        GenomeInterval::new(GenomePos::new(start_pos), GenomePos::new(end_pos))
-    };
+    let interval = genome_interval(start, end);
 
     // Build the genomic accession from the chromosome name and the record's
     // genome build, e.g. chr1 + GRCh38 → NC_000001.11 (#804).
@@ -855,6 +1134,71 @@ mod tests {
         let vcf = VcfRecord::deletion("chr1", 12345, "ATG");
         let variant = vcf_to_genomic_hgvs(&vcf, 0).unwrap();
         assert_eq!(variant.to_string(), "NC_000001.11:g.12346_12347delTG");
+    }
+
+    /// Records whose REF holds a non-nucleotide base that no emitted edit
+    /// would carry: a base of a delins REF, or a shared anchor base trimmed
+    /// away. Each is refused rather than described by position.
+    const INVALID_REF_CASES: [(u64, &str, &str); 7] = [
+        (100, "AXG", "A"),
+        (100, "ACGTACGTAXGT", "A"),
+        (100, "AXG", "TTT"),
+        (100, "XAC", "X"),
+        (100, "AXCG", "AGG"),
+        // `U` and IUPAC codes other than `N` are not VCF bases, although
+        // `Base::from_char` takes them.
+        (100, "AU", "A"),
+        (100, "AR", "A"),
+    ];
+
+    #[test]
+    fn test_vcf_to_genomic_allele_alphabet_is_acgtn() {
+        // `U` or an IUPAC code in ALT is refused too.
+        for alt in ["AU", "AR", "AuG"] {
+            assert_conversion_error(&chr1_record(100, "A", alt), 0, "Invalid sequence");
+        }
+        // `N` is a VCF base in either case; lower case is folded.
+        assert_genomic(
+            &chr1_record(100, "A", "AN"),
+            0,
+            "NC_000001.11:g.100_101insN",
+        );
+        assert_genomic(&chr1_record(100, "an", "a"), 0, "NC_000001.11:g.101delN");
+    }
+
+    #[test]
+    fn test_vcf_to_genomic_refuses_invalid_ref_bases() {
+        for (pos, reference, alt) in INVALID_REF_CASES {
+            assert_conversion_error(&chr1_record(pos, reference, alt), 0, "Invalid sequence");
+        }
+    }
+
+    #[test]
+    fn test_vcf_to_genomic_invalid_base_messages() {
+        // The message names the trimmed allele when the bad base is in it, and
+        // a substitution names the single base, so symbolic and reserved ALTs
+        // keep their messages.
+        let cases = [
+            ("A", "*", "Invalid alternate base: *"),
+            ("A", ".", "Invalid alternate base: ."),
+            ("X", "G", "Invalid reference base: X"),
+            ("AX", "AG", "Invalid reference base: X"),
+            ("A", "<DEL>", "Invalid sequence: <DEL>"),
+            ("AT", "*", "Invalid sequence: *"),
+            ("A", "A]CHR2:5]", "Invalid sequence: ]CHR2:5]"),
+            ("XA", "XA", "Invalid sequence: XA"),
+            // The bad base sits only in the trimmed anchor: the whole allele.
+            ("XAC", "X", "Invalid sequence: XAC"),
+            ("A", "AXT", "Invalid sequence: XT"),
+        ];
+        for (reference, alt, message) in cases {
+            match vcf_to_genomic_hgvs(&chr1_record(100, reference, alt), 0) {
+                Err(FerroError::ConversionError { msg }) => {
+                    assert_eq!(msg, message, "{reference}>{alt}")
+                }
+                other => panic!("{reference}>{alt}: expected ConversionError, got {other:?}"),
+            }
+        }
     }
 
     /// Build a single-ALT record on chr1 (GRCh38 → NC_000001.11).
@@ -1099,46 +1443,611 @@ mod tests {
         assert_eq!(ann.gene_symbol, Some("COL1A1".to_string()));
     }
 
-    #[test]
-    fn test_determine_edit_snv() {
-        let transcript = create_test_transcript();
-        let converter = VcfToHgvsConverter::new(&transcript);
-
-        let (edit, start, end) = converter.determine_edit("A", "G").unwrap();
-        assert!(matches!(edit, NaEdit::Substitution { .. }));
-        assert_eq!(start, 0);
-        assert_eq!(end, 0);
+    /// A literal sequence, for building expected edits.
+    fn seq(bases: &str) -> Sequence {
+        Sequence::from_str(bases).unwrap()
     }
 
     #[test]
-    fn test_determine_edit_deletion() {
-        let transcript = create_test_transcript();
-        let converter = VcfToHgvsConverter::new(&transcript);
-
-        let (edit, start, end) = converter.determine_edit("ATG", "A").unwrap();
-        assert!(matches!(edit, NaEdit::Deletion { .. }));
-        assert_eq!(start, 1);
-        assert_eq!(end, 2);
+    fn test_genomic_edit_snv() {
+        let ge = genomic_edit_from_alleles("chr1", 100, "A", "G").unwrap();
+        assert_eq!(
+            ge.edit,
+            NaEdit::Substitution {
+                reference: Base::A,
+                alternative: Base::G,
+            }
+        );
+        assert_eq!((ge.start, ge.end), (100, 100));
     }
 
     #[test]
-    fn test_determine_edit_insertion() {
-        let transcript = create_test_transcript();
-        let converter = VcfToHgvsConverter::new(&transcript);
-
-        let (edit, start, end) = converter.determine_edit("A", "ATG").unwrap();
-        assert!(matches!(edit, NaEdit::Insertion { .. }));
-        assert_eq!(start, 1);
-        assert_eq!(end, 1);
+    fn test_genomic_edit_deletion() {
+        let ge = genomic_edit_from_alleles("chr1", 100, "ATG", "A").unwrap();
+        assert_eq!(
+            ge.edit,
+            NaEdit::Deletion {
+                sequence: Some(seq("TG")),
+                length: None,
+            }
+        );
+        assert_eq!((ge.start, ge.end), (101, 102));
     }
 
     #[test]
-    fn test_determine_edit_delins() {
-        let transcript = create_test_transcript();
-        let converter = VcfToHgvsConverter::new(&transcript);
+    fn test_genomic_edit_insertion() {
+        // An insertion names its two flanking positions: the anchor and the
+        // base after it.
+        let ge = genomic_edit_from_alleles("chr1", 100, "A", "ATG").unwrap();
+        assert_eq!(
+            ge.edit,
+            NaEdit::Insertion {
+                sequence: InsertedSequence::Literal(seq("TG")),
+            }
+        );
+        assert_eq!((ge.start, ge.end), (100, 101));
+    }
 
-        let (edit, _start, _end) = converter.determine_edit("ATG", "CCC").unwrap();
-        assert!(matches!(edit, NaEdit::Delins { .. }));
+    #[test]
+    fn test_genomic_edit_delins() {
+        let ge = genomic_edit_from_alleles("chr1", 100, "ATG", "CCC").unwrap();
+        assert_eq!(
+            ge.edit,
+            NaEdit::Delins {
+                sequence: InsertedSequence::Literal(seq("CCC")),
+                deleted: None,
+                deleted_length: None,
+                substitution_reference: None,
+            }
+        );
+        assert_eq!((ge.start, ge.end), (100, 102));
+    }
+
+    #[test]
+    fn test_genomic_edit_identity() {
+        // REF == ALT is an identity over the whole REF, not an empty delins.
+        let ge = genomic_edit_from_alleles("chr1", 100, "ACG", "acg").unwrap();
+        assert_eq!(
+            ge.edit,
+            NaEdit::Identity {
+                sequence: Some(seq("ACG")),
+                whole_entity: false,
+            }
+        );
+        assert_eq!((ge.start, ge.end), (100, 102));
+    }
+
+    #[test]
+    fn test_genomic_edit_non_ascii_refused() {
+        // A multi-byte character is refused before trimming, which slices by
+        // byte index, rather than panicking there.
+        for (reference, alt) in [("Aé", "A"), ("A", "Aé"), ("é", "é")] {
+            match genomic_edit_from_alleles("chr1", 100, reference, alt) {
+                Err(FerroError::ConversionError { msg }) => {
+                    assert!(msg.contains("Non-ASCII"), "{reference}>{alt}: {msg}")
+                }
+                other => panic!("{reference}>{alt}: expected ConversionError, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_genomic_edit_position_zero_refused_before_trim() {
+        // POS 0 is refused from the record's own POS, before the shared prefix
+        // is trimmed, so `0 AC -> AG` does not become a substitution at 1.
+        for (reference, alt) in [("A", "A"), ("AC", "AG"), ("A", "AT"), ("AT", "A")] {
+            match genomic_edit_from_alleles("chr1", 0, reference, alt) {
+                Err(FerroError::ConversionError { msg }) => {
+                    assert!(msg.contains("Position 0"), "{reference}>{alt}: {msg}")
+                }
+                other => panic!("{reference}>{alt}: expected ConversionError, got {other:?}"),
+            }
+        }
+        let ge = genomic_edit_from_alleles("chr1", 1, "AC", "AG").unwrap();
+        assert_eq!((ge.start, ge.end), (2, 2));
+    }
+
+    #[test]
+    fn test_genomic_edit_identity_at_max_position() {
+        // A 1-base identity at u64::MAX spans only that position, so the prefix
+        // offset that other edits apply must not refuse it.
+        let max = u64::MAX;
+        let ge = genomic_edit_from_alleles("chr1", max, "A", "a").unwrap();
+        assert_eq!(
+            ge.edit,
+            NaEdit::Identity {
+                sequence: Some(seq("A")),
+                whole_entity: false,
+            }
+        );
+        assert_eq!((ge.start, ge.end), (max, max));
+
+        // Every edit that steps past POS, or a longer identity, still overflows.
+        for (reference, alt) in [("A", "AT"), ("AT", "A"), ("AC", "AG"), ("ACG", "ACG")] {
+            match genomic_edit_from_alleles("chr1", max, reference, alt) {
+                Err(FerroError::ConversionError { msg }) => {
+                    assert!(msg.contains("overflow"), "{reference}>{alt}: {msg}")
+                }
+                other => panic!("{reference}>{alt}: expected ConversionError, got {other:?}"),
+            }
+        }
+    }
+
+    // ----- #2289 / #2295: the converter shares the g. path's edit builder -----
+
+    /// Convert one single-ALT chr1 record through `VcfToHgvsConverter`, assert
+    /// the exact HGVS string, and require that ferro's **strict** parse
+    /// configuration accepts it unchanged and without warnings. The library's
+    /// `parse_hgvs` is lenient on some malformed shapes (`c.3delins` with no
+    /// sequence), so it would not catch a malformed emission.
+    ///
+    /// One strict rule is relaxed: W4007 (an intronic offset on a bare `c.`/`n.`
+    /// transcript accession, `checklist.md:20`). The converter annotates
+    /// intronic positions on the bare transcript accession for every edit kind;
+    /// that is independent of how the edit and interval are built, which is
+    /// what these tests pin. `ferro parse` does not apply this rule.
+    fn assert_converted(
+        transcript: &Transcript,
+        pos: u64,
+        reference: &str,
+        alt: &str,
+        expected: &str,
+    ) {
+        use crate::error_handling::{ErrorConfig, ErrorOverride, ErrorType};
+        use crate::hgvs::parser::parse_hgvs_with_config;
+
+        let converter = VcfToHgvsConverter::new(transcript);
+        let vcf = chr1_record(pos, reference, alt);
+        let annotations = converter
+            .convert(&vcf)
+            .unwrap_or_else(|e| panic!("{pos} {reference}>{alt}: conversion failed: {e}"));
+        assert_eq!(annotations.len(), 1);
+        let emitted = annotations[0].hgvs_string();
+        assert_eq!(emitted, expected, "{pos} {reference}>{alt}");
+
+        let config = ErrorConfig::strict()
+            .with_override(ErrorType::IntronicOnBareTranscript, ErrorOverride::Accept);
+        let reparsed = parse_hgvs_with_config(&emitted, config).unwrap_or_else(|e| {
+            panic!("emitted {emitted:?} is rejected by the strict parser: {e}")
+        });
+        assert!(
+            reparsed.warnings.is_empty(),
+            "emitted {emitted:?} parsed with warnings: {:?}",
+            reparsed.warnings
+        );
+        assert_eq!(reparsed.result.to_string(), emitted);
+    }
+
+    /// Assert the converter refuses the record with a `ConversionError`
+    /// mentioning `needle`.
+    fn assert_converter_refuses(
+        transcript: &Transcript,
+        pos: u64,
+        reference: &str,
+        alt: &str,
+        needle: &str,
+    ) {
+        let converter = VcfToHgvsConverter::new(transcript);
+        match converter.convert(&chr1_record(pos, reference, alt)) {
+            Err(FerroError::ConversionError { msg }) => assert!(
+                msg.contains(needle),
+                "expected error mentioning {needle:?}, got {msg:?}"
+            ),
+            other => panic!("expected ConversionError mentioning {needle:?}, got {other:?}"),
+        }
+    }
+
+    /// The test transcript with its CDS removed, so the converter takes the
+    /// `n.` path.
+    fn create_noncoding_test_transcript() -> Transcript {
+        let mut transcript = create_test_transcript();
+        transcript.cds_start = None;
+        transcript.cds_end = None;
+        transcript
+    }
+
+    // Coordinates on the plus-strand test transcript: exons g.1000-1099,
+    // g.2000-2099, g.3000-3099 are n.1-100, n.101-200, n.201-300; the CDS is
+    // n.50-250, so c.1 is g.1049, c.51 is g.1099 (last base of exon 1), c.52
+    // is g.2000 and c.*1 is g.3050.
+
+    #[test]
+    fn test_converter_insertion_exonic() {
+        let tx = create_test_transcript();
+        // Issue #2289's reproducer: an insertion names both flanking positions.
+        assert_converted(&tx, 1050, "A", "ATG", "NM_000088.3:c.2_3insTG");
+        // Right-anchored insertion: between c.1 and c.2.
+        assert_converted(&tx, 1050, "A", "TGA", "NM_000088.3:c.1_2insTG");
+        // Insertion trimmed on both sides.
+        assert_converted(&tx, 1050, "AC", "ATGC", "NM_000088.3:c.2_3insTG");
+
+        let nc = create_noncoding_test_transcript();
+        assert_converted(&nc, 1050, "A", "ATG", "NM_000088.3:n.51_52insTG");
+    }
+
+    #[test]
+    fn test_converter_identity_over_a_whole_intron_states_no_bases() {
+        let tx = create_test_transcript();
+        // g.1099-2000 holds intron 1 (g.1100-1999) between two exonic ends, so
+        // c.51_52 does not contain the 902 REF bases: they are dropped.
+        let reference = "A".repeat(902);
+        assert_converted(&tx, 1099, &reference, &reference, "NM_000088.3:c.51_52=");
+        let nc = create_noncoding_test_transcript();
+        assert_converted(&nc, 1099, &reference, &reference, "NM_000088.3:n.100_101=");
+        // An identity ending inside the intron names it with an offset and
+        // keeps its bases.
+        assert_converted(&tx, 1098, "ACG", "ACG", "NM_000088.3:c.50_51+1ACG=");
+    }
+
+    #[test]
+    fn test_insertion_between_the_two_halves_of_an_intron_is_not_a_splice_site_variant() {
+        let ins = NaEdit::Insertion {
+            sequence: InsertedSequence::Literal(Sequence::from_str("T").unwrap()),
+        };
+        let consequence = |s: (i64, i64), e: (i64, i64)| {
+            edit_intronic_consequence(
+                &ins,
+                Some(&CdsPos::with_offset(s.0, s.1)),
+                Some(&CdsPos::with_offset(e.0, e.1)),
+            )
+        };
+        // A four-base intron: +1 +2 -2 -1. Between +2 and -2 the insertion is
+        // in neither dinucleotide; the donor side wins the tie.
+        assert_eq!(
+            consequence((51, 2), (52, -2)),
+            Some(IntronicConsequence::SpliceDonorRegionVariant)
+        );
+        // The same on the minus strand, where the flanks come the other way.
+        assert_eq!(
+            consequence((52, -2), (51, 2)),
+            Some(IntronicConsequence::SpliceDonorRegionVariant)
+        );
+        // A five-base intron: +1 +2 +3 -2 -1. The acceptor flank is nearer.
+        assert_eq!(
+            consequence((51, 3), (52, -2)),
+            Some(IntronicConsequence::SpliceAcceptorRegionVariant)
+        );
+        // Both flanks inside the donor dinucleotide: still a donor variant.
+        assert_eq!(
+            consequence((51, 1), (51, 2)),
+            Some(IntronicConsequence::SpliceDonorVariant)
+        );
+    }
+
+    #[test]
+    fn test_converter_insertion_utr() {
+        let tx = create_test_transcript();
+        // 5'UTR.
+        assert_converted(&tx, 1040, "A", "AT", "NM_000088.3:c.-9_-8insT");
+        // Between the last 5'UTR base and the start codon.
+        assert_converted(&tx, 1048, "A", "AT", "NM_000088.3:c.-1_1insT");
+        // Between the last base of the stop codon (c.201) and c.*1.
+        assert_converted(&tx, 3049, "A", "AT", "NM_000088.3:c.201_*1insT");
+        // 3'UTR.
+        assert_converted(&tx, 3095, "A", "AT", "NM_000088.3:c.*46_*47insT");
+    }
+
+    #[test]
+    fn test_converter_insertion_intronic() {
+        let tx = create_test_transcript();
+        assert_converted(&tx, 1500, "A", "AT", "NM_000088.3:c.51+401_51+402insT");
+        // 3' half of the intron: offsets count back from the next exon.
+        assert_converted(&tx, 1900, "A", "AT", "NM_000088.3:c.52-100_52-99insT");
+
+        let nc = create_noncoding_test_transcript();
+        assert_converted(&nc, 1500, "A", "AT", "NM_000088.3:n.100+401_100+402insT");
+    }
+
+    #[test]
+    fn test_converter_insertion_at_exon_edge() {
+        let tx = create_test_transcript();
+        // After the last base of exon 1: the second flank is intronic, and
+        // both flanks are mapped.
+        assert_converted(&tx, 1099, "A", "AT", "NM_000088.3:c.51_51+1insT");
+        // Before the first base of exon 2: the first flank is intronic.
+        assert_converted(&tx, 1999, "A", "AT", "NM_000088.3:c.52-1_52insT");
+
+        let nc = create_noncoding_test_transcript();
+        assert_converted(&nc, 1099, "A", "AT", "NM_000088.3:n.100_100+1insT");
+        assert_converted(&nc, 1999, "A", "AT", "NM_000088.3:n.101-1_101insT");
+    }
+
+    /// Convert a single-ALT chr1 record and return its one annotation.
+    fn convert_one(
+        transcript: &Transcript,
+        pos: u64,
+        reference: &str,
+        alt: &str,
+    ) -> HgvsAnnotation {
+        let converter = VcfToHgvsConverter::new(transcript);
+        let mut annotations = converter
+            .convert(&chr1_record(pos, reference, alt))
+            .unwrap_or_else(|e| panic!("{pos} {reference}>{alt}: conversion failed: {e}"));
+        assert_eq!(annotations.len(), 1);
+        annotations.remove(0)
+    }
+
+    #[test]
+    fn test_converter_insertion_splice_consequence() {
+        use IntronicConsequence::*;
+
+        // (VCF POS, intron offset of the first flank, expected consequence).
+        // Exon 1 ends at g.1099 (c.51); exon 2 starts at g.2000 (c.52).
+        let cases = [
+            // Exon edge: the dinucleotide is intact; splice region.
+            (1099, 1, SpliceRegionVariant),  // c.51_51+1insT
+            (1999, -1, SpliceRegionVariant), // c.52-1_52insT
+            // Strictly inside the canonical dinucleotide.
+            (1100, 1, SpliceDonorVariant),     // c.51+1_51+2insT
+            (1998, -2, SpliceAcceptorVariant), // c.52-2_52-1insT
+            // Just outside it: the farther flank decides, not canonical.
+            (1101, 2, SpliceDonorRegionVariant), // c.51+2_51+3insT
+            (1997, -3, SpliceAcceptorRegionVariant), // c.52-3_52-2insT
+        ];
+        for transcript in [create_test_transcript(), create_noncoding_test_transcript()] {
+            for (pos, offset, expected) in cases {
+                let ann = convert_one(&transcript, pos, "A", "AT");
+                let hgvs = ann.hgvs_string();
+                assert!(ann.is_intronic, "{hgvs}");
+                assert_eq!(ann.intron_number, Some(1), "{hgvs}");
+                assert_eq!(
+                    ann.intron_position.as_ref().map(|p| p.offset),
+                    Some(offset),
+                    "{hgvs}"
+                );
+                assert_eq!(ann.intronic_consequence, Some(expected), "{hgvs}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_converter_identity_has_no_consequence() {
+        // An identity changes nothing, so even one on the canonical donor
+        // dinucleotide has no splice consequence.
+        for transcript in [create_test_transcript(), create_noncoding_test_transcript()] {
+            for (pos, reference) in [(1100, "G"), (1100, "GT"), (1998, "AG")] {
+                let ann = convert_one(&transcript, pos, reference, reference);
+                let hgvs = ann.hgvs_string();
+                assert!(ann.is_intronic, "{hgvs}");
+                assert_eq!(ann.intronic_consequence, None, "{hgvs}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_converter_identity_mapping_at_one_end_refused() {
+        // A three-base identity crossing the transcript's 5' edge (g.998-1000)
+        // or its 3' edge (g.3098-3100) has one end outside the transcript, so
+        // it would collapse onto its one mapped end while stating three bases.
+        for transcript in [create_test_transcript(), create_noncoding_test_transcript()] {
+            for pos in [998, 3098] {
+                assert_converter_refuses(
+                    &transcript,
+                    pos,
+                    "ACG",
+                    "ACG",
+                    "both ends of the identity",
+                );
+            }
+        }
+        // Fully intronic and fully exonic identities convert.
+        let tx = create_test_transcript();
+        assert_converted(&tx, 1997, "ACG", "ACG", "NM_000088.3:c.52-3_52-1ACG=");
+        assert_converted(&tx, 3097, "ACG", "ACG", "NM_000088.3:c.*48_*50ACG=");
+    }
+
+    #[test]
+    fn test_converter_identity_across_exon_intron_edge() {
+        // An identity crossing an exon/intron edge maps both ends with the
+        // intron-aware mapper, whichever direction it crosses the edge.
+        let tx = create_test_transcript();
+        // Exon 1 into intron 1 (g.1098-1100).
+        assert_converted(&tx, 1098, "ACG", "ACG", "NM_000088.3:c.50_51+1ACG=");
+        // Intron 1 into exon 2 (g.1999-2001).
+        assert_converted(&tx, 1999, "ACG", "ACG", "NM_000088.3:c.52-1_53ACG=");
+
+        let nc = create_noncoding_test_transcript();
+        assert_converted(&nc, 1098, "ACG", "ACG", "NM_000088.3:n.99_100+1ACG=");
+        assert_converted(&nc, 1999, "ACG", "ACG", "NM_000088.3:n.101-1_102ACG=");
+    }
+
+    #[test]
+    fn test_converter_insertion_at_transcript_edge_refused() {
+        // One flank lies outside the transcript, so there is no two-position
+        // interval on it. A single-position `ins` is not HGVS; refuse.
+        const NEEDLE: &str = "both flanking positions of the insertion";
+        for transcript in [create_test_transcript(), create_noncoding_test_transcript()] {
+            assert_converter_refuses(&transcript, 999, "A", "AT", NEEDLE);
+            assert_converter_refuses(&transcript, 3099, "A", "AT", NEEDLE);
+        }
+        // The refusal names the transcript and the genomic interval.
+        assert_converter_refuses(
+            &create_test_transcript(),
+            999,
+            "A",
+            "AT",
+            "insertion at g.999_1000 onto transcript NM_000088.3",
+        );
+    }
+
+    #[test]
+    fn test_converter_identity() {
+        // Issue #2289's reproducer: REF == ALT is an identity over the REF,
+        // the same form as `vcf_to_genomic_hgvs` (`g.1050A=`).
+        let tx = create_test_transcript();
+        assert_converted(&tx, 1050, "A", "A", "NM_000088.3:c.2A=");
+        assert_converted(&tx, 1050, "ACG", "acg", "NM_000088.3:c.2_4ACG=");
+
+        let nc = create_noncoding_test_transcript();
+        assert_converted(&nc, 1050, "A", "A", "NM_000088.3:n.51A=");
+    }
+
+    #[test]
+    fn test_converter_mixed_case_trims() {
+        // Issue #2295's reproducers: REF/ALT are compared case-insensitively,
+        // so shared bases are trimmed whatever their case.
+        let tx = create_test_transcript();
+        assert_converted(&tx, 1050, "AC", "ag", "NM_000088.3:c.3C>G");
+        assert_converted(&tx, 1050, "A", "aT", "NM_000088.3:c.2_3insT");
+        // Lower-case bases are emitted upper case.
+        assert_converted(&tx, 1050, "a", "g", "NM_000088.3:c.2A>G");
+    }
+
+    #[test]
+    fn test_converter_other_edits_round_trip() {
+        let tx = create_test_transcript();
+        assert_converted(&tx, 1050, "A", "G", "NM_000088.3:c.2A>G");
+        assert_converted(&tx, 1050, "ACG", "TTT", "NM_000088.3:c.2_4delinsTTT");
+        // A deletion over ten bases carries no sequence. Ten or fewer still
+        // carry it, which the strict parser rejects; that is #2293.
+        assert_converted(&tx, 1050, "ACGTACGTACGT", "A", "NM_000088.3:c.3_13del");
+        assert_converted(&tx, 1500, "A", "G", "NM_000088.3:c.51+401A>G");
+    }
+
+    #[test]
+    fn test_converter_refuses_like_genomic_path() {
+        // The converter shares the g. path's refusals, with the same messages.
+        let tx = create_test_transcript();
+        let cases = [
+            (1050, "", "TG", "Empty REF"),
+            (u64::MAX, "AT", "A", "overflow"),
+            (0, "A", "G", "Position 0"),
+            // A shared prefix must not lift a POS-0 record onto position 1.
+            (0, "AC", "AG", "Position 0"),
+            (0, "A", "AT", "Position 0"),
+            (1, "A", "TA", "before the first base"),
+            (1050, "Aé", "A", "Non-ASCII reference allele"),
+            (1050, "A", "Aé", "Non-ASCII alternate allele"),
+        ];
+        let invalid_ref = INVALID_REF_CASES.map(|(pos, r, a)| (pos, r, a, "Invalid sequence"));
+        for (pos, reference, alt, needle) in cases.into_iter().chain(invalid_ref) {
+            assert_conversion_error(&chr1_record(pos, reference, alt), 0, needle);
+            assert_converter_refuses(&tx, pos, reference, alt, needle);
+        }
+    }
+
+    #[test]
+    fn test_converter_identity_at_max_position_refused_by_mapping() {
+        // The builder accepts a 1-base identity at u64::MAX (the g. path emits
+        // it), but no transcript reaches that position. The converter refuses
+        // it at the mapping step exactly as it refuses a substitution there.
+        let tx = create_test_transcript();
+        assert_converter_refuses(&tx, u64::MAX, "A", "A", "Cannot map position");
+        assert_converter_refuses(&tx, u64::MAX, "A", "G", "Cannot map position");
+        let nc = create_noncoding_test_transcript();
+        assert_converter_refuses(&nc, u64::MAX, "A", "A", "Cannot map position");
+    }
+
+    /// The test transcript on the minus strand, with the same exons.
+    fn create_minus_strand_test_transcript() -> Transcript {
+        let mut transcript = create_test_transcript();
+        transcript.strand = Strand::Minus;
+        transcript
+    }
+
+    #[test]
+    fn test_converter_minus_strand_refuses_insertion_and_identity() {
+        // Nothing re-orients an edit for a minus-strand transcript yet (#2290),
+        // so an insertion or a multi-base identity, whose interval names two
+        // positions, is refused there rather than emitted reversed.
+        const NEEDLE: &str = "minus-strand transcript NM_000088.3";
+        let tx = create_minus_strand_test_transcript();
+        assert_converter_refuses(&tx, 1050, "A", "AT", NEEDLE);
+        assert_converter_refuses(&tx, 1500, "A", "AT", NEEDLE);
+        assert_converter_refuses(&tx, 1050, "ACG", "ACG", NEEDLE);
+        assert_converter_refuses(&tx, 1500, "ACG", "acg", NEEDLE);
+
+        // A substitution still converts. Its bases are not yet complemented
+        // (#2290), so only success is asserted here, not the string.
+        let converter = VcfToHgvsConverter::new(&tx);
+        assert!(converter.convert(&chr1_record(1050, "A", "G")).is_ok());
+    }
+
+    #[test]
+    fn test_converter_minus_strand_point_identity_is_complemented() {
+        // A one-base identity names one position, so it is not refused on a
+        // minus-strand transcript; its stated base must be the transcript's,
+        // the complement of the plus-strand REF (`c.1T=`, not `c.1A=`).
+        let tx = create_minus_strand_test_transcript();
+        let ann = convert_one(&tx, 1050, "A", "A");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.1T=");
+        let ann = convert_one(&tx, 1050, "g", "G");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.1C=");
+        // The plus strand and the g. path keep the plus-strand base.
+        let plus = create_test_transcript();
+        assert_eq!(
+            convert_one(&plus, 1050, "A", "A").hgvs_string(),
+            "NM_000088.3:c.2A="
+        );
+        assert_genomic(&chr1_record(1050, "A", "A"), 0, "NC_000001.11:g.1050A=");
+    }
+
+    #[test]
+    fn test_convert_each_keeps_sibling_alleles() {
+        // g.1000 is the plus-strand transcript's first base. The insertion of
+        // `T` before it (ALT `TA`) has its 5' flank, g.999, outside the
+        // transcript, so it is refused; the substitution beside it must still
+        // convert (#2292).
+        let tx = create_test_transcript();
+        let converter = VcfToHgvsConverter::new(&tx);
+        let vcf = VcfRecord::new(
+            "chr1".to_string(),
+            1000,
+            "A".to_string(),
+            vec!["G".to_string(), "TA".to_string()],
+        );
+        let each = converter.convert_each(&vcf);
+        assert_eq!(each.len(), 2);
+        assert_eq!(
+            each[0].as_ref().unwrap().hgvs_string(),
+            "NM_000088.3:c.-49A>G"
+        );
+        let err = each[1].as_ref().unwrap_err().to_string();
+        assert!(
+            err.contains("both flanking positions of the insertion"),
+            "{err}"
+        );
+        // `convert` keeps its all-or-nothing contract.
+        assert!(converter.convert(&vcf).is_err());
+    }
+
+    #[test]
+    fn test_converter_agrees_with_genomic_path_without_coords() {
+        // With no genomic coordinates the converter falls back to g., and must
+        // emit the same accession, location and edit as `vcf_to_genomic_hgvs`
+        // for the same record. The two may differ in the gene symbol, which
+        // the converter takes from the transcript and the g. path never sets.
+        let mut transcript = create_test_transcript();
+        transcript.chromosome = None;
+        transcript.genomic_start = None;
+        transcript.genomic_end = None;
+        let converter = VcfToHgvsConverter::new(&transcript);
+        for (pos, reference, alt) in [
+            (12345, "A", "ATG"),
+            (12345, "A", "A"),
+            (12345, "AC", "ag"),
+            (12345, "A", "aT"),
+            (12345, "ATG", "A"),
+            (1, "AC", "AG"),
+            // A 1-base identity at u64::MAX is representable on both paths.
+            (u64::MAX, "A", "A"),
+        ] {
+            let vcf = chr1_record(pos, reference, alt);
+            let via_genomic = vcf_to_genomic_hgvs(&vcf, 0).unwrap();
+            match &converter.convert(&vcf).unwrap()[0].variant {
+                HgvsVariant::Genome(via_converter) => {
+                    assert_eq!(
+                        via_converter.accession, via_genomic.accession,
+                        "{pos} {reference}>{alt}"
+                    );
+                    assert_eq!(
+                        via_converter.loc_edit, via_genomic.loc_edit,
+                        "{pos} {reference}>{alt}"
+                    );
+                }
+                other => panic!("{pos} {reference}>{alt}: expected a g. variant, got {other}"),
+            }
+        }
     }
 
     #[test]
@@ -1583,14 +2492,11 @@ mod tests {
     }
 
     #[test]
-    fn test_determine_edit_long_deletion() {
-        let transcript = create_test_transcript();
-        let converter = VcfToHgvsConverter::new(&transcript);
-
+    fn test_genomic_edit_long_deletion() {
         // Long deletion (>10bp) should not include sequence
         let reference = "AATGCATGCATGCATGC"; // 17 bp
         let alt = "A"; // 16 bp deletion
-        let (edit, _start, _end) = converter.determine_edit(reference, alt).unwrap();
-        assert!(matches!(edit, NaEdit::Deletion { sequence: None, .. }));
+        let ge = genomic_edit_from_alleles("chr1", 100, reference, alt).unwrap();
+        assert!(matches!(ge.edit, NaEdit::Deletion { sequence: None, .. }));
     }
 }
