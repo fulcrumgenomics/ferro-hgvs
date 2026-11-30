@@ -1,11 +1,12 @@
 //! Pins the exact `HGVS_C` strings `VcfAnnotator` (the `annotate-vcf` engine)
-//! emits over a GFF3 loaded from disk, for the shapes #2289, #2295 and #2291
-//! fixed: an insertion names both flanking positions, `REF == ALT` is an
-//! identity, REF/ALT are compared case-insensitively, and a range keeps both
-//! of its ends (or is refused past the transcript's edge). Substitutions, short
-//! deletions, delins and an intronic substitution are pinned alongside them,
-//! and so is the `CONSEQUENCE` of a coding deletion, of a deletion from an
-//! exon past a canonical splice site, and of one across the stop codon.
+//! emits over a GFF3 loaded from disk, for the shapes #2289, #2295, #2291 and
+//! #2293 fixed: an insertion names both flanking positions, `REF == ALT` is an
+//! identity, REF/ALT are compared case-insensitively, a range keeps both of its
+//! ends (or is refused past the transcript's edge), and a deletion carries no
+//! deleted sequence. Substitutions, short deletions, delins and an intronic
+//! substitution are pinned alongside them, and so is the `CONSEQUENCE` of a
+//! coding deletion, of a deletion from an exon past a canonical splice site,
+//! and of one across the stop codon.
 //!
 //! The GFF3 is generated into a temporary directory (the loader writes a
 //! sibling `.tdb` cache beside it), so there is no committed fixture. Each
@@ -134,7 +135,8 @@ fn annotate_vcf_uses_the_shared_edit_builder() {
         // Mixed case: trimmed case-insensitively (not `c.2_3delinsAG`).
         (1050, "AC", "ag", "NM_000088.3:c.3C>G"),
         (1050, "A", "G", "NM_000088.3:c.2A>G"),
-        (1050, "ACG", "A", "NM_000088.3:c.3_4delCG"),
+        // A deletion states no deleted bases (not `c.3_4delCG`).
+        (1050, "ACG", "A", "NM_000088.3:c.3_4del"),
         (1050, "AC", "GT", "NM_000088.3:c.2_3delinsGT"),
         // Intronic: g.1500 is 401 bases past c.51 (g.1099).
         (1500, "A", "G", "NM_000088.3:c.51+401A>G"),
@@ -143,6 +145,7 @@ fn annotate_vcf_uses_the_shared_edit_builder() {
         (5050, "A", "A", "NR_000001.1:n.51A="),
         (5050, "a", "aT", "NR_000001.1:n.51_52insT"),
         (5050, "A", "G", "NR_000001.1:n.51A>G"),
+        (5050, "ACG", "A", "NR_000001.1:n.52_53del"),
         // Minus strand (#2290): bases reverse-complemented, ranges 5' to 3'.
         // A substitution at c.1 (not `c.1A>G`, which names another variant).
         (13050, "A", "G", "NM_000099.1:c.1T>C"),
@@ -152,8 +155,8 @@ fn annotate_vcf_uses_the_shared_edit_builder() {
         (13050, "ACG", "ACG", "NM_000099.1:c.-2_1CGT="),
         // Mixed case: g.13051 `C>G` reads `G>C` at c.-1.
         (13050, "AC", "ag", "NM_000099.1:c.-1G>C"),
-        // Deletes g.13051-13052 (c.-1, c.-2); `CG` is self-complementary.
-        (13050, "ACG", "A", "NM_000099.1:c.-2_-1delCG"),
+        // Deletes g.13051-13052 (c.-1, c.-2), listed 5' to 3'.
+        (13050, "ACG", "A", "NM_000099.1:c.-2_-1del"),
         (13050, "AC", "GT", "NM_000099.1:c.-1_1delinsAC"),
         // Intronic: g.12500 is 401 bases before c.52 (g.12099).
         (12500, "A", "G", "NM_000099.1:c.52-401T>C"),
@@ -162,16 +165,15 @@ fn annotate_vcf_uses_the_shared_edit_builder() {
         (16050, "a", "aT", "NR_000099.1:n.49_50insA"),
         (16050, "A", "G", "NR_000099.1:n.50T>C"),
         // A range crossing an exon/intron edge keeps both ends (#2291), not
-        // `c.50delAAAA` / `c.51delinsGT`. Deletions of ten or fewer bases
-        // still carry their sequence (#2293).
-        (1097, "AAAAA", "A", "NM_000088.3:c.50_51+2delAAAA"),
-        (5097, "AAAAA", "A", "NR_000001.1:n.99_100+2delAAAA"),
+        // `c.50del` / `c.51delinsGT`.
+        (1097, "AAAAA", "A", "NM_000088.3:c.50_51+2del"),
+        (5097, "AAAAA", "A", "NR_000001.1:n.99_100+2del"),
         (1099, "AA", "GT", "NM_000088.3:c.51_51+1delinsGT"),
         // From the intron into the exon (already kept both ends).
-        (1995, "AAAAAAAA", "A", "NM_000088.3:c.52-4_54delAAAAAAA"),
+        (1995, "AAAAAAAA", "A", "NM_000088.3:c.52-4_54del"),
         // Minus-strand mirrors: g.12098-12101 are c.53 .. c.52-2, and
         // g.12999-13000 are c.51+1, c.51.
-        (12097, "AAAAA", "A", "NM_000099.1:c.52-2_53delTTTT"),
+        (12097, "AAAAA", "A", "NM_000099.1:c.52-2_53del"),
         (12999, "AA", "GT", "NM_000099.1:c.51_51+1delinsAC"),
         (16098, "AA", "GT", "NR_000099.1:n.1_2delinsAC"),
     ];
@@ -201,14 +203,14 @@ fn annotate_vcf_coding_deletion_consequence_on_both_strands() {
             1059,
             "AAC",
             "A",
-            "NM_000088.3:c.12_13delAC",
+            "NM_000088.3:c.12_13del",
             "frameshift_variant",
         ),
         (
             1059,
             "AACG",
             "A",
-            "NM_000088.3:c.12_14delACG",
+            "NM_000088.3:c.12_14del",
             "inframe_deletion",
         ),
         // Minus strand: g.13041-13042 are c.10 and c.9, g.13041-13043 c.10
@@ -217,14 +219,14 @@ fn annotate_vcf_coding_deletion_consequence_on_both_strands() {
             13040,
             "AAC",
             "A",
-            "NM_000099.1:c.9_10delGT",
+            "NM_000099.1:c.9_10del",
             "frameshift_variant",
         ),
         (
             13040,
             "AACG",
             "A",
-            "NM_000099.1:c.8_10delCGT",
+            "NM_000099.1:c.8_10del",
             "inframe_deletion",
         ),
     ];
@@ -357,7 +359,7 @@ fn annotate_vcf_range_past_transcript_edge_has_no_hgvs_c() {
     // A deletion ending on the transcript's last base (g.3096-3099) is annotated.
     assert_eq!(
         hgvs_c(&annotator, 3095, "AAAAA", "A"),
-        "NM_000088.3:c.*44_*47delAAAA"
+        "NM_000088.3:c.*44_*47del"
     );
 }
 
@@ -408,8 +410,8 @@ fn annotate_vcf_deletion_across_the_stop_codon_has_no_frame_call() {
     // The loaded CDS includes the stop codon, so c.204 is g.3052 (plus) and
     // g.11047 (minus), and c.*1 is g.3053 and g.11046.
     for (pos, expected_hgvs) in [
-        (3051, "NM_000088.3:c.204_*1delAC"),
-        (11045, "NM_000099.1:c.204_*1delGT"),
+        (3051, "NM_000088.3:c.204_*1del"),
+        (11045, "NM_000099.1:c.204_*1del"),
     ] {
         assert_eq!(hgvs_c(&annotator, pos, "AAC", "A"), expected_hgvs);
         assert_eq!(

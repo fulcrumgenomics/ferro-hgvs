@@ -7,7 +7,8 @@
 //! all other rows retain the consequences from `origin/main` at `2d7797758`.
 //!
 //! The minus-strand rows retain #2309's 5'-to-3' intervals and transcript-strand
-//! bases. Every original input and HGVS string is preserved.
+//! bases. Every original input, coordinate and consequence control is preserved.
+//! Deletion strings follow #2312 and omit stated bases; delins stays unchanged.
 
 use std::io::Write;
 use std::process::Command;
@@ -34,21 +35,14 @@ chr1\tt\tCDS\t5040\t5099\t.\t-\t0\tID=c2;Parent=rna-NM_M.1;protein_id=NP_M.1
 /// `(POS, ID, REF, ALT, expected CONSEQUENCE, expected HGVS_C)`.
 const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
     // Plus strand, exonic: unchanged by #2317 either way.
-    (
-        "1019",
-        "p_del1",
-        "AC",
-        "A",
-        "frameshift_variant",
-        "c.11delC",
-    ),
+    ("1019", "p_del1", "AC", "A", "frameshift_variant", "c.11del"),
     (
         "1019",
         "p_del2",
         "ACG",
         "A",
         "frameshift_variant",
-        "c.11_12delCG",
+        "c.11_12del",
     ),
     (
         "1019",
@@ -56,7 +50,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGT",
         "A",
         "inframe_deletion",
-        "c.11_13delCGT",
+        "c.11_13del",
     ),
     (
         "1019",
@@ -64,7 +58,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGTA",
         "A",
         "frameshift_variant",
-        "c.11_14delCGTA",
+        "c.11_14del",
     ),
     (
         "2057",
@@ -72,7 +66,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGT",
         "A",
         "inframe_deletion",
-        "c.149_151delCGT",
+        "c.149_151del",
     ),
     (
         "2057",
@@ -80,7 +74,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGTA",
         "A",
         "frameshift_variant",
-        "c.149_152delCGTA",
+        "c.149_152del",
     ),
     (
         "2057",
@@ -88,7 +82,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGTAC",
         "A",
         "frameshift_variant",
-        "c.149_153delCGTAC",
+        "c.149_153del",
     ),
     (
         "2055",
@@ -96,7 +90,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGTACGT",
         "A",
         "frameshift_variant",
-        "c.147_153delCGTACGT",
+        "c.147_153del",
     ),
     (
         "1007",
@@ -104,7 +98,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGTA",
         "A",
         "frameshift_variant",
-        "c.-2_2delCGTA",
+        "c.-2_2del",
     ),
     (
         "2062",
@@ -112,7 +106,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACG",
         "A",
         "3_prime_UTR_variant",
-        "c.*1_*2delCG",
+        "c.*1_*2del",
     ),
     // CDS -> 3'UTR: the corrected length is `None` here.
     (
@@ -121,7 +115,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGT",
         "A",
         "sequence_variant",
-        "c.152_*1delCGT",
+        "c.152_*1del",
     ),
     (
         "2060",
@@ -129,7 +123,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGTA",
         "A",
         "sequence_variant",
-        "c.152_*2delCGTA",
+        "c.152_*2del",
     ),
     (
         "2060",
@@ -137,7 +131,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGTAC",
         "A",
         "sequence_variant",
-        "c.152_*3delCGTAC",
+        "c.152_*3del",
     ),
     (
         "2059",
@@ -145,24 +139,17 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGTACG",
         "A",
         "sequence_variant",
-        "c.151_*3delCGTACG",
+        "c.151_*3del",
     ),
     // Minus strand, exonic: intervals run 5' to 3' (#2309).
-    (
-        "6019",
-        "m_del1",
-        "AC",
-        "A",
-        "frameshift_variant",
-        "c.70delG",
-    ),
+    ("6019", "m_del1", "AC", "A", "frameshift_variant", "c.70del"),
     (
         "6019",
         "m_del2",
         "ACG",
         "A",
         "frameshift_variant",
-        "c.69_70delCG",
+        "c.69_70del",
     ),
     (
         "6019",
@@ -170,7 +157,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGT",
         "A",
         "inframe_deletion",
-        "c.68_70delACG",
+        "c.68_70del",
     ),
     (
         "6019",
@@ -178,7 +165,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "ACGTA",
         "A",
         "frameshift_variant",
-        "c.67_70delTACG",
+        "c.67_70del",
     ),
     (
         "6019",
