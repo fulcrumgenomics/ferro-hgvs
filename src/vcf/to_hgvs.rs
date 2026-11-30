@@ -550,7 +550,20 @@ fn genomic_accession_for(chrom: &str, build: GenomeBuild) -> Result<Accession, F
 
 /// Convert a VCF record to a genomic HGVS variant (g. notation)
 ///
-/// This is a simple conversion that doesn't require transcript information.
+/// This is a reference-free conversion: it needs no transcript and no genome
+/// sequence, and works only from the record's POS, REF and ALT. The output is
+/// therefore **not normalized**. Bases shared by REF and ALT are trimmed, but
+/// the remaining edit is not 3'-shifted through repeats, a tandem copy is
+/// emitted as `ins` rather than `dup`, and an inversion is emitted as
+/// `delins`. Callers that need the canonical HGVS form should normalize the
+/// result against a reference.
+///
+/// REF and ALT are compared case-insensitively and emitted in upper case.
+///
+/// Returns `ConversionError` when the record cannot be described: an
+/// out-of-range `alt_index`, an empty REF, POS 0, a position that would
+/// overflow, an insertion before the first base, an unknown contig, or
+/// non-nucleotide bases.
 pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVariant, FerroError> {
     let alt = vcf
         .alternate
@@ -563,20 +576,52 @@ pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVa
             ),
         })?;
 
-    let (ref_trimmed, alt_trimmed, prefix_len, _suffix_len) =
-        trim_common_bases(&vcf.reference, alt);
+    // VCF requires REF to name at least one base, so an empty REF is a
+    // malformed record rather than an insertion with no anchor.
+    if vcf.reference.is_empty() {
+        return Err(FerroError::ConversionError {
+            msg: format!(
+                "Empty REF at {}:{}; VCF requires at least one reference base",
+                vcf.chrom, vcf.pos
+            ),
+        });
+    }
+
+    // HGVS genomic positions are 1-based; position 0 does not exist. Check the
+    // record's own POS before any trim offset is applied, so a shared prefix
+    // cannot shift a POS-0 record onto position 1 (`0 AC -> AG`).
+    if vcf.pos == 0 {
+        return Err(FerroError::ConversionError {
+            msg: format!(
+                "Position 0 at {}:{} is not a valid 1-based genomic position",
+                vcf.chrom, vcf.pos
+            ),
+        });
+    }
+
+    // VCF bases are case-insensitive. Fold once so the trim and the identity
+    // check agree (`trim_common_bases` compares bytes exactly).
+    let reference = vcf.reference.to_ascii_uppercase();
+    let alt = alt.to_ascii_uppercase();
+
+    let (ref_trimmed, alt_trimmed, prefix_len, _suffix_len) = trim_common_bases(&reference, &alt);
 
     let ref_len = ref_trimmed.len();
     let alt_len = alt_trimmed.len();
+    let is_identity = ref_len == 0 && alt_len == 0;
 
-    let edit = if vcf.reference.eq_ignore_ascii_case(alt) {
-        if vcf.reference.is_empty() {
-            return Err(FerroError::ConversionError {
-                msg: "Empty REF and ALT name no bases, so they cannot be an identity".to_string(),
-            });
-        }
-        let seq = Sequence::from_str(&vcf.reference).map_err(|_| FerroError::ConversionError {
-            msg: format!("Invalid sequence: {}", vcf.reference),
+    let position_overflow = || FerroError::ConversionError {
+        msg: format!(
+            "Position overflow at {}:{} with REF length {}",
+            vcf.chrom,
+            vcf.pos,
+            reference.len()
+        ),
+    };
+
+    let edit = if is_identity {
+        let seq = Sequence::from_str(&reference).map_err(|_| FerroError::ConversionError {
+            msg: format!("Invalid sequence: {}", reference),
         })?;
         NaEdit::Identity {
             sequence: Some(seq),
@@ -630,21 +675,42 @@ pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVa
         }
     };
 
-    let pos_after_prefix = vcf.pos + prefix_len as u64;
-    let (start_pos, end_pos) = if vcf.reference.eq_ignore_ascii_case(alt) {
-        (vcf.pos, vcf.pos + vcf.reference.len() as u64 - 1)
-    } else if ref_len == 0 {
-        if pos_after_prefix < 2 {
-            return Err(FerroError::ConversionError {
-                msg: format!(
-                    "Insertion before position 1 on {} has no flanking base to anchor it",
-                    vcf.chrom
-                ),
-            });
-        }
-        (pos_after_prefix - 1, pos_after_prefix)
+    let (start_pos, end_pos) = if is_identity {
+        // REF is non-empty here, so `len - 1` cannot underflow. The identity
+        // spans the untrimmed REF from POS, so no prefix offset is applied.
+        let end = vcf
+            .pos
+            .checked_add(reference.len() as u64 - 1)
+            .ok_or_else(position_overflow)?;
+        (vcf.pos, end)
     } else {
-        (pos_after_prefix, pos_after_prefix + ref_len as u64 - 1)
+        let pos_after_prefix = vcf
+            .pos
+            .checked_add(prefix_len as u64)
+            .ok_or_else(position_overflow)?;
+        if ref_len == 0 {
+            // The insertion sits between `pos_after_prefix - 1` and
+            // `pos_after_prefix`. At position 1 there is no preceding base:
+            // VCF anchors such a record on the following base
+            // (`1 A -> TGA`), and HGVS has no flanking-pair notation for it.
+            // This is a house refusal, consistent with SPDI position 0 in
+            // `spdi::convert`.
+            if pos_after_prefix < 2 {
+                return Err(FerroError::ConversionError {
+                    msg: format!(
+                        "Refusing insertion before the first base of {}: HGVS has no \
+                         flanking-base interval for it",
+                        vcf.chrom
+                    ),
+                });
+            }
+            (pos_after_prefix - 1, pos_after_prefix)
+        } else {
+            let end = pos_after_prefix
+                .checked_add(ref_len as u64 - 1)
+                .ok_or_else(position_overflow)?;
+            (pos_after_prefix, end)
+        }
     };
 
     let interval = if start_pos == end_pos {
@@ -734,71 +800,161 @@ mod tests {
         assert_eq!(variant.to_string(), "NC_000001.11:g.12346_12347delTG");
     }
 
+    /// Build a single-ALT record on chr1 (GRCh38 → NC_000001.11).
+    fn chr1_record(pos: u64, reference: &str, alt: &str) -> VcfRecord {
+        VcfRecord::new(
+            "chr1".to_string(),
+            pos,
+            reference.to_string(),
+            vec![alt.to_string()],
+        )
+    }
+
+    /// Convert, assert the exact HGVS string, and round-trip it through the
+    /// crate's parser so an unparseable emission cannot regress silently.
+    fn assert_genomic(vcf: &VcfRecord, alt_index: usize, expected: &str) {
+        use crate::hgvs::parser::parse_hgvs;
+
+        let emitted = vcf_to_genomic_hgvs(vcf, alt_index).unwrap().to_string();
+        assert_eq!(emitted, expected);
+        let reparsed = parse_hgvs(&emitted)
+            .unwrap_or_else(|e| panic!("emitted {emitted:?} does not parse: {e}"));
+        assert_eq!(reparsed.to_string(), emitted);
+    }
+
+    /// Assert a `ConversionError` whose message contains `needle`.
+    fn assert_conversion_error(vcf: &VcfRecord, alt_index: usize, needle: &str) {
+        match vcf_to_genomic_hgvs(vcf, alt_index) {
+            Err(FerroError::ConversionError { msg }) => assert!(
+                msg.contains(needle),
+                "expected error mentioning {needle:?}, got {msg:?}"
+            ),
+            other => panic!("expected ConversionError mentioning {needle:?}, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_vcf_to_genomic_insertion() {
         // Left-anchored insertion
         let vcf = VcfRecord::insertion("chr1", 12345, 'A', "TG");
-        let variant = vcf_to_genomic_hgvs(&vcf, 0).unwrap();
-        assert_eq!(variant.to_string(), "NC_000001.11:g.12345_12346insTG");
+        assert_genomic(&vcf, 0, "NC_000001.11:g.12345_12346insTG");
 
         // Right-anchored insertion
-        let after = VcfRecord::new(
-            "chr1".to_string(),
-            12345,
-            "A".to_string(),
-            vec!["TGA".to_string()],
-        );
-        assert_eq!(
-            vcf_to_genomic_hgvs(&after, 0).unwrap().to_string(),
-            "NC_000001.11:g.12344_12345insTG"
+        assert_genomic(
+            &chr1_record(12345, "A", "TGA"),
+            0,
+            "NC_000001.11:g.12344_12345insTG",
         );
 
-        // An insertion before position 1: R
-        let first = VcfRecord::new(
-            "chr1".to_string(),
-            1,
-            "A".to_string(),
-            vec!["TGA".to_string()],
+        // Insertion trimmed on both sides
+        assert_genomic(
+            &chr1_record(12345, "AC", "ATGC"),
+            0,
+            "NC_000001.11:g.12345_12346insTG",
         );
-        assert!(matches!(
-            vcf_to_genomic_hgvs(&first, 0),
-            Err(FerroError::ConversionError { .. })
-        ));
+    }
+
+    #[test]
+    fn test_vcf_to_genomic_insertion_at_chromosome_start() {
+        // Right-anchored at POS 2: the preceding base is position 1.
+        assert_genomic(&chr1_record(2, "A", "TGA"), 0, "NC_000001.11:g.1_2insTG");
+
+        // Left-anchored at POS 1: the insertion follows base 1.
+        assert_genomic(&chr1_record(1, "A", "AT"), 0, "NC_000001.11:g.1_2insT");
+
+        // An insertion before position 1 (VCF anchors it on the following
+        // base) has no flanking-base interval; refused, as SPDI position 0 is.
+        assert_conversion_error(&chr1_record(1, "A", "TGA"), 0, "first base");
     }
 
     #[test]
     fn test_vcf_to_genomic_identity() {
         // 1-base identity
-        let one = VcfRecord::new(
+        assert_genomic(&chr1_record(12345, "A", "A"), 0, "NC_000001.11:g.12345A=");
+
+        // A multi-base identity
+        assert_genomic(
+            &chr1_record(12345, "ACG", "ACG"),
+            0,
+            "NC_000001.11:g.12345_12347ACG=",
+        );
+
+        // Identity is case-insensitive and emitted in upper case.
+        assert_genomic(
+            &chr1_record(12345, "AcG", "aCg"),
+            0,
+            "NC_000001.11:g.12345_12347ACG=",
+        );
+    }
+
+    #[test]
+    fn test_vcf_to_genomic_mixed_case_trims() {
+        // Lower-case anchor must still trim as a shared base.
+        assert_genomic(
+            &chr1_record(12345, "A", "aT"),
+            0,
+            "NC_000001.11:g.12345_12346insT",
+        );
+        assert_genomic(&chr1_record(100, "AC", "ag"), 0, "NC_000001.11:g.101C>G");
+    }
+
+    #[test]
+    fn test_vcf_to_genomic_multiallelic_alt_index() {
+        let vcf = VcfRecord::new(
             "chr1".to_string(),
             12345,
             "A".to_string(),
-            vec!["A".to_string()],
+            vec!["G".to_string(), "AT".to_string(), "A".to_string()],
         );
-        let variant = vcf_to_genomic_hgvs(&one, 0).unwrap();
-        assert_eq!(variant.to_string(), "NC_000001.11:g.12345A=");
+        assert_genomic(&vcf, 0, "NC_000001.11:g.12345A>G");
+        assert_genomic(&vcf, 1, "NC_000001.11:g.12345_12346insT");
+        assert_genomic(&vcf, 2, "NC_000001.11:g.12345A=");
+        assert_conversion_error(&vcf, 3, "out of bounds");
+    }
 
-        // A multi-base identity
-        let span = VcfRecord::new(
-            "chr1".to_string(),
-            12345,
-            "ACG".to_string(),
-            vec!["ACG".to_string()],
-        );
-        let variant = vcf_to_genomic_hgvs(&span, 0).unwrap();
-        assert_eq!(variant.to_string(), "NC_000001.11:g.12345_12347ACG=");
+    #[test]
+    fn test_vcf_to_genomic_empty_ref_refused() {
+        // VCF requires REF to name at least one base.
+        assert_conversion_error(&chr1_record(12345, "", "TG"), 0, "Empty REF");
+        assert_conversion_error(&chr1_record(12345, "", ""), 0, "Empty REF");
+    }
 
-        // Empty REF and ALT name no bases, so there is nothing to be an identity over.
-        let empty = VcfRecord::new(
-            "chr1".to_string(),
-            12345,
-            String::new(),
-            vec![String::new()],
+    #[test]
+    fn test_vcf_to_genomic_position_zero_refused() {
+        // HGVS positions are 1-based; every edit kind must refuse position 0,
+        // including records whose shared prefix would shift the trimmed edit
+        // onto position 1 (`0 AC -> AG` must not become `g.1C>G`).
+        for (reference, alt) in [
+            ("A", "A"),
+            ("A", "G"),
+            ("AT", "GC"),
+            ("A", ""),
+            ("AC", "AG"),
+            ("A", "AT"),
+            ("AT", "A"),
+        ] {
+            assert_conversion_error(&chr1_record(0, reference, alt), 0, "Position 0");
+        }
+
+        // The same prefix-trimmed record at POS 1 is valid.
+        assert_genomic(&chr1_record(1, "AC", "AG"), 0, "NC_000001.11:g.2C>G");
+    }
+
+    #[test]
+    fn test_vcf_to_genomic_position_overflow_refused() {
+        // Position arithmetic past u64::MAX must be refused, not panic or wrap.
+        for (reference, alt) in [("AT", "A"), ("A", "AT"), ("AC", "AG"), ("ACG", "ACG")] {
+            assert_conversion_error(&chr1_record(u64::MAX, reference, alt), 0, "overflow");
+        }
+
+        // A 1-base identity at u64::MAX spans only that position, so it is
+        // representable; the prefix offset used by other edits must not refuse it.
+        let max = u64::MAX;
+        assert_genomic(
+            &chr1_record(max, "A", "A"),
+            0,
+            &format!("NC_000001.11:g.{max}A="),
         );
-        assert!(matches!(
-            vcf_to_genomic_hgvs(&empty, 0),
-            Err(FerroError::ConversionError { .. })
-        ));
     }
 
     // ----- #804: genomic axis emits build-appropriate RefSeq NC_ accessions -----

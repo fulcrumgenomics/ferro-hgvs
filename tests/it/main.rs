@@ -563,6 +563,7 @@ mod tool_support_matrix;
 mod trans_mosaic_mixed;
 mod uta_loader_tests;
 mod variantvalidator_tests;
+mod vcf_to_genomic_hgvs_matrix;
 mod web_service_tests;
 mod weight_bound_worked_examples;
 mod workflow_gh_repo_context;
