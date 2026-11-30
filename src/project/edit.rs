@@ -90,8 +90,20 @@ pub fn transform_edit_for_strand(edit: &NaEdit, strand: Strand) -> NaEdit {
             additional_counts: additional_counts.clone(),
             trailing: trailing.as_ref().map(revcomp_sequence),
         },
-        // Identity, Unknown, Conversion, MultiRepeat, Methylation, CopyNumber,
-        // Splice, NoProduct, PositionOnly: no revcomp needed at the edit level.
+        // An identity's optional REF bases (`g.1005G=`, `c.4_6CGC=`) read on
+        // the strand of the description they belong to, so across antiparallel
+        // axes they are reverse-complemented like any other edit's bases
+        // (#2290): g.1005G= is c.4C= when g.1005 carries the complement of
+        // c.4. A bare `=` carries no bases and is unchanged.
+        NaEdit::Identity {
+            sequence,
+            whole_entity,
+        } => NaEdit::Identity {
+            sequence: sequence.as_ref().map(revcomp_sequence),
+            whole_entity: *whole_entity,
+        },
+        // Unknown, Conversion, MultiRepeat, Methylation, CopyNumber, Splice,
+        // NoProduct, PositionOnly: no revcomp needed at the edit level.
         other => other.clone(),
     }
 }
@@ -209,6 +221,15 @@ pub(crate) fn u_to_t_edit(edit: &NaEdit) -> NaEdit {
             count: count.clone(),
             additional_counts: additional_counts.clone(),
             trailing: trailing.as_ref().map(u_to_t_sequence),
+        },
+        // An identity's stated bases (`r.7u=`) are bases like any other edit's,
+        // so they are translated too (#2290).
+        NaEdit::Identity {
+            sequence,
+            whole_entity,
+        } => NaEdit::Identity {
+            sequence: sequence.as_ref().map(u_to_t_sequence),
+            whole_entity: *whole_entity,
         },
         // Other edit shapes have no embedded sequence to translate.
         other => other.clone(),
@@ -376,6 +397,27 @@ mod tests {
             "expected revcomp 'CAT' in dup display, got {}",
             s
         );
+    }
+
+    #[test]
+    fn identity_minus_strand_revcomps_sequence() {
+        let edit = NaEdit::Identity {
+            sequence: Some(seq("GCA")),
+            whole_entity: false,
+        };
+        assert_eq!(
+            transform_edit_for_strand(&edit, Strand::Minus),
+            NaEdit::Identity {
+                sequence: Some(seq("TGC")),
+                whole_entity: false,
+            }
+        );
+        // A bare `=` carries no bases.
+        let bare = NaEdit::Identity {
+            sequence: None,
+            whole_entity: true,
+        };
+        assert_eq!(transform_edit_for_strand(&bare, Strand::Minus), bare);
     }
 
     #[test]

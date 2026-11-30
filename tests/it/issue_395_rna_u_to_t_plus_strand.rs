@@ -183,6 +183,24 @@ fn plus_strand_repeat_u_in_sequence_and_trailing_translates_to_t() {
 }
 
 #[test]
+fn plus_strand_identity_u_in_sequence_translates_to_t() {
+    // r.100_101ua= — an identity's stated bases are translated like any
+    // other edit's (#2290); before, the identity fell through unchanged.
+    let r_edit = NaEdit::Identity {
+        sequence: Some("UA".parse::<Sequence>().unwrap()),
+        whole_entity: false,
+    };
+    assert_eq!(
+        transform_edit_for_strand(&r_edit, Strand::Plus),
+        NaEdit::Identity {
+            sequence: Some("TA".parse::<Sequence>().unwrap()),
+            whole_entity: false,
+        },
+        "plus-strand r.ua= must project to g.TA= (DNA)",
+    );
+}
+
+#[test]
 fn minus_strand_u_in_substitution_still_revcomps() {
     // Regression for the minus-strand path: r.U>A on minus strand
     // becomes g.A>T (U complement = A, A complement = T). The

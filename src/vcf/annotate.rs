@@ -6,8 +6,8 @@
 use crate::convert::noncoding::IntronicConsequence;
 use crate::error::FerroError;
 use crate::hgvs::edit::{NaEdit, ProteinEdit};
-use crate::hgvs::location::AminoAcid;
-use crate::hgvs::variant::{is_frameshift, HgvsVariant};
+use crate::hgvs::location::{AminoAcid, CdsPos};
+use crate::hgvs::variant::HgvsVariant;
 use crate::reference::loader::TranscriptDb;
 
 use super::annotator::{AlleleFailure, MultiIsoformAnnotator};
@@ -187,6 +187,41 @@ fn get_hgvs_g(ann: &HgvsAnnotation) -> Option<String> {
     }
 }
 
+/// The frameshift test [`determine_consequence`] applies to a coding indel.
+///
+/// It is the crate-wide [`is_frameshift`](crate::hgvs::variant::is_frameshift) rule except for an exonic interval
+/// that runs from the 5' UTR into the CDS (`c.-1_1`). HGVS has no `c.0`, so
+/// that interval covers `end - start` bases, one fewer than the
+/// `end - start + 1` that `get_indel_length` reads off it (#2317). On a
+/// minus-strand transcript such an interval is what a replacement over the
+/// start codon renders now that ranges run 5' to 3' (`c.-1_1delinsAC`, a
+/// two-for-two replacement), so the missing base is taken off the span here.
+fn annotate_is_frameshift(variant: &HgvsVariant) -> bool {
+    let Some(mut len) = crate::python_helpers::get_indel_length(variant) else {
+        return false;
+    };
+    if let HgvsVariant::Cds(v) = variant {
+        let location = &v.loc_edit.location;
+        let crosses_c0 = match (location.start.inner(), location.end.inner()) {
+            (Some(start), Some(end)) => {
+                let plain = |p: &CdsPos| p.offset.is_none() && !p.utr3 && p.special.is_none();
+                plain(start) && plain(end) && start.base < 0 && end.base > 0
+            }
+            _ => false,
+        };
+        if crosses_c0 {
+            // The span is subtracted by a deletion or delins and added by a
+            // duplication; an insertion's length does not read the span.
+            match v.loc_edit.edit.inner() {
+                Some(NaEdit::Deletion { .. }) | Some(NaEdit::Delins { .. }) => len += 1,
+                Some(NaEdit::Duplication { .. }) | Some(NaEdit::DupIns { .. }) => len -= 1,
+                _ => {}
+            }
+        }
+    }
+    len != 0 && len % 3 != 0
+}
+
 /// Determine the consequence from an HGVS annotation
 pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
     // Check for non-coding
@@ -253,32 +288,35 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
         return Consequence::Intronic;
     }
 
-    // An insertion names the two bases it falls between. One whose flank is
-    // in the 3' UTR sits after the stop codon's last base (`c.302_*1insT`),
-    // so it leaves the coding sequence intact. The string match below misses
-    // it: the interval starts at a coding base, so `c.*` does not appear.
+    // Classify a UTR edit from its typed endpoints, not the HGVS string. An
+    // edit is in the 5' UTR only if both ends are upstream of c.1: one that
+    // also covers c.1 changes a coding base (`c.-1_1delGT`, which a
+    // minus-strand deletion over the start codon renders now that its
+    // interval runs 5' to 3'), so it goes on to the edit classifiers below.
+    // The 3' UTR likewise needs both ends past the stop codon. An insertion
+    // names the two bases it falls between, so one flank in a UTR is enough:
+    // `c.-1_1insT` sits before c.1 and `c.302_*1insT` after the stop codon's
+    // last base, and either leaves the coding sequence intact.
     if let HgvsVariant::Cds(v) = &ann.variant {
-        if matches!(v.loc_edit.edit.inner(), Some(NaEdit::Insertion { .. })) {
-            let location = &v.loc_edit.location;
-            if [location.start.inner(), location.end.inner()]
-                .into_iter()
-                .flatten()
-                .any(|p| p.utr3)
-            {
-                return Consequence::ThreePrimeUtr;
+        let location = &v.loc_edit.location;
+        let ends: Vec<&CdsPos> = [location.start.inner(), location.end.inner()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let insertion = matches!(v.loc_edit.edit.inner(), Some(NaEdit::Insertion { .. }));
+        let in_utr = |in_region: fn(&CdsPos) -> bool| {
+            if insertion {
+                ends.iter().any(|p| in_region(p))
+            } else {
+                !ends.is_empty() && ends.iter().all(|p| in_region(p))
             }
+        };
+        if in_utr(|p| p.special.is_none() && !p.utr3 && p.base < 0) {
+            return Consequence::FivePrimeUtr;
         }
-    }
-
-    // Check HGVS string for clues
-    let hgvs = ann.hgvs_string();
-
-    // Check for UTR variants
-    if hgvs.contains("c.-") {
-        return Consequence::FivePrimeUtr;
-    }
-    if hgvs.contains("c.*") {
-        return Consequence::ThreePrimeUtr;
+        if in_utr(|p| p.special.is_none() && p.utr3) {
+            return Consequence::ThreePrimeUtr;
+        }
     }
 
     // Look at the edit type from the variant
@@ -286,17 +324,18 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
         HgvsVariant::Cds(v) => {
             // Classify the coding indel by matching the parsed `NaEdit` enum
             // directly, then split each indel category into frameshift vs
-            // in-frame using the crate-wide `is_frameshift` rule (net indel
-            // length known, nonzero, and not divisible by 3). The prior
+            // in-frame with `annotate_is_frameshift` (net indel length known,
+            // nonzero, and not divisible by 3; the crate-wide `is_frameshift`
+            // rule with the span corrected for the missing `c.0`). The prior
             // implementation matched substrings on the `Debug` rendering of the
             // edit, which never emitted `Frameshift` (length was never checked)
             // and was order-dependent and brittle — the same anti-pattern that
             // caused the protein-arm bug fixed in #228.
             //
-            // `is_frameshift` delegates to `get_indel_length`, which returns
-            // `None` when the net length is non-deterministic (uncertain/ranged
+            // The length comes from `get_indel_length`, which returns `None`
+            // when the net length is non-deterministic (uncertain/ranged
             // inserted length, named/reference insertion, N-padded deletion).
-            // In that case `is_frameshift` is `false`, so the variant stays in
+            // In that case the flag is `false`, so the variant stays in
             // its in-frame category rather than being asserted a frameshift —
             // the conservative choice, since we never claim a frameshift we
             // cannot prove.
@@ -309,14 +348,14 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
             // prediction, so they fall through to `Unknown`.
             match v.loc_edit.edit.inner() {
                 Some(NaEdit::Insertion { .. }) | Some(NaEdit::BreakpointInsertion { .. }) => {
-                    if is_frameshift(&ann.variant) {
+                    if annotate_is_frameshift(&ann.variant) {
                         Consequence::Frameshift
                     } else {
                         Consequence::InframeInsertion
                     }
                 }
                 Some(NaEdit::Deletion { .. }) | Some(NaEdit::NPaddedDeletion { .. }) => {
-                    if is_frameshift(&ann.variant) {
+                    if annotate_is_frameshift(&ann.variant) {
                         Consequence::Frameshift
                     } else {
                         Consequence::InframeDeletion
@@ -329,7 +368,7 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
                 // multiple of 3) keep the pre-existing delins→InframeDeletion
                 // convention (a delins is bucketed under deletion).
                 Some(NaEdit::Delins { .. }) => {
-                    if is_frameshift(&ann.variant) {
+                    if annotate_is_frameshift(&ann.variant) {
                         Consequence::Frameshift
                     } else {
                         Consequence::InframeDeletion
@@ -343,7 +382,7 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
                 // yields `Frameshift`). Previously `dup` fell through to
                 // `Unknown`; classifying it here is a strict improvement.
                 Some(NaEdit::Duplication { .. }) | Some(NaEdit::DupIns { .. }) => {
-                    if is_frameshift(&ann.variant) {
+                    if annotate_is_frameshift(&ann.variant) {
                         Consequence::Frameshift
                     } else {
                         Consequence::InframeInsertion
@@ -1521,6 +1560,37 @@ mod tests {
             coding_consequence("NM_000088.3:c.100_105del"),
             Consequence::InframeDeletion
         );
+    }
+
+    /// An interval from the 5' UTR into the CDS has no `c.0` in it, so
+    /// `c.-1_1` covers two bases. The frame test counts them that way, rather
+    /// than the three that `end - start + 1` gives (#2317).
+    #[test]
+    fn test_coding_indel_across_c1_counts_no_c0() {
+        // (HGVS, real net length, consequence). The wholly coding rows are
+        // controls with the same net length.
+        let cases = [
+            // Two-for-two replacement over the start codon: net 0.
+            ("NM_000088.3:c.-1_1delinsAC", Consequence::InframeDeletion),
+            ("NM_000088.3:c.1_2delinsAC", Consequence::InframeDeletion),
+            // Deletion of c.-2, c.-1, c.1: net -3.
+            ("NM_000088.3:c.-2_1del", Consequence::InframeDeletion),
+            ("NM_000088.3:c.1_3del", Consequence::InframeDeletion),
+            // Deletion of c.-1 and c.1: net -2.
+            ("NM_000088.3:c.-1_1del", Consequence::Frameshift),
+            ("NM_000088.3:c.1_2del", Consequence::Frameshift),
+            // Duplication of c.-2, c.-1, c.1: net +3.
+            ("NM_000088.3:c.-2_1dup", Consequence::InframeInsertion),
+            ("NM_000088.3:c.1_3dup", Consequence::InframeInsertion),
+            // Duplication of c.-1 and c.1: net +2.
+            ("NM_000088.3:c.-1_1dup", Consequence::Frameshift),
+            // An insertion's length is the inserted sequence, whatever its
+            // flanks are.
+            ("NM_000088.3:c.1_2insACG", Consequence::InframeInsertion),
+        ];
+        for (hgvs, expected) in cases {
+            assert_eq!(coding_consequence(hgvs), expected, "{hgvs}");
+        }
     }
 
     #[test]

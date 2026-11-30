@@ -13,6 +13,7 @@ use crate::hgvs::location::{CdsPos, GenomePos, TxPos};
 use crate::hgvs::variant::{Accession, CdsVariant, GenomeVariant, HgvsVariant, LocEdit, TxVariant};
 use crate::liftover::aliases::default_human_aliases;
 use crate::project::accession::parse_accession;
+use crate::project::edit::transform_edit_for_strand;
 use crate::reference::transcript::{GenomeBuild, IntronPosition, ManeStatus, Strand, Transcript};
 
 use super::record::VcfRecord;
@@ -124,18 +125,19 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// An allele fails with `ConversionError` when it cannot be described: an
     /// empty REF, POS 0, a position that would overflow, an insertion before
     /// the first base of the contig, non-ASCII bases or a base other than `A`,
-    /// `C`, `G`, `T` or `N` (any case) anywhere in REF or ALT, an
+    /// `C`, `G`, `T` or `N` (any case) anywhere in REF or ALT, or an
     /// insertion or identity whose interval maps onto the transcript at one end
-    /// only, or an insertion or multi-base identity on a minus-strand
-    /// transcript.
+    /// only.
     ///
-    /// No layer re-orients an edit for a minus-strand transcript yet (#2290):
-    /// the bases stay plus-strand and the interval is not reordered. The
-    /// minus-strand refusal covers insertions and multi-base identities, whose
-    /// interval names two positions by construction. A single-base identity
-    /// has its stated base complemented onto the transcript strand
-    /// (`c.1T=`); every other edit on a minus-strand transcript is still
-    /// emitted unoriented.
+    /// A c./n. annotation is in the transcript's orientation: on a minus-strand
+    /// transcript the bases are reverse-complemented and a two-position
+    /// interval runs 5' to 3' along the transcript (`c.-1_1insCA` for
+    /// `chr1:3050 A>ATG` when c.1 is at g.3050), as #2290 requires. The
+    /// exception is a deletion or delins that runs from an exon into an
+    /// intron with its exonic end first in genomic order (on a minus-strand
+    /// transcript, the acceptor side): only that end is mapped, and the
+    /// interval is collapsed onto it on either strand, until #2291. A g.
+    /// fallback (no genomic coordinates) stays on the genomic plus strand.
     pub fn convert(&self, vcf: &VcfRecord) -> Result<Vec<HgvsAnnotation>, FerroError> {
         let mut annotations = Vec::new();
 
@@ -177,8 +179,8 @@ impl<'a> VcfToHgvsConverter<'a> {
     ) -> Result<HgvsAnnotation, FerroError> {
         // The same edit/interval builder as `vcf_to_genomic_hgvs`, so the c./n.
         // and g. descriptions of one record cannot disagree (#2289, #2295). It
-        // works in genomic orientation; mapping onto the transcript is below,
-        // and nothing re-orients the edit for a minus-strand transcript (#2290).
+        // works in genomic orientation; mapping onto the transcript, and
+        // re-orienting onto a minus-strand transcript (#2290), is below.
         let GenomicEdit {
             edit,
             start: genomic_start,
@@ -232,33 +234,13 @@ impl<'a> VcfToHgvsConverter<'a> {
         genomic_end: u64,
         edit: NaEdit,
     ) -> Result<HgvsAnnotation, FerroError> {
-        // Nothing re-orients the edit for a minus-strand transcript yet (#2290),
-        // so an insertion or a multi-base identity would come out with its
-        // endpoints reversed and plus-strand bases, which the parser can accept
-        // as a different variant. Refuse those until #2290 lands.
-        if self.transcript.strand == Strand::Minus
-            && needs_strand_reorientation(&edit, genomic_start, genomic_end)
-        {
-            let id = &self.transcript.id;
-            let what = edit_kind(&edit);
-            return Err(FerroError::ConversionError {
-                msg: format!(
-                    "Cannot describe the {what} at g.{genomic_start}_{genomic_end} on \
-                     minus-strand transcript {id}: the edit is not re-oriented to the \
-                     transcript strand"
-                ),
-            });
-        }
-
-        // A one-base identity names one position, so the guard above lets it
-        // through, but its stated base is the plus-strand REF. c./n. read on
-        // the transcript's strand, so complement it there (`c.1T=` for a
-        // genomic `A`). Other minus-strand edits are still unoriented (#2290).
-        let edit = if self.transcript.strand == Strand::Minus {
-            complement_identity_bases(edit)
-        } else {
-            edit
-        };
+        // c./n. describe the edit on the transcript's own strand
+        // (`background/refseq.md`), so on a minus-strand transcript every base
+        // the edit carries is reverse-complemented here (#2290). The interval
+        // endpoints are put in 5'->3' transcript order after mapping, in
+        // `transcript_order`. Positions and intronic offsets need nothing: the
+        // mapper already returns them in transcript orientation.
+        let edit = orient_edit_to_transcript(edit, self.transcript.strand);
 
         // Map to transcript coordinates (with intronic offset support)
         let tx_start_opt = self.mapper.genomic_to_tx(genomic_start)?;
@@ -347,6 +329,12 @@ impl<'a> VcfToHgvsConverter<'a> {
             (start, end)
         };
 
+        // `edit_intronic_consequence` reads the endpoints in genomic order, so
+        // it runs before `transcript_order`.
+        let intronic_consequence =
+            edit_intronic_consequence(&edit, cds_start.as_ref(), cds_end.as_ref());
+        let (cds_start, cds_end) = transcript_order(self.transcript.strand, cds_start, cds_end);
+
         // Create interval based on whether positions are available
         let interval = match (&cds_start, &cds_end) {
             (Some(start), Some(end)) => {
@@ -372,9 +360,6 @@ impl<'a> VcfToHgvsConverter<'a> {
                 });
             }
         };
-
-        let intronic_consequence =
-            edit_intronic_consequence(&edit, cds_start.as_ref(), cds_end.as_ref());
 
         let accession = self.build_accession();
         let variant = HgvsVariant::Cds(CdsVariant {
@@ -426,6 +411,11 @@ impl<'a> VcfToHgvsConverter<'a> {
             (start, end)
         };
 
+        // Consequence in genomic order, then orient, as in `create_cds_annotation`.
+        let intronic_consequence =
+            edit_intronic_consequence(&edit, tx_start.as_ref(), tx_end.as_ref());
+        let (tx_start, tx_end) = transcript_order(self.transcript.strand, tx_start, tx_end);
+
         let interval = match (&tx_start, &tx_end) {
             (Some(start), Some(end)) => {
                 if start == end {
@@ -449,9 +439,6 @@ impl<'a> VcfToHgvsConverter<'a> {
                 });
             }
         };
-
-        let intronic_consequence =
-            edit_intronic_consequence(&edit, tx_start.as_ref(), tx_end.as_ref());
 
         let accession = self.build_accession();
         let variant = HgvsVariant::Tx(TxVariant {
@@ -532,24 +519,6 @@ impl<'a> VcfToHgvsConverter<'a> {
     }
 }
 
-/// `edit` with an identity's stated bases reverse-complemented, for a
-/// minus-strand transcript; any other edit unchanged.
-fn complement_identity_bases(edit: NaEdit) -> NaEdit {
-    match edit {
-        NaEdit::Identity {
-            sequence: Some(seq),
-            whole_entity,
-        } => NaEdit::Identity {
-            sequence: Some(
-                Sequence::from_str(&crate::sequence::reverse_complement(&seq.to_string()))
-                    .expect("the complement of a nucleotide sequence is a nucleotide sequence"),
-            ),
-            whole_entity,
-        },
-        other => other,
-    }
-}
-
 /// Whether every character of `allele` is a VCF base. VCF 4.3 (section
 /// 1.6.1) allows only `A`, `C`, `G`, `T` and `N` in REF and in a base-string
 /// ALT, case-insensitively. `Base::from_char` is wider (it also takes `U` and
@@ -565,30 +534,36 @@ fn is_insertion(edit: &NaEdit) -> bool {
     matches!(edit, NaEdit::Insertion { .. })
 }
 
-/// A short name for an edit that [`needs_strand_reorientation`], for error
-/// messages.
-fn edit_kind(edit: &NaEdit) -> &'static str {
-    if is_insertion(edit) {
-        "insertion"
+/// Re-express `edit`, built on the genomic plus strand by
+/// [`genomic_edit_from_alleles`], on a transcript of the given `strand` (#2290).
+///
+/// c./n. describe a variant on the transcript's own strand
+/// (`background/refseq.md`), so on a minus-strand transcript every base the
+/// edit carries is reverse-complemented: the substitution's REF and ALT, the
+/// deleted bases, the inserted bases, the `delins` bases and an identity's REF
+/// bases. On the plus strand (and on an unknown strand, which the loaders drop)
+/// the edit is returned unchanged.
+///
+/// The bases go through [`transform_edit_for_strand`], the projector's
+/// strand transform, so `annotate-vcf` and `ferro project` complement the
+/// same way.
+fn orient_edit_to_transcript(edit: NaEdit, strand: Strand) -> NaEdit {
+    if strand == Strand::Minus {
+        transform_edit_for_strand(&edit, strand)
     } else {
-        "identity"
+        edit
     }
 }
 
-/// Whether `edit`, over the genomic interval `start..=end`, has an interval
-/// that names two positions by construction and so must be re-oriented for a
-/// minus-strand transcript: an insertion (its two flanks) or a multi-base
-/// identity (its first and last REF base).
-///
-/// Nothing re-orients an edit for a minus-strand transcript yet; that is
-/// #2290. Until it lands the converter refuses these edits there, rather than
-/// emit a reversed interval with plus-strand bases. `is_insertion` alone would
-/// miss the identities.
-fn needs_strand_reorientation(edit: &NaEdit, start: u64, end: u64) -> bool {
-    match edit {
-        NaEdit::Insertion { .. } => true,
-        NaEdit::Identity { .. } => start != end,
-        _ => false,
+/// Put an interval's two mapped endpoints, given in genomic order, in 5'->3'
+/// transcript order: swapped on a minus-strand transcript, where the genomic
+/// first position is the transcript's 3' end (#2290). HGVS lists a range 5'
+/// to 3' (`recommendations/DNA/deletion.md`).
+fn transcript_order<P>(strand: Strand, start: P, end: P) -> (P, P) {
+    if strand == Strand::Minus {
+        (end, start)
+    } else {
+        (start, end)
     }
 }
 
@@ -668,12 +643,22 @@ impl IntronicFlank for TxPos {
 ///   splice-site test is an overlap of the inserted interval with the two
 ///   intronic bases, which a boundary insertion does not overlap. The rule
 ///   does not depend on which flank comes first in genomic order.
-/// - Any other edit takes the consequence of its first intronic end.
+/// - Any other edit takes the consequence of its first intronic end in
+///   genomic order: the callers pass `start` and `end` before
+///   [`transcript_order`] puts them 5' to 3' for a minus-strand transcript.
+///   One end stands in for the whole span, so a range covering a canonical
+///   dinucleotide can be under-called; that is a known limitation, fixed by
+///   #2291.
 ///
-/// `HgvsAnnotation::intron_position` still describes the first intronic end
-/// in genomic order, so for an insertion its offset can be one less, in
-/// absolute value, than the offset of the flank the consequence is taken from
-/// (`c.51+2_51+3insT`: offset 2, `SpliceDonorRegionVariant`).
+/// `HgvsAnnotation::intron_position` describes the first intronic end in
+/// genomic order, so for an insertion it may be the flank nearer to or
+/// farther from the exon, depending on the strand and on whether the
+/// insertion is on the donor or the acceptor side. It can therefore differ
+/// from the flank the consequence is taken from. On a minus-strand
+/// transcript, `c.51+1_51+2insA` (donor side) has offset 2, the farther flank
+/// and the one its `SpliceDonorVariant` comes from, while `c.52-2_52-1insA`
+/// (acceptor side) has offset -1, the nearer flank, although its
+/// `SpliceAcceptorVariant` comes from -2.
 fn edit_intronic_consequence<P: IntronicFlank>(
     edit: &NaEdit,
     start: Option<&P>,
@@ -793,12 +778,9 @@ fn genomic_accession_for(chrom: &str, build: GenomeBuild) -> Result<Accession, F
 /// paths from disagreeing about the same record (#2289, #2295).
 ///
 /// Everything here is in genomic orientation: the edit's bases are the
-/// plus-strand REF/ALT bases, and `start <= end`. No layer re-expresses the
-/// edit in a minus-strand transcript's orientation yet (reverse-complementing
-/// the bases and reordering the endpoints); that is #2290. Until then
-/// [`VcfToHgvsConverter`] refuses the edits whose interval names two
-/// positions by construction on a minus-strand transcript, and complements
-/// only a single-base identity's stated base there.
+/// plus-strand REF/ALT bases, and `start <= end`. [`VcfToHgvsConverter`]
+/// re-expresses it on a minus-strand transcript after mapping, by
+/// reverse-complementing the bases and reordering the endpoints (#2290).
 #[derive(Debug)]
 struct GenomicEdit {
     /// The edit, with upper-case plus-strand bases.
@@ -838,8 +820,8 @@ struct GenomicEdit {
 /// VCF 4.3 section 1.6.1) anywhere in REF or ALT, including the shared bases
 /// that trimming removes.
 ///
-/// The result is in genomic orientation only; see [`GenomicEdit`] for what
-/// that means on a minus-strand transcript (#2290).
+/// The result is in genomic orientation only; see [`GenomicEdit`] for where
+/// it is re-oriented onto a minus-strand transcript (#2290).
 fn genomic_edit_from_alleles(
     chrom: &str,
     pos: u64,
@@ -1938,48 +1920,203 @@ mod tests {
         assert_converter_refuses(&nc, u64::MAX, "A", "A", "Cannot map position");
     }
 
-    /// The test transcript on the minus strand, with the same exons.
+    // ----- #2290: minus-strand transcripts -----
+
+    /// A minus-strand transcript: exons g.3000-3099, g.2000-2099, g.1000-1099
+    /// are n.1-100, n.101-200, n.201-300, read from the high genomic end. On
+    /// exon 1, n.N is g.(3100 - N). The CDS is n.50-250, so c.1 is g.3050,
+    /// c.-1 is g.3051, c.51 is g.3000 (last base of exon 1), c.51+1 is g.2999,
+    /// c.52 is g.2099 (first base of exon 2), c.52-1 is g.2100, c.201 is g.1050
+    /// and c.*1 is g.1049.
     fn create_minus_strand_test_transcript() -> Transcript {
         let mut transcript = create_test_transcript();
+        transcript.id = "NM_000099.1".to_string();
         transcript.strand = Strand::Minus;
+        transcript.exons = vec![
+            Exon::with_genomic(1, 1, 100, 3000, 3099),
+            Exon::with_genomic(2, 101, 200, 2000, 2099),
+            Exon::with_genomic(3, 201, 300, 1000, 1099),
+        ];
         transcript
     }
 
-    #[test]
-    fn test_converter_minus_strand_refuses_insertion_and_identity() {
-        // Nothing re-orients an edit for a minus-strand transcript yet (#2290),
-        // so an insertion or a multi-base identity, whose interval names two
-        // positions, is refused there rather than emitted reversed.
-        const NEEDLE: &str = "minus-strand transcript NM_000088.3";
-        let tx = create_minus_strand_test_transcript();
-        assert_converter_refuses(&tx, 1050, "A", "AT", NEEDLE);
-        assert_converter_refuses(&tx, 1500, "A", "AT", NEEDLE);
-        assert_converter_refuses(&tx, 1050, "ACG", "ACG", NEEDLE);
-        assert_converter_refuses(&tx, 1500, "ACG", "acg", NEEDLE);
+    /// The minus-strand test transcript with its CDS removed (`n.`).
+    fn create_minus_strand_noncoding_test_transcript() -> Transcript {
+        let mut transcript = create_minus_strand_test_transcript();
+        transcript.cds_start = None;
+        transcript.cds_end = None;
+        transcript
+    }
 
-        // A substitution still converts. Its bases are not yet complemented
-        // (#2290), so only success is asserted here, not the string.
-        let converter = VcfToHgvsConverter::new(&tx);
-        assert!(converter.convert(&chr1_record(1050, "A", "G")).is_ok());
+    /// Like [`assert_converted`], for a deletion of ten or fewer bases, which
+    /// still carries its deleted bases (`delCG`) and so is rejected by the
+    /// strict parser (#2293). Its exact string is asserted and it round-trips
+    /// through the default parser.
+    fn assert_converted_short_deletion(
+        transcript: &Transcript,
+        pos: u64,
+        reference: &str,
+        alt: &str,
+        expected: &str,
+    ) {
+        use crate::hgvs::parser::parse_hgvs;
+
+        let ann = convert_one(transcript, pos, reference, alt);
+        let emitted = ann.hgvs_string();
+        assert_eq!(emitted, expected, "{pos} {reference}>{alt}");
+        let reparsed = parse_hgvs(&emitted)
+            .unwrap_or_else(|e| panic!("emitted {emitted:?} does not parse: {e}"));
+        assert_eq!(reparsed.to_string(), emitted);
     }
 
     #[test]
-    fn test_converter_minus_strand_point_identity_is_complemented() {
-        // A one-base identity names one position, so it is not refused on a
-        // minus-strand transcript; its stated base must be the transcript's,
-        // the complement of the plus-strand REF (`c.1T=`, not `c.1A=`).
+    fn test_converter_minus_strand_substitution() {
+        // Issue #2290's dangerous row: `c.1A>G` parses and names a different
+        // variant. The bases are complemented onto the transcript strand.
         let tx = create_minus_strand_test_transcript();
-        let ann = convert_one(&tx, 1050, "A", "A");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.1T=");
-        let ann = convert_one(&tx, 1050, "g", "G");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.1C=");
-        // The plus strand and the g. path keep the plus-strand base.
-        let plus = create_test_transcript();
-        assert_eq!(
-            convert_one(&plus, 1050, "A", "A").hgvs_string(),
-            "NM_000088.3:c.2A="
+        assert_converted(&tx, 3050, "A", "G", "NM_000099.1:c.1T>C");
+        assert_converted(&tx, 3051, "c", "t", "NM_000099.1:c.-1G>A");
+        assert_converted(&tx, 1049, "G", "T", "NM_000099.1:c.*1C>A");
+        assert_converted(&tx, 2500, "A", "G", "NM_000099.1:c.52-401T>C");
+        assert_converted(&tx, 2999, "C", "A", "NM_000099.1:c.51+1G>T");
+
+        let nc = create_minus_strand_noncoding_test_transcript();
+        assert_converted(&nc, 3050, "A", "G", "NM_000099.1:n.50T>C");
+        assert_converted(&nc, 2500, "A", "G", "NM_000099.1:n.101-401T>C");
+    }
+
+    #[test]
+    fn test_converter_minus_strand_deletion() {
+        let tx = create_minus_strand_test_transcript();
+        // Deletes g.3051-3052 (c.-1, c.-2); listed 5' to 3' on the transcript.
+        assert_converted_short_deletion(&tx, 3050, "ACG", "A", "NM_000099.1:c.-2_-1delCG");
+        // Not self-complementary: g.3051-3052 `AC` reads `GT` on the transcript.
+        assert_converted_short_deletion(&tx, 3050, "AAC", "A", "NM_000099.1:c.-2_-1delGT");
+        // Intronic: g.2501-2502 are c.52-402 and c.52-403.
+        assert_converted_short_deletion(&tx, 2500, "AAA", "A", "NM_000099.1:c.52-403_52-402delTT");
+        // From exon 1 into intron 1: g.2996-3002 are c.51+4 .. c.49.
+        assert_converted_short_deletion(
+            &tx,
+            2995,
+            "AAAAAAAC",
+            "A",
+            "NM_000099.1:c.49_51+4delGTTTTTT",
         );
-        assert_genomic(&chr1_record(1050, "A", "A"), 0, "NC_000001.11:g.1050A=");
+        // Over ten bases carries no sequence, so the strict parser accepts it:
+        // g.3040-3050 are c.1 .. c.11.
+        assert_converted(&tx, 3039, "AACGTACGTACG", "A", "NM_000099.1:c.1_11del");
+
+        let nc = create_minus_strand_noncoding_test_transcript();
+        assert_converted_short_deletion(&nc, 3050, "ACG", "A", "NM_000099.1:n.48_49delCG");
+        assert_converted_short_deletion(
+            &nc,
+            2500,
+            "AAA",
+            "A",
+            "NM_000099.1:n.101-403_101-402delTT",
+        );
+        assert_converted(&nc, 3039, "AACGTACGTACG", "A", "NM_000099.1:n.50_60del");
+    }
+
+    #[test]
+    fn test_converter_minus_strand_delins() {
+        let tx = create_minus_strand_test_transcript();
+        // g.3050-3051 (c.1, c.-1) replaced by `GT`, i.e. `AC` on the transcript.
+        assert_converted(&tx, 3050, "AC", "GT", "NM_000099.1:c.-1_1delinsAC");
+        assert_converted(&tx, 1049, "GAT", "CCA", "NM_000099.1:c.200_*1delinsTGG");
+
+        let nc = create_minus_strand_noncoding_test_transcript();
+        assert_converted(&nc, 3050, "AC", "GT", "NM_000099.1:n.49_50delinsAC");
+    }
+
+    #[test]
+    fn test_converter_minus_strand_insertion() {
+        // Refused before #2290 rather than emitted with plus-strand bases and
+        // reversed flanks.
+        let tx = create_minus_strand_test_transcript();
+        // Between g.3050 (c.1) and g.3051 (c.-1); `TG` reads `CA`.
+        assert_converted(&tx, 3050, "A", "ATG", "NM_000099.1:c.-1_1insCA");
+        // Right-anchored: between g.3049 (c.2) and g.3050 (c.1).
+        assert_converted(&tx, 3050, "A", "TGA", "NM_000099.1:c.1_2insCA");
+        // Between the stop codon's last base (c.201, g.1050) and c.*1.
+        assert_converted(&tx, 1049, "A", "AGT", "NM_000099.1:c.201_*1insAC");
+        // Intronic, and at both exon edges.
+        assert_converted(&tx, 2500, "A", "AT", "NM_000099.1:c.52-402_52-401insA");
+        assert_converted(&tx, 2999, "A", "AT", "NM_000099.1:c.51_51+1insA");
+        assert_converted(&tx, 2099, "A", "AT", "NM_000099.1:c.52-1_52insA");
+
+        let nc = create_minus_strand_noncoding_test_transcript();
+        assert_converted(&nc, 3050, "A", "ATG", "NM_000099.1:n.49_50insCA");
+        assert_converted(&nc, 2999, "A", "AT", "NM_000099.1:n.100_100+1insA");
+        assert_converted(&nc, 2099, "A", "AT", "NM_000099.1:n.101-1_101insA");
+    }
+
+    #[test]
+    fn test_converter_minus_strand_insertion_splice_consequence() {
+        use IntronicConsequence::*;
+
+        // #2305's flank-order-independent consequence holds once the flanks
+        // are reordered. `intron_position` is the genomic-first flank, which on
+        // the minus strand is the transcript's 3' one.
+        // (VCF POS, expected string suffix, intron_position offset, consequence)
+        let cases = [
+            (2999, "c.51_51+1insA", 1, SpliceRegionVariant),
+            (2099, "c.52-1_52insA", -1, SpliceRegionVariant),
+            (2998, "c.51+1_51+2insA", 2, SpliceDonorVariant),
+            (2100, "c.52-2_52-1insA", -1, SpliceAcceptorVariant),
+            (2997, "c.51+2_51+3insA", 3, SpliceDonorRegionVariant),
+            (2101, "c.52-3_52-2insA", -2, SpliceAcceptorRegionVariant),
+        ];
+        let tx = create_minus_strand_test_transcript();
+        for (pos, suffix, offset, expected) in cases {
+            let ann = convert_one(&tx, pos, "A", "AT");
+            let hgvs = ann.hgvs_string();
+            assert_eq!(hgvs, format!("NM_000099.1:{suffix}"));
+            assert!(ann.is_intronic, "{hgvs}");
+            assert_eq!(ann.intron_number, Some(1), "{hgvs}");
+            assert_eq!(
+                ann.intron_position.as_ref().map(|p| p.offset),
+                Some(offset),
+                "{hgvs}"
+            );
+            assert_eq!(ann.intronic_consequence, Some(expected), "{hgvs}");
+        }
+    }
+
+    #[test]
+    fn test_converter_minus_strand_identity() {
+        // Multi-base identities were refused before #2290.
+        let tx = create_minus_strand_test_transcript();
+        assert_converted(&tx, 3050, "A", "A", "NM_000099.1:c.1T=");
+        assert_converted(&tx, 3050, "ACG", "acg", "NM_000099.1:c.-2_1CGT=");
+        // Across the exon 1 / intron 1 edge: g.2999-3001 are c.51+1 .. c.50.
+        assert_converted(&tx, 2999, "ACG", "ACG", "NM_000099.1:c.50_51+1CGT=");
+        // Over the whole of intron 1 (g.2100-2999): c.51 is g.3000 and c.52 is
+        // g.2099, so the interval holds none of the intronic bases and they are
+        // dropped after re-orientation as on the plus strand (#2305).
+        let reference = "A".repeat(902);
+        assert_converted(&tx, 2099, &reference, &reference, "NM_000099.1:c.51_52=");
+
+        let nc = create_minus_strand_noncoding_test_transcript();
+        assert_converted(&nc, 3050, "A", "A", "NM_000099.1:n.50T=");
+        assert_converted(&nc, 3050, "ACG", "ACG", "NM_000099.1:n.48_50CGT=");
+    }
+
+    #[test]
+    fn test_converter_minus_strand_transcript_edge_refused() {
+        // The edge refusals hold on the minus strand: g.3099/g.3100 straddle
+        // the transcript's 5' end, g.999/g.1000 its 3' end.
+        let tx = create_minus_strand_test_transcript();
+        for pos in [999, 3099] {
+            assert_converter_refuses(
+                &tx,
+                pos,
+                "A",
+                "AT",
+                "both flanking positions of the insertion",
+            );
+        }
+        assert_converter_refuses(&tx, 3098, "ACG", "ACG", "both ends of the identity");
     }
 
     #[test]
