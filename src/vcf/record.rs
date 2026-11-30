@@ -228,9 +228,33 @@ impl VcfRecord {
         )
     }
 
-    /// Get the end position (1-based, inclusive) of the reference allele
+    /// Get the end position (1-based, inclusive) of the reference allele.
+    ///
+    /// Kept for API compatibility; prefer
+    /// [`checked_end_pos`](Self::checked_end_pos). When the end is not
+    /// representable as a `u64` this saturates (to `u64::MAX` for a REF that
+    /// runs past it, to `0` for an empty REF at POS 0), and that value is not a
+    /// correct span.
     pub fn end_pos(&self) -> u64 {
-        self.pos + self.reference.len() as u64 - 1
+        self.checked_end_pos()
+            .unwrap_or(match self.reference.len() {
+                0 => 0,
+                _ => u64::MAX,
+            })
+    }
+
+    /// Get the end position (1-based, inclusive) of the reference allele, or
+    /// `None` when it is not representable as a `u64`.
+    ///
+    /// The end is `pos + len(REF) - 1`. An empty REF spans no bases, so its end
+    /// is `pos - 1`, one before its start. `None` is returned for a REF that
+    /// runs past `u64::MAX`, and for an empty REF at POS 0. A 1-base REF at
+    /// `u64::MAX` ends at `u64::MAX` and is returned as such.
+    pub fn checked_end_pos(&self) -> Option<u64> {
+        match self.reference.len() as u64 {
+            0 => self.pos.checked_sub(1),
+            len => self.pos.checked_add(len - 1),
+        }
     }
 
     /// Check if this is a SNV (single nucleotide variant)
@@ -521,6 +545,39 @@ mod tests {
 
         let del = VcfRecord::deletion("chr1", 100, "ATG");
         assert_eq!(del.end_pos(), 102); // 100, 101, 102
+    }
+
+    /// #2296: `end_pos` must not overflow or underflow. A multi-base REF at
+    /// `u64::MAX` and an empty REF at POS 0 have no representable end, so
+    /// `checked_end_pos` returns `None` and `end_pos` saturates.
+    #[test]
+    fn test_end_pos_out_of_range_does_not_panic() {
+        let max = u64::MAX;
+
+        // A multi-base REF at u64::MAX runs past it.
+        for reference in ["AT", "ATG"] {
+            let del = VcfRecord::deletion("chr1", max, reference);
+            assert_eq!(del.checked_end_pos(), None, "{reference}");
+            assert_eq!(del.end_pos(), max, "{reference}");
+        }
+        // The last REF that fits: two bases ending exactly at u64::MAX.
+        let del = VcfRecord::deletion("chr1", max - 1, "AT");
+        assert_eq!(del.checked_end_pos(), Some(max));
+        assert_eq!(del.end_pos(), max);
+
+        // A 1-base REF at u64::MAX ends there. The old `pos + len - 1` added
+        // before subtracting, so it overflowed on this representable case too.
+        let snv = VcfRecord::snv("chr1", max, 'A', 'G');
+        assert_eq!(snv.checked_end_pos(), Some(max));
+        assert_eq!(snv.end_pos(), max);
+
+        // An empty REF spans no bases: its end is one before POS.
+        let empty_at_zero = VcfRecord::new("chr1".into(), 0, String::new(), vec!["A".into()]);
+        assert_eq!(empty_at_zero.checked_end_pos(), None);
+        assert_eq!(empty_at_zero.end_pos(), 0);
+        let empty = VcfRecord::new("chr1".into(), 100, String::new(), vec!["A".into()]);
+        assert_eq!(empty.checked_end_pos(), Some(99));
+        assert_eq!(empty.end_pos(), 99);
     }
 
     #[test]

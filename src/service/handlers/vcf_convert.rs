@@ -153,8 +153,10 @@ fn convert_vcf_to_hgvs(
     };
 
     // Determine variant type and generate genomic HGVS
-    let (hgvs_g, variant_type, _variant_pos) =
-        generate_genomic_hgvs(&accession, pos, ref_allele, alt);
+    let (hgvs_g, variant_type) = match generate_genomic_hgvs(&accession, pos, ref_allele, alt) {
+        Ok(generated) => generated,
+        Err(msg) => return (None, None, None, Some(msg)),
+    };
 
     // c. and p. notation require transcript mapping
     let (hgvs_c, hgvs_p, tx_error) = if let Some(tx_id) = transcript {
@@ -184,37 +186,62 @@ enum VariantType {
 }
 
 /// Generate genomic HGVS notation from VCF fields
+///
+/// Returns `Err` with a message for the response's `error` field when the
+/// description would need a position past `u64::MAX` (#2296): a REF whose last
+/// base is past it, or an insertion at `pos = u64::MAX`, whose right flank is.
+/// The REF end is checked once, before the arms, so every arm that consumes
+/// the REF span refuses an unrepresentable one the same way.
 fn generate_genomic_hgvs(
     accession: &str,
     pos: u64,
     ref_allele: &str,
     alt: &str,
-) -> (Option<String>, VariantType, u64) {
+) -> Result<(Option<String>, VariantType), String> {
+    // The last REF base, `pos + len(REF) - 1`. An empty REF has no last base
+    // and is left to the arms below.
+    let ref_end = match ref_allele.len() as u64 {
+        0 => pos,
+        len => pos.checked_add(len - 1).ok_or_else(|| {
+            format!(
+                "POS {pos} with a {len}-base REF ends past the largest representable position ({})",
+                u64::MAX
+            )
+        })?,
+    };
     if ref_allele.len() == 1 && alt.len() == 1 && ref_allele != alt {
         // Simple substitution
         let hgvs = format!("{}:g.{}{}>{}", accession, pos, ref_allele, alt);
-        (Some(hgvs), VariantType::Substitution, pos)
+        Ok((Some(hgvs), VariantType::Substitution))
     } else if ref_allele.len() > alt.len() && alt.len() == 1 && ref_allele.starts_with(alt) {
-        // Deletion (VCF style with padding base)
+        // Deletion (VCF style with padding base). REF has at least two bases,
+        // so `pos + 1 <= ref_end` and cannot overflow.
         let del_start = pos + 1;
-        let del_end = pos + (ref_allele.len() - 1) as u64;
+        let del_end = ref_end;
         let hgvs = if del_start == del_end {
             format!("{}:g.{}del", accession, del_start)
         } else {
             format!("{}:g.{}_{}del", accession, del_start, del_end)
         };
-        (Some(hgvs), VariantType::Deletion, del_start)
+        Ok((Some(hgvs), VariantType::Deletion))
     } else if alt.len() > ref_allele.len() && ref_allele.len() == 1 && alt.starts_with(ref_allele) {
-        // Insertion (VCF style with padding base)
+        // Insertion (VCF style with padding base), between POS and the base after it.
         let inserted = &alt[1..];
-        let hgvs = format!("{}:g.{}_{}ins{}", accession, pos, pos + 1, inserted);
-        (Some(hgvs), VariantType::Insertion, pos)
+        let right_flank = pos.checked_add(1).ok_or_else(|| {
+            format!(
+                "An insertion after POS {pos} needs the base after it, which is past the largest representable position ({})",
+                u64::MAX
+            )
+        })?;
+        let hgvs = format!("{}:g.{}_{}ins{}", accession, pos, right_flank, inserted);
+        Ok((Some(hgvs), VariantType::Insertion))
     } else if ref_allele != alt {
-        // Delins
+        // Delins. This emits a single-position span at `pos` whatever the REF
+        // length, and does not trim a shared anchor base; that is #2303.
         let hgvs = format!("{}:g.{}delins{}", accession, pos, alt);
-        (Some(hgvs), VariantType::Delins, pos)
+        Ok((Some(hgvs), VariantType::Delins))
     } else {
-        (None, VariantType::Unknown, pos)
+        Ok((None, VariantType::Unknown))
     }
 }
 
@@ -908,22 +935,24 @@ mod tests {
 
     #[test]
     fn test_generate_genomic_hgvs_substitution() {
-        let (hgvs, var_type, pos) = generate_genomic_hgvs("NC_000007.14", 117559593, "G", "A");
+        let (hgvs, var_type) =
+            generate_genomic_hgvs("NC_000007.14", 117559593, "G", "A").expect("in range");
         assert_eq!(hgvs, Some("NC_000007.14:g.117559593G>A".to_string()));
         assert!(matches!(var_type, VariantType::Substitution));
-        assert_eq!(pos, 117559593);
     }
 
     #[test]
     fn test_generate_genomic_hgvs_deletion() {
-        let (hgvs, var_type, _) = generate_genomic_hgvs("NC_000007.14", 117559592, "AG", "A");
+        let (hgvs, var_type) =
+            generate_genomic_hgvs("NC_000007.14", 117559592, "AG", "A").expect("in range");
         assert_eq!(hgvs, Some("NC_000007.14:g.117559593del".to_string()));
         assert!(matches!(var_type, VariantType::Deletion));
     }
 
     #[test]
     fn test_generate_genomic_hgvs_multi_deletion() {
-        let (hgvs, var_type, _) = generate_genomic_hgvs("NC_000007.14", 117559592, "AGT", "A");
+        let (hgvs, var_type) =
+            generate_genomic_hgvs("NC_000007.14", 117559592, "AGT", "A").expect("in range");
         assert_eq!(
             hgvs,
             Some("NC_000007.14:g.117559593_117559594del".to_string())
@@ -933,12 +962,63 @@ mod tests {
 
     #[test]
     fn test_generate_genomic_hgvs_insertion() {
-        let (hgvs, var_type, _) = generate_genomic_hgvs("NC_000007.14", 117559593, "G", "GA");
+        let (hgvs, var_type) =
+            generate_genomic_hgvs("NC_000007.14", 117559593, "G", "GA").expect("in range");
         assert_eq!(
             hgvs,
             Some("NC_000007.14:g.117559593_117559594insA".to_string())
         );
         assert!(matches!(var_type, VariantType::Insertion));
+    }
+
+    /// A multi-base REF or an insertion at `pos = u64::MAX` needs a position
+    /// past `u64::MAX`; it must be refused with a message, not panic (#2296).
+    /// This includes the delins arm, which never added to `pos` but whose REF
+    /// span is just as unrepresentable. A substitution there needs no arithmetic
+    /// and still converts.
+    #[test]
+    fn test_generate_genomic_hgvs_refuses_overflow_at_u64_max() {
+        const PAST_MAX: &str = "past the largest representable position";
+        for (reference, alt) in [("AG", "A"), ("AGT", "A"), ("G", "GA"), ("AT", "GC")] {
+            let err = generate_genomic_hgvs("NC_000007.14", u64::MAX, reference, alt)
+                .expect_err("a position past u64::MAX must be refused");
+            assert!(err.contains(PAST_MAX), "{reference}>{alt}: {err}");
+        }
+        let (hgvs, _) = generate_genomic_hgvs("NC_000007.14", u64::MAX, "G", "A")
+            .expect("a substitution at u64::MAX needs no arithmetic");
+        assert_eq!(hgvs, Some(format!("NC_000007.14:g.{}G>A", u64::MAX)));
+
+        // One below u64::MAX: only a REF ending past u64::MAX is refused, and
+        // the last positions that still fit are emitted exactly.
+        let below = u64::MAX - 1;
+        let err = generate_genomic_hgvs("NC_000007.14", below, "AGT", "A")
+            .expect_err("a 3-base REF at u64::MAX - 1 ends past u64::MAX");
+        assert!(err.contains(PAST_MAX), "AGT>A: {err}");
+        let (hgvs, _) = generate_genomic_hgvs("NC_000007.14", below, "AG", "A")
+            .expect("a 2-base REF at u64::MAX - 1 ends at u64::MAX");
+        assert_eq!(
+            hgvs.as_deref(),
+            Some("NC_000007.14:g.18446744073709551615del")
+        );
+        let (hgvs, _) = generate_genomic_hgvs("NC_000007.14", below, "G", "GA")
+            .expect("the insertion's right flank is u64::MAX");
+        assert_eq!(
+            hgvs.as_deref(),
+            Some("NC_000007.14:g.18446744073709551614_18446744073709551615insA")
+        );
+
+        // The refusal reaches the response's `error` field.
+        let (hgvs_g, hgvs_c, hgvs_p, error) = convert_vcf_to_hgvs(
+            "chr7",
+            u64::MAX,
+            "AG",
+            "A",
+            &GenomeBuild::GRCh38,
+            None,
+            None,
+        );
+        assert_eq!((hgvs_g, hgvs_c, hgvs_p), (None, None, None));
+        assert!(error.is_some_and(|e| e.contains(PAST_MAX)));
     }
 
     #[test]
