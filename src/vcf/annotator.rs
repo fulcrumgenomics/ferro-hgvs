@@ -11,6 +11,23 @@ use crate::reference::loader::TranscriptDb;
 use super::record::VcfRecord;
 use super::to_hgvs::{HgvsAnnotation, VcfToHgvsConverter};
 
+/// One alternate allele that could not be annotated on one transcript.
+///
+/// A multi-allelic record is annotated allele by allele, so a failure is
+/// recorded against the allele that caused it rather than failing the record:
+/// the other alleles' annotations are kept (#2292).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlleleFailure {
+    /// 0-based index of the allele in the record's ALT column
+    pub alt_index: usize,
+    /// The ALT allele as written in the record (e.g. `*`, `<NON_REF>`)
+    pub alt: String,
+    /// ID of the transcript the allele could not be annotated on
+    pub transcript: String,
+    /// Why the allele could not be annotated
+    pub error: String,
+}
+
 /// Annotation result for a single variant across all transcripts
 #[derive(Debug, Clone)]
 pub struct MultiIsoformAnnotation {
@@ -20,7 +37,9 @@ pub struct MultiIsoformAnnotation {
     pub annotations_by_gene: HashMap<String, Vec<HgvsAnnotation>>,
     /// All annotations (flat list)
     pub annotations: Vec<HgvsAnnotation>,
-    /// Warnings during annotation
+    /// Warnings during annotation, including one per alternate allele that
+    /// could not be annotated on a transcript (see
+    /// [`MultiIsoformAnnotator::annotate_with_failures`])
     pub warnings: Vec<String>,
 }
 
@@ -131,10 +150,28 @@ impl<'a> MultiIsoformAnnotator<'a> {
     }
 
     /// Annotate a VCF record with all overlapping transcripts
+    ///
+    /// Each alternate allele is annotated independently: one that cannot be
+    /// annotated is reported in `warnings` and the others are kept. Use
+    /// [`annotate_with_failures`](Self::annotate_with_failures) for the
+    /// failures in structured form.
     pub fn annotate(&self, vcf: &VcfRecord) -> Result<MultiIsoformAnnotation, FerroError> {
+        self.annotate_with_failures(vcf).map(|(result, _)| result)
+    }
+
+    /// Annotate a VCF record with all overlapping transcripts, also returning
+    /// the alternate alleles that could not be annotated, one
+    /// [`AlleleFailure`] per (allele, transcript) pair. The record's remaining
+    /// alleles are still annotated in the returned
+    /// [`MultiIsoformAnnotation`] (#2292).
+    pub fn annotate_with_failures(
+        &self,
+        vcf: &VcfRecord,
+    ) -> Result<(MultiIsoformAnnotation, Vec<AlleleFailure>), FerroError> {
         let mut annotations = Vec::new();
         let mut annotations_by_gene: HashMap<String, Vec<HgvsAnnotation>> = HashMap::new();
         let mut warnings = Vec::new();
+        let mut allele_failures = Vec::new();
 
         // Normalize chromosome name for lookup
         let chrom = vcf.bare_chrom();
@@ -168,30 +205,48 @@ impl<'a> MultiIsoformAnnotator<'a> {
 
             let converter = VcfToHgvsConverter::new(transcript);
 
-            match converter.convert(vcf) {
-                Ok(mut anns) => {
-                    for ann in anns.drain(..) {
-                        // Skip intronic if configured
-                        if !self.include_intronic && ann.is_intronic {
-                            continue;
-                        }
-
-                        // Group by gene
-                        let gene = ann
-                            .gene_symbol
-                            .clone()
-                            .unwrap_or_else(|| "unknown".to_string());
-                        annotations_by_gene
-                            .entry(gene)
-                            .or_default()
-                            .push(ann.clone());
-
-                        annotations.push(ann);
+            // Convert each ALT independently. `convert` fails the whole record
+            // on the first unconvertible allele, so a routine spanning-deletion
+            // `*` (or `<NON_REF>`, `<DEL>`) in a multi-sample VCF used to drop
+            // the annotation of every valid allele beside it (#2292).
+            for (alt_index, converted) in converter.convert_each(vcf).into_iter().enumerate() {
+                let ann = match converted {
+                    Ok(ann) => ann,
+                    Err(e) => {
+                        let alt = vcf.alternate[alt_index].clone();
+                        warnings.push(format!(
+                            "Failed to annotate ALT {} ('{}') with {}: {}",
+                            alt_index + 1,
+                            alt,
+                            transcript.id,
+                            e
+                        ));
+                        allele_failures.push(AlleleFailure {
+                            alt_index,
+                            alt,
+                            transcript: transcript.id.clone(),
+                            error: e.to_string(),
+                        });
+                        continue;
                     }
+                };
+
+                // Skip intronic if configured
+                if !self.include_intronic && ann.is_intronic {
+                    continue;
                 }
-                Err(e) => {
-                    warnings.push(format!("Failed to annotate with {}: {}", transcript.id, e));
-                }
+
+                // Group by gene
+                let gene = ann
+                    .gene_symbol
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string());
+                annotations_by_gene
+                    .entry(gene)
+                    .or_default()
+                    .push(ann.clone());
+
+                annotations.push(ann);
             }
         }
 
@@ -206,12 +261,15 @@ impl<'a> MultiIsoformAnnotator<'a> {
             })
         });
 
-        Ok(MultiIsoformAnnotation {
-            vcf: vcf.clone(),
-            annotations_by_gene,
-            annotations,
-            warnings,
-        })
+        Ok((
+            MultiIsoformAnnotation {
+                vcf: vcf.clone(),
+                annotations_by_gene,
+                annotations,
+                warnings,
+            },
+            allele_failures,
+        ))
     }
 
     /// Annotate multiple VCF records
@@ -357,6 +415,137 @@ mod tests {
 
         // Both should be for COL1A1
         assert!(result.genes().any(|g| g == "COL1A1"));
+    }
+
+    fn record_with_alts(alts: &[&str]) -> VcfRecord {
+        VcfRecord::new(
+            "chr1".to_string(),
+            1050,
+            "A".to_string(),
+            alts.iter().map(|a| a.to_string()).collect(),
+        )
+    }
+
+    /// #2292: one unconvertible ALT must not drop the annotation of the valid
+    /// ALT beside it. `G,*` annotates exactly as `G` alone does, on both
+    /// overlapping transcripts, and the `*` is reported once per transcript.
+    #[test]
+    fn spanning_deletion_alt_keeps_its_siblings_annotation() {
+        let db = create_test_db();
+        let annotator = MultiIsoformAnnotator::new(&db);
+
+        let alone = annotator.annotate(&record_with_alts(&["G"])).unwrap();
+        let (with_star, failures) = annotator
+            .annotate_with_failures(&record_with_alts(&["G", "*"]))
+            .unwrap();
+
+        assert_eq!(
+            alone.hgvs_strings(),
+            vec!["NM_000088.3:c.2A>G", "NM_000089.4:c.2A>G"]
+        );
+        assert_eq!(with_star.hgvs_strings(), alone.hgvs_strings());
+        assert_eq!(with_star.hgvs_by_gene(), alone.hgvs_by_gene());
+
+        let expected: Vec<AlleleFailure> = ["NM_000088.3", "NM_000089.4"]
+            .iter()
+            .map(|tx| AlleleFailure {
+                alt_index: 1,
+                alt: "*".to_string(),
+                transcript: tx.to_string(),
+                error: "Coordinate conversion error: Invalid alternate base: *".to_string(),
+            })
+            .collect();
+        assert_eq!(failures, expected);
+        assert_eq!(
+            with_star.warnings,
+            vec![
+                "Failed to annotate ALT 2 ('*') with NM_000088.3: \
+                 Coordinate conversion error: Invalid alternate base: *",
+                "Failed to annotate ALT 2 ('*') with NM_000089.4: \
+                 Coordinate conversion error: Invalid alternate base: *",
+            ]
+        );
+    }
+
+    /// The symbolic alleles the issue names behave the same, whichever side of
+    /// the valid allele they sit on — the failure is recorded against the
+    /// right ALT index and the valid allele is still annotated.
+    #[test]
+    fn symbolic_alts_in_either_position_keep_the_valid_alt() {
+        let db = create_test_db();
+        let annotator = MultiIsoformAnnotator::new(&db);
+        let alone = annotator.annotate(&record_with_alts(&["G"])).unwrap();
+
+        for bad in ["*", "<NON_REF>", "<DEL>"] {
+            for (alts, bad_index) in [(["G", bad], 1usize), ([bad, "G"], 0usize)] {
+                let (result, failures) = annotator
+                    .annotate_with_failures(&record_with_alts(&alts))
+                    .unwrap();
+                assert_eq!(
+                    result.hgvs_strings(),
+                    alone.hgvs_strings(),
+                    "ALT {alts:?} lost the valid allele's annotation"
+                );
+                assert_eq!(
+                    failures
+                        .iter()
+                        .map(|f| f.transcript.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["NM_000088.3", "NM_000089.4"],
+                    "ALT {alts:?}"
+                );
+                for failure in &failures {
+                    assert_eq!(failure.alt_index, bad_index, "ALT {alts:?}");
+                    assert_eq!(failure.alt, bad, "ALT {alts:?}");
+                }
+            }
+        }
+    }
+
+    /// The discriminating case: a record whose ALTs all convert reports no
+    /// failure and no warning, and annotates every (transcript, ALT) pair.
+    #[test]
+    fn all_convertible_alts_report_no_failure() {
+        let db = create_test_db();
+        let annotator = MultiIsoformAnnotator::new(&db);
+        let (result, failures) = annotator
+            .annotate_with_failures(&record_with_alts(&["G", "C"]))
+            .unwrap();
+
+        assert_eq!(
+            result.hgvs_strings(),
+            vec![
+                "NM_000088.3:c.2A>G",
+                "NM_000088.3:c.2A>C",
+                "NM_000089.4:c.2A>G",
+                "NM_000089.4:c.2A>C",
+            ]
+        );
+        assert!(failures.is_empty());
+        assert!(result.warnings.is_empty());
+    }
+
+    /// `convert_each` is index-aligned with the ALT column, while `convert`
+    /// keeps its all-or-nothing contract for existing callers.
+    #[test]
+    fn convert_each_is_per_alt_and_convert_stays_all_or_nothing() {
+        let db = create_test_db();
+        let tx = db.get("NM_000088.3").unwrap();
+        let converter = VcfToHgvsConverter::new(tx);
+        let vcf = record_with_alts(&["*", "G"]);
+
+        let each = converter.convert_each(&vcf);
+        assert_eq!(each.len(), 2);
+        assert_eq!(
+            each[0].as_ref().unwrap_err().to_string(),
+            "Coordinate conversion error: Invalid alternate base: *"
+        );
+        assert_eq!(
+            each[1].as_ref().unwrap().hgvs_string(),
+            "NM_000088.3:c.2A>G"
+        );
+
+        assert!(converter.convert(&vcf).is_err());
     }
 
     #[test]

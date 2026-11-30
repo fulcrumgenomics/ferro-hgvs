@@ -16,7 +16,8 @@ pub use annotate::{
     INFO_CONSEQUENCE, INFO_GENE, INFO_HGVS_C, INFO_HGVS_P, INFO_TRANSCRIPT,
 };
 pub use annotator::{
-    AnnotationConfig, BatchAnnotationResult, MultiIsoformAnnotation, MultiIsoformAnnotator,
+    AlleleFailure, AnnotationConfig, BatchAnnotationResult, MultiIsoformAnnotation,
+    MultiIsoformAnnotator,
 };
 pub use batch::{BatchConfig, BatchProcessor, BatchStats};
 pub use from_hgvs::{genomic_hgvs_to_vcf, HgvsToVcfConverter, VcfConversionResult};

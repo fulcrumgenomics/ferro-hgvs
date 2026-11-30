@@ -110,16 +110,25 @@ impl<'a> VcfToHgvsConverter<'a> {
 
     /// Convert a VCF record to HGVS notation
     ///
-    /// Returns an annotation for each alternate allele in the VCF record.
+    /// Returns an annotation for each alternate allele in the VCF record, or the
+    /// first allele's error if **any** alternate allele cannot be converted. A
+    /// caller that must not lose the convertible alleles of a multi-allelic
+    /// record to one unconvertible one (a spanning-deletion `*`, `<NON_REF>`, a
+    /// symbolic `<DEL>`) should use [`convert_each`](Self::convert_each).
     pub fn convert(&self, vcf: &VcfRecord) -> Result<Vec<HgvsAnnotation>, FerroError> {
-        let mut annotations = Vec::new();
+        self.convert_each(vcf).into_iter().collect()
+    }
 
-        for alt in &vcf.alternate {
-            let annotation = self.convert_single_allele(vcf, alt)?;
-            annotations.push(annotation);
-        }
-
-        Ok(annotations)
+    /// Convert each alternate allele of a VCF record independently.
+    ///
+    /// The returned vector is index-aligned with `vcf.alternate`: entry `i` is
+    /// the annotation for ALT `i`, or the reason that allele could not be
+    /// converted. One unconvertible allele never suppresses the others (#2292).
+    pub fn convert_each(&self, vcf: &VcfRecord) -> Vec<Result<HgvsAnnotation, FerroError>> {
+        vcf.alternate
+            .iter()
+            .map(|alt| self.convert_single_allele(vcf, alt))
+            .collect()
     }
 
     /// Convert a single alternate allele to HGVS

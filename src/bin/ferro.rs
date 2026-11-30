@@ -18,7 +18,9 @@ use ferro_hgvs::error_handling::{
 };
 use ferro_hgvs::reference::transcript::GenomeBuild;
 use ferro_hgvs::reference::TranscriptDb;
-use ferro_hgvs::vcf::{generate_info_header_lines, open_vcf, VcfAnnotator, VcfRecord};
+use ferro_hgvs::vcf::{
+    generate_info_header_lines, open_vcf, AlleleFailure, VcfAnnotator, VcfRecord,
+};
 use ferro_hgvs::{parse_hgvs, FerroError, NormalizeConfig, Normalizer};
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
@@ -1168,7 +1170,8 @@ fn run_annotate_vcf(
                 // unannotated record indistinguishable from one with no overlap.
                 match parse_vcf_line_with_build(&line, genome_build) {
                     Ok(mut record) => {
-                        annotator.annotate_into(&mut record)?;
+                        let failures = annotator.annotate_into_with_failures(&mut record)?;
+                        report_allele_failures(&record, &failures);
                         writeln!(writer, "{}", record)?;
                     }
                     Err(e) => {
@@ -1220,20 +1223,30 @@ fn run_annotate_vcf(
                 if chunk.is_empty() {
                     break;
                 }
-                let annotated: Vec<Result<String, FerroError>> = pool.install(|| {
+                // Each record's allele failures travel with its line so the
+                // stderr warnings come out in input order, like the records.
+                type Annotated = Result<(String, Vec<AlleleFailure>), FerroError>;
+                let annotated: Vec<Annotated> = pool.install(|| {
                     chunk
                         .par_iter_mut()
-                        .map(|r| annotator.annotate_into(r).map(|()| r.to_string()))
+                        .map(|r| {
+                            annotator
+                                .annotate_into_with_failures(r)
+                                .map(|failures| (r.to_string(), failures))
+                        })
                         .collect()
                 });
-                for line in annotated {
-                    writeln!(writer, "{}", line?)?;
+                for (record, res) in chunk.iter().zip(annotated) {
+                    let (line, failures) = res?;
+                    report_allele_failures(record, &failures);
+                    writeln!(writer, "{}", line)?;
                 }
             }
         } else {
             for record in reader.records() {
                 let mut record = record?;
-                annotator.annotate_into(&mut record)?;
+                let failures = annotator.annotate_into_with_failures(&mut record)?;
+                report_allele_failures(&record, &failures);
                 writeln!(writer, "{}", record)?;
             }
         }
@@ -1243,6 +1256,42 @@ fn run_annotate_vcf(
     // being silently swallowed by the drop-time flush.
     writer.flush()?;
     Ok(())
+}
+
+/// Report, on stderr, the alternate alleles of `record` that could not be
+/// annotated (#2292).
+///
+/// The record's other alleles are still annotated, so this is a warning rather
+/// than a failed record, and it does not change the exit status: a
+/// spanning-deletion `*` is routine in a multi-sample VCF, and failing the run
+/// on every such file would make the command unusable on them. Stderr keeps the
+/// VCF (or `vcf-to-hgvs --format json`) stream on stdout parseable.
+///
+/// One line per (allele, error): an allele that fails the same way on several
+/// overlapping transcripts names them all on one line, so a `*` overlapping ten
+/// isoforms is one warning, not ten.
+fn report_allele_failures(record: &VcfRecord, failures: &[AlleleFailure]) {
+    let mut groups: Vec<(usize, &str, &str, Vec<&str>)> = Vec::new();
+    for f in failures {
+        match groups
+            .iter_mut()
+            .find(|(i, _, e, _)| *i == f.alt_index && *e == f.error)
+        {
+            Some(group) => group.3.push(&f.transcript),
+            None => groups.push((f.alt_index, &f.alt, &f.error, vec![&f.transcript])),
+        }
+    }
+    for (alt_index, alt, error, transcripts) in groups {
+        eprintln!(
+            "WARNING: {}:{} ALT {} ({}) not annotated on {}: {}",
+            record.chrom,
+            record.pos,
+            alt_index + 1,
+            alt,
+            transcripts.join(","),
+            error
+        );
+    }
 }
 
 fn run_vcf_to_hgvs(
@@ -1359,7 +1408,8 @@ fn output_vcf_hgvs(
     if !db.is_empty() {
         use ferro_hgvs::vcf::MultiIsoformAnnotator;
         let annotator = MultiIsoformAnnotator::new(db);
-        if let Ok(result) = annotator.annotate(record) {
+        if let Ok((result, failures)) = annotator.annotate_with_failures(record) {
+            report_allele_failures(record, &failures);
             for ann in &result.annotations {
                 let hgvs = ann.hgvs_string();
                 match format {

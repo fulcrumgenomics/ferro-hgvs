@@ -9,7 +9,7 @@ use crate::hgvs::location::AminoAcid;
 use crate::hgvs::variant::{is_frameshift, HgvsVariant};
 use crate::reference::loader::TranscriptDb;
 
-use super::annotator::MultiIsoformAnnotator;
+use super::annotator::{AlleleFailure, MultiIsoformAnnotator};
 use super::record::{InfoValue, VcfRecord};
 use super::to_hgvs::HgvsAnnotation;
 
@@ -367,14 +367,41 @@ impl<'a> VcfAnnotator<'a> {
     /// which discards it after writing) avoid a per-record clone of the whole
     /// record — chrom/ref/alt/id strings plus the INFO map. Records with no
     /// overlapping transcript are left untouched (and pay no allocation).
+    ///
+    /// An alternate allele that cannot be annotated (a spanning-deletion `*`,
+    /// `<NON_REF>`, a symbolic `<DEL>`) is left out and the record's other
+    /// alleles are still annotated. Use
+    /// [`annotate_into_with_failures`](Self::annotate_into_with_failures) to
+    /// learn which alleles were left out.
     pub fn annotate_into(&self, vcf: &mut VcfRecord) -> Result<(), FerroError> {
+        self.annotate_into_with_failures(vcf).map(|_| ())
+    }
+
+    /// Annotate a VCF record in place, returning the alleles that could not be
+    /// annotated.
+    ///
+    /// Same effect on `vcf` as [`annotate_into`](Self::annotate_into). Each
+    /// returned [`AlleleFailure`] names an (allele, transcript) pair that
+    /// contributed no annotation; the INFO fields carry the annotations of
+    /// every allele that did convert (#2292).
+    ///
+    /// A failed allele is **omitted** from the INFO fields rather than written
+    /// as a `.` placeholder. None of the fields is `Number=A`: each is
+    /// `Number=.`, a de-duplicated list across every (transcript, allele)
+    /// pair (`GENE`, `TRANSCRIPT` and `CONSEQUENCE` are sets), so a value's
+    /// position does not identify an allele and a placeholder would be read as
+    /// an annotation value without saying which allele it stood for.
+    pub fn annotate_into_with_failures(
+        &self,
+        vcf: &mut VcfRecord,
+    ) -> Result<Vec<AlleleFailure>, FerroError> {
         let annotator = MultiIsoformAnnotator::new(self.db);
         // `result` is owned (does not borrow `vcf`), so we can mutate `vcf`
         // below without a borrow conflict.
-        let result = annotator.annotate(vcf)?;
+        let (result, failures) = annotator.annotate_with_failures(vcf)?;
 
         if result.annotations.is_empty() {
-            return Ok(());
+            return Ok(failures);
         }
 
         if self.use_ann_field {
@@ -394,7 +421,7 @@ impl<'a> VcfAnnotator<'a> {
             self.add_info_fields(vcf, &result.annotations);
         }
 
-        Ok(())
+        Ok(failures)
     }
 
     /// Add individual INFO fields from annotations
@@ -613,6 +640,57 @@ mod tests {
 
         // Should have ANN field
         assert!(annotated.info.contains_key(INFO_ANN));
+    }
+
+    fn record_with_alts(alts: &[&str]) -> VcfRecord {
+        VcfRecord::new(
+            "chr1".to_string(),
+            1050,
+            "A".to_string(),
+            alts.iter().map(|a| a.to_string()).collect(),
+        )
+    }
+
+    /// #2292: `G,*` must carry the same INFO fields as `G` alone (it used to
+    /// carry none), and the `*` is returned as a failure rather than dropped
+    /// silently. Holds for both the separate-field and the `ANN` layouts.
+    #[test]
+    fn unconvertible_alt_does_not_blank_the_info_fields() {
+        let db = create_test_db();
+        for use_ann in [false, true] {
+            let annotator = VcfAnnotator::new(&db).use_ann_field(use_ann);
+
+            let mut alone = record_with_alts(&["G"]);
+            assert!(annotator
+                .annotate_into_with_failures(&mut alone)
+                .unwrap()
+                .is_empty());
+
+            let mut with_star = record_with_alts(&["G", "*"]);
+            let failures = annotator
+                .annotate_into_with_failures(&mut with_star)
+                .unwrap();
+
+            assert!(!alone.info.is_empty(), "ann={use_ann}");
+            assert_eq!(with_star.info, alone.info, "ann={use_ann}");
+            assert_eq!(
+                failures,
+                vec![AlleleFailure {
+                    alt_index: 1,
+                    alt: "*".to_string(),
+                    transcript: "NM_000088.3".to_string(),
+                    error: "Coordinate conversion error: Invalid alternate base: *".to_string(),
+                }],
+                "ann={use_ann}"
+            );
+        }
+
+        let annotator = VcfAnnotator::new(&db);
+        let annotated = annotator.annotate(&record_with_alts(&["G", "*"])).unwrap();
+        assert_eq!(
+            annotated.get_info_str(INFO_HGVS_C).as_deref(),
+            Some("NM_000088.3:c.2A>G")
+        );
     }
 
     #[test]
