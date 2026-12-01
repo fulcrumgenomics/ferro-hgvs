@@ -68,6 +68,7 @@ mod issue_2193_dup_anchored_outside_changed_span;
 mod issue_2201_rederive_roundtrip_collision;
 mod issue_2292_annotate_vcf_per_alt;
 mod issue_2294_vcf_build_flag;
+mod issue_2317_annotate_vcf_consequence;
 mod recommended_form_pins;
 mod repeat_input_idempotency;
 mod repeat_lowering_sibling_junction;

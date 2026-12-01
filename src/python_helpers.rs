@@ -309,16 +309,132 @@ pub fn is_identity(variant: &HgvsVariant) -> bool {
     matches!(get_na_edit(variant), Some(NaEdit::Identity { .. }))
 }
 
+/// One endpoint of a `c.`/`n.`/`r.` interval, reduced to what span arithmetic
+/// needs: the base, the intronic offset (`None` when exonic), and whether the
+/// base is counted from the far end (`c.*N` / `r.*N`, or `n.*N`).
+#[derive(Clone, Copy)]
+struct TxFrameEndpoint {
+    base: i64,
+    offset: Option<i64>,
+    star: bool,
+}
+
+/// The endpoints of a `c.`/`n.`/`r.` variant's interval, or `None` for any
+/// other variant type, a missing endpoint, an unknown base (`c.?`, a 0
+/// sentinel) or a special position (`pter`/`qter`/`cen`).
+fn tx_frame_endpoints(variant: &HgvsVariant) -> Option<(TxFrameEndpoint, TxFrameEndpoint)> {
+    // A zero offset is exonic (`is_intronic` is `false` for `Some(0)`), so it
+    // must read as no offset in the span arithmetic.
+    fn exonic_as_none(offset: Option<i64>) -> Option<i64> {
+        offset.filter(|&o| o != 0)
+    }
+    fn cds(pos: &CdsPos) -> Option<TxFrameEndpoint> {
+        (pos.base != 0 && !pos.is_special()).then_some(TxFrameEndpoint {
+            base: pos.base,
+            offset: exonic_as_none(pos.offset),
+            star: pos.utr3,
+        })
+    }
+    fn tx(pos: &TxPos) -> Option<TxFrameEndpoint> {
+        (pos.base != 0).then_some(TxFrameEndpoint {
+            base: pos.base,
+            offset: exonic_as_none(pos.offset),
+            star: pos.downstream,
+        })
+    }
+    fn rna(pos: &RnaPos) -> Option<TxFrameEndpoint> {
+        (pos.base != 0).then_some(TxFrameEndpoint {
+            base: pos.base,
+            offset: exonic_as_none(pos.offset),
+            star: pos.utr3,
+        })
+    }
+    match variant {
+        HgvsVariant::Cds(v) => {
+            let loc = &v.loc_edit.location;
+            Some((cds(loc.start.inner()?)?, cds(loc.end.inner()?)?))
+        }
+        HgvsVariant::Tx(v) => {
+            let loc = &v.loc_edit.location;
+            Some((tx(loc.start.inner()?)?, tx(loc.end.inner()?)?))
+        }
+        HgvsVariant::Rna(v) => {
+            let loc = &v.loc_edit.location;
+            Some((rna(loc.start.inner()?)?, rna(loc.end.inner()?)?))
+        }
+        _ => None,
+    }
+}
+
+/// Number of nucleotides covered by a `c.`/`n.`/`r.` interval, or `None` when
+/// that cannot be known without the transcript's structure (#2317).
+///
+/// `end.base - start.base + 1` is only right when both endpoints are exonic
+/// and in the same numbering zone. Measured on `origin/main` at `f1a4c197e`,
+/// it was wrong three ways:
+///
+/// - HGVS has no position 0, so `c.-1_1` covers 2 nucleotides, not 3. A range
+///   from a negative base to a positive one is `end - start`.
+/// - Intronic offsets are positions too. On one shared base the offsets alone
+///   give the span (`c.100+5_100+7` is 3, `c.101-2_101` is 3). Across two
+///   different bases an offset makes the span depend on the exon structure:
+///   `c.100+1_101-1` needs the intron length, and `c.99_100+1` is 3 only if no
+///   exon junction lies between `c.99` and `c.100`. Both are `None`.
+/// - `*N` counts from the stop codon (or transcript end), so a range with one
+///   `*` endpoint and one plain one (`c.4398_*2`) needs the CDS length: `None`.
+///
+/// Unknown offsets (`+?`/`-?`) carry no distance and give `None`, as does an
+/// interval whose end precedes its start.
+///
+/// `None` means unknown, and the crate-wide `is_frameshift` reads it as
+/// `false`. `VariantProjection.is_frameshift` does not stop there: it falls
+/// back to the length of the variant's `g.` form. `ferro annotate-vcf` falls
+/// back to the pre-#2317 arithmetic ([`get_indel_length_base_arithmetic`]).
+fn tx_frame_span(start: TxFrameEndpoint, end: TxFrameEndpoint) -> Option<i64> {
+    use crate::hgvs::parser::position::is_unknown_offset;
+    if start.star != end.star {
+        return None;
+    }
+    if start.offset.is_some_and(is_unknown_offset) || end.offset.is_some_and(is_unknown_offset) {
+        return None;
+    }
+    let span = if start.base == end.base {
+        end.offset
+            .unwrap_or(0)
+            .checked_sub(start.offset.unwrap_or(0))?
+            .checked_add(1)?
+    } else if start.offset.is_some() || end.offset.is_some() {
+        return None;
+    } else if start.base < 0 && end.base > 0 {
+        // No position 0 between `-1` and `1`.
+        end.base.checked_sub(start.base)?
+    } else {
+        end.base.checked_sub(start.base)?.checked_add(1)?
+    };
+    (span >= 1).then_some(span)
+}
+
 /// Compute the span of the affected region from the interval.
 ///
 /// Used for deletion/duplication/delins length calculations; not used for
 /// insertions, whose length comes from the inserted sequence rather than the
 /// flanking positions.
 ///
+/// `c.`/`n.`/`r.` intervals go through [`tx_frame_span`], which accounts for
+/// the missing position 0, intronic offsets and `*N` numbering, and returns
+/// `None` where the span needs the transcript's structure.
+///
 /// Returns `None` for mitochondrial (`m.`) and circular (`o.`) variants where
 /// `end < start`, which represent origin-crossing intervals whose span depends
 /// on the contig length (not available here — see [`compute_span_with_provider`]).
 fn compute_span(variant: &HgvsVariant) -> Option<i64> {
+    if matches!(
+        variant,
+        HgvsVariant::Cds(_) | HgvsVariant::Tx(_) | HgvsVariant::Rna(_)
+    ) {
+        let (start, end) = tx_frame_endpoints(variant)?;
+        return tx_frame_span(start, end);
+    }
     let start = get_variant_start(variant)?;
     let end = get_variant_end(variant)?;
     if end < start && matches!(variant, HgvsVariant::Circular(_) | HgvsVariant::Mt(_)) {
@@ -334,37 +450,66 @@ fn compute_span(variant: &HgvsVariant) -> Option<i64> {
 /// - Insertion: +(inserted length), or None if length is unknowable
 /// - Delins: inserted_length - span, or None if inserted length is unknowable
 /// - Duplication: +(span)
-/// - DupIns: +(span + inserted_length), or None if inserted length is unknowable
+/// - DupIns: +(span + inserted_length), or None if the length is unknown or overflows
 /// - Inversion: 0
 /// - Identity: 0
 ///
 /// Returns None if the indel length cannot be determined (e.g., uncertain inserted
-/// sequence length, protein variants, unknown edits).
+/// sequence length, protein variants, unknown edits, or a `c.`/`n.`/`r.` range
+/// whose span needs the transcript's structure — see [`tx_frame_span`]).
 pub fn get_indel_length(variant: &HgvsVariant) -> Option<i64> {
+    indel_length_from_span(variant, compute_span)
+}
+
+/// The net indel length with `span` supplying the number of nucleotides the
+/// interval covers. Shared by [`get_indel_length`], its provider sibling and
+/// [`get_indel_length_base_arithmetic`], which differ only in the span, and by
+/// the projector's frameshift fallback, which supplies a genome-frame span.
+pub(crate) fn indel_length_from_span(
+    variant: &HgvsVariant,
+    span: impl Fn(&HgvsVariant) -> Option<i64>,
+) -> Option<i64> {
     match get_na_edit(variant)? {
         NaEdit::Substitution { .. }
         | NaEdit::SubstitutionNoRef { .. }
         | NaEdit::Inversion { .. }
         | NaEdit::Identity { .. } => Some(0),
-        NaEdit::Deletion { .. } => Some(-compute_span(variant)?),
+        NaEdit::Deletion { .. } => Some(-span(variant)?),
         // N-padded deletion: size is a count of unknown bases — no deterministic
         // indel length.
         NaEdit::NPaddedDeletion { .. } => None,
-        NaEdit::Duplication { .. } => Some(compute_span(variant)?),
+        NaEdit::Duplication { .. } => Some(span(variant)?),
         NaEdit::Insertion { sequence } => inserted_sequence_len(sequence),
         NaEdit::BreakpointInsertion { sequence } => inserted_sequence_len(sequence),
-        NaEdit::Delins { sequence, .. } => {
-            Some(inserted_sequence_len(sequence)? - compute_span(variant)?)
-        }
+        NaEdit::Delins { sequence, .. } => Some(inserted_sequence_len(sequence)? - span(variant)?),
         // DupIns is a duplication of the interval span followed by an
         // insertion: net = duplicated span + inserted length, when both are
         // deterministic (the inserted length is unknown for non-literal
         // payloads, so `inserted_sequence_len` returns None there).
-        NaEdit::DupIns { sequence } => {
-            Some(compute_span(variant)? + inserted_sequence_len(sequence)?)
-        }
+        NaEdit::DupIns { sequence } => span(variant)?.checked_add(inserted_sequence_len(sequence)?),
         _ => None,
     }
+}
+
+/// The net indel length computed with the span `end.base - start.base + 1` on
+/// every axis, ignoring intronic offsets, the missing position 0 and `*N`
+/// numbering — the arithmetic [`get_indel_length`] used before #2317.
+///
+/// This is **not** a correct nucleotide count for `c.`/`n.`/`r.` ranges (it reads
+/// `c.-1_1del` as -3 and `c.100+5_100+7del` as -1). It exists only as the
+/// fallback `ferro annotate-vcf`'s consequence classifier reads where
+/// [`get_indel_length`] is `None` (a CDS-to-`*N` span), so those rows keep
+/// their pre-#2317 consequence; changing them is out of scope for #2317. Do
+/// not use it elsewhere.
+pub(crate) fn get_indel_length_base_arithmetic(variant: &HgvsVariant) -> Option<i64> {
+    indel_length_from_span(variant, |v| {
+        let start = get_variant_start(v)?;
+        let end = get_variant_end(v)?;
+        if end < start && matches!(v, HgvsVariant::Circular(_) | HgvsVariant::Mt(_)) {
+            return None;
+        }
+        end.checked_sub(start)?.checked_add(1)
+    })
 }
 
 /// Like [`compute_span`] but uses a provider to compute the wraparound length on
@@ -377,6 +522,13 @@ fn compute_span_with_provider<P: ReferenceProvider + ?Sized>(
     variant: &HgvsVariant,
     provider: &P,
 ) -> Option<i64> {
+    if matches!(
+        variant,
+        HgvsVariant::Cds(_) | HgvsVariant::Tx(_) | HgvsVariant::Rna(_)
+    ) {
+        // The transcript-frame axes need no provider (#2317).
+        return compute_span(variant);
+    }
     let start = get_variant_start(variant)?;
     let end = get_variant_end(variant)?;
     if end >= start {
@@ -403,29 +555,7 @@ pub fn get_indel_length_with_provider<P: ReferenceProvider + ?Sized>(
     variant: &HgvsVariant,
     provider: &P,
 ) -> Option<i64> {
-    match get_na_edit(variant)? {
-        NaEdit::Substitution { .. }
-        | NaEdit::SubstitutionNoRef { .. }
-        | NaEdit::Inversion { .. }
-        | NaEdit::Identity { .. } => Some(0),
-        NaEdit::Deletion { .. } => Some(-compute_span_with_provider(variant, provider)?),
-        // N-padded deletion: size is a count of unknown bases — no deterministic
-        // indel length.
-        NaEdit::NPaddedDeletion { .. } => None,
-        NaEdit::Duplication { .. } => Some(compute_span_with_provider(variant, provider)?),
-        NaEdit::Insertion { sequence } => inserted_sequence_len(sequence),
-        NaEdit::BreakpointInsertion { sequence } => inserted_sequence_len(sequence),
-        NaEdit::Delins { sequence, .. } => {
-            Some(inserted_sequence_len(sequence)? - compute_span_with_provider(variant, provider)?)
-        }
-        // DupIns is a duplication of the interval span followed by an
-        // insertion: net = duplicated span + inserted length, when both are
-        // deterministic.
-        NaEdit::DupIns { sequence } => {
-            Some(compute_span_with_provider(variant, provider)? + inserted_sequence_len(sequence)?)
-        }
-        _ => None,
-    }
+    indel_length_from_span(variant, |v| compute_span_with_provider(v, provider))
 }
 
 /// Get the length of an inserted sequence, if deterministic.
@@ -975,6 +1105,30 @@ mod tests {
     }
 
     #[test]
+    fn test_indel_length_dupins_checked_boundary() {
+        use crate::hgvs::interval::CdsInterval;
+        use crate::hgvs::location::CdsPos;
+
+        let provider = crate::reference::MockProvider::new();
+        for (inserted, expected) in [("A", Some(i64::MAX)), ("AT", None)] {
+            let mut variant = make_cds_dupins(inserted);
+            let HgvsVariant::Cds(v) = &mut variant else {
+                panic!("expected a coding variant");
+            };
+            v.loc_edit.location = CdsInterval::new(
+                CdsPos::with_offset(100, 1),
+                CdsPos::with_offset(100, i64::MAX - 1),
+            );
+            assert_eq!(get_indel_length(&variant), expected, "{inserted}");
+            assert_eq!(
+                get_indel_length_with_provider(&variant, &provider),
+                expected,
+                "{inserted} with provider"
+            );
+        }
+    }
+
+    #[test]
     fn test_indel_length_insertion_count_is_none() {
         // ins10 specifies a count, not a literal sequence — but the count is
         // a known length, so we still report it.
@@ -1012,6 +1166,229 @@ mod tests {
         assert_eq!(get_variant_end(&variant), Some(197));
         assert_eq!(get_indel_length(&variant), None);
         assert!(!is_frameshift(&variant));
+    }
+
+    // ===== Transcript-frame span Tests (#2317) =====
+
+    /// `(input, expected indel_length)` for `c.`/`n.`/`r.` ranges whose span
+    /// is not `end.base - start.base + 1`: HGVS has no position 0, intronic
+    /// offsets count, and `*N` / intron-crossing ranges need transcript
+    /// structure (`None`). Apart from the controls, every row was measured
+    /// wrong on `origin/main` at `f1a4c197e`; most come from #2317's table.
+    /// The expected values are the spec's nucleotide counts.
+    const TX_FRAME_SPAN_CASES: &[(&str, Option<i64>)] = &[
+        // Controls that were already right.
+        ("NM_000088.3:c.1_2del", Some(-2)),
+        ("NM_000088.3:c.*1_*3del", Some(-3)),
+        ("NM_000088.3:c.-3_-1del", Some(-3)),
+        ("NM_000088.3:c.100del", Some(-1)),
+        // 5'UTR -> CDS: no c.0 between c.-1 and c.1.
+        ("NM_000088.3:c.-1_1del", Some(-2)),
+        ("NM_000088.3:c.-1_1delGT", Some(-2)),
+        ("NM_000088.3:c.-2_1del", Some(-3)),
+        ("NM_000088.3:c.-1_2del", Some(-3)),
+        ("NM_000088.3:c.-1_1dup", Some(2)),
+        ("NM_000088.3:c.-1_1delinsA", Some(-1)),
+        // Offsets on one shared base: the offsets are the positions.
+        ("NM_000088.3:c.100+5_100+6del", Some(-2)),
+        ("NM_000088.3:c.100+5_100+7del", Some(-3)),
+        ("NM_000088.3:c.100+5_100+6dup", Some(2)),
+        ("NM_000088.3:c.100_100+1del", Some(-2)),
+        ("NM_000088.3:c.101-2_101del", Some(-3)),
+        ("NM_000088.3:c.-5+1_-5+3del", Some(-3)),
+        // Need the intron length or the CDS length: unknowable here.
+        ("NM_000088.3:c.100+1_101-1del", None),
+        ("NM_000088.3:c.99_100+1del", None),
+        ("NM_000088.3:c.4398_*2del", None),
+        ("NM_000088.3:c.-2_*2del", None),
+        // Exon-boundary, cross-anchor: the span depends on where the exon
+        // junction falls, for every edit that reads the span.
+        ("NM_000088.3:c.101-1_102del", None),
+        ("NM_000088.3:c.101-1_102delinsA", None),
+        ("NM_000088.3:c.101-1_102dup", None),
+        // `*N` with offsets: one shared `*` base, so the offsets give the span;
+        // a plain base paired with an offset `*` base still needs the CDS length.
+        ("NM_000088.3:c.*1+1_*1+3del", Some(-3)),
+        ("NM_000088.3:c.*5-3_*5-1del", Some(-3)),
+        ("NM_000088.3:c.*1+1_*1+3dup", Some(3)),
+        ("NM_000088.3:c.4398_*1+1del", None),
+        // Unknown offsets carry no distance, on either end.
+        ("NM_000088.3:c.100+?_100+5del", None),
+        ("NM_000088.3:c.100+5_100+?del", None),
+        ("NM_000088.3:c.100-?_100+5del", None),
+        // Reversed on one shared anchor: the end precedes the start.
+        ("NM_000088.3:c.100+5_100+3del", None),
+        // n. and r. share the arithmetic.
+        ("NR_046018.2:n.-1_1del", Some(-2)),
+        ("NR_046018.2:n.100+5_100+6del", Some(-2)),
+        ("NR_046018.2:n.100+1_101-1del", None),
+        ("NM_000088.3:r.-1_1del", Some(-2)),
+        ("NM_000088.3:r.100+5_100+6del", Some(-2)),
+        ("NM_000088.3:r.100+1_101-1del", None),
+    ];
+
+    #[test]
+    fn test_indel_length_tx_frame_spans() {
+        // An empty provider: the transcript-frame arms must not need it.
+        let provider = crate::reference::mock::MockProvider::new();
+        let mut wrong = Vec::new();
+        for &(input, expected) in TX_FRAME_SPAN_CASES {
+            let variant = parse_hgvs(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+            let got = get_indel_length(&variant);
+            let got_provider = get_indel_length_with_provider(&variant, &provider);
+            if got != expected || got_provider != expected {
+                wrong.push(format!(
+                    "{input}: expected {expected:?}, got {got:?} / with_provider {got_provider:?}"
+                ));
+            }
+            // `is_frameshift` is `len % 3 != 0` on a known, non-zero length.
+            let fs = matches!(expected, Some(n) if n % 3 != 0);
+            if is_frameshift(&variant) != fs
+                || is_frameshift_with_provider(&variant, &provider) != fs
+            {
+                wrong.push(format!("{input}: is_frameshift should be {fs}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A zero offset is exonic (`CdsPos::is_intronic` is `false` for
+    /// `Some(0)`), so it must not make a cross-base span unknown. Parsing never
+    /// produces `Some(0)`, but a programmatically built position can.
+    #[test]
+    fn test_tx_frame_span_zero_offset_is_exonic() {
+        let mut v = parse_hgvs("NM_000088.3:c.99_100del").unwrap();
+        let HgvsVariant::Cds(cds) = &mut v else {
+            unreachable!()
+        };
+        cds.loc_edit.location.start =
+            crate::hgvs::interval::UncertainBoundary::certain(CdsPos::with_offset(99, 0));
+        assert_eq!(get_indel_length(&v), Some(-2));
+        let mut v = parse_hgvs("NR_046018.2:n.99_100del").unwrap();
+        let HgvsVariant::Tx(tx) = &mut v else {
+            unreachable!()
+        };
+        tx.loc_edit.location.end =
+            crate::hgvs::interval::UncertainBoundary::certain(TxPos::with_offset(100, 0));
+        assert_eq!(get_indel_length(&v), Some(-2));
+    }
+
+    /// Invariants over a grid of `c.` endpoint shapes, independent of the
+    /// table above: whenever a span is known, a deletion loses exactly the
+    /// bases a duplication of the same interval gains, a one-base delins nets
+    /// `1 - span`, and the span is at least 1. Endpoints mix the 5'UTR, the
+    /// CDS, `*N` and intronic offsets, so every arm of `tx_frame_span` is hit,
+    /// including the reversed and cross-zone pairs that must give `None`.
+    #[test]
+    fn test_tx_frame_span_edit_invariants() {
+        let points = [
+            "-3", "-1", "1", "2", "100", "-5+1", "-5+3", "100+1", "100+5", "100-2", "101-1", "*1",
+            "*3", "*1+1", "*1-2",
+        ];
+        let mut known = 0;
+        for start in points {
+            for end in points {
+                let del = parse_hgvs(&format!("NM_000088.3:c.{start}_{end}del"));
+                let dup = parse_hgvs(&format!("NM_000088.3:c.{start}_{end}dup"));
+                let delins = parse_hgvs(&format!("NM_000088.3:c.{start}_{end}delinsA"));
+                let (Ok(del), Ok(dup), Ok(delins)) = (del, dup, delins) else {
+                    continue;
+                };
+                let d = get_indel_length(&del);
+                assert_eq!(d.map(|n| -n), get_indel_length(&dup), "{start}_{end}");
+                assert_eq!(d.map(|n| 1 + n), get_indel_length(&delins), "{start}_{end}");
+                if let Some(n) = d {
+                    assert!(n <= -1, "{start}_{end}: deletion length {n}");
+                    known += 1;
+                }
+            }
+        }
+        // The grid must exercise the known-span arms, not only the `None` ones.
+        assert!(known >= 30, "only {known} known spans in the grid");
+    }
+
+    /// An independent check of the span: lay out a synthetic three-exon
+    /// transcript base by base, label every genomic position with its HGVS
+    /// `c.` name, and count. For every pair of labels whose span
+    /// `get_indel_length` reports, a deletion must remove exactly the bases
+    /// between them: the exonic positions for two exonic endpoints (`c.`
+    /// numbering is transcript numbering), the genomic positions otherwise
+    /// (the reported spans with an offset all sit on one anchor, so no exon
+    /// interrupts them). A reversed pair must be `None` (or not parse). `origin/main`'s
+    /// `c.-1_1` (3) and `c.3+1_3+3` (1) both fail this.
+    #[test]
+    fn test_tx_frame_span_counts_positions_in_a_synthetic_layout() {
+        // Exon 1: c.-3..c.3; intron 1: 6 bases; exon 2: c.4..c.9 then c.*1..c.*2;
+        // intron 2: 5 bases; exon 3: c.*3..c.*5. Intron bases take `+k` from the
+        // upstream exon for the first half and `-k` from the downstream one
+        // for the rest.
+        fn exon(labels: &mut Vec<(String, bool)>, names: &[&str]) {
+            labels.extend(names.iter().map(|n| (n.to_string(), true)));
+        }
+        fn intron(labels: &mut Vec<(String, bool)>, up: &str, down: &str, len: i64) {
+            let plus = (len + 1) / 2;
+            labels.extend((1..=plus).map(|k| (format!("{up}+{k}"), false)));
+            labels.extend(
+                (1..=len - plus)
+                    .rev()
+                    .map(|k| (format!("{down}-{k}"), false)),
+            );
+        }
+        let mut labels = Vec::new();
+        exon(&mut labels, &["-3", "-2", "-1", "1", "2", "3"]);
+        intron(&mut labels, "3", "4", 6);
+        exon(&mut labels, &["4", "5", "6", "7", "8", "9", "*1", "*2"]);
+        intron(&mut labels, "*2", "*3", 5);
+        exon(&mut labels, &["*3", "*4", "*5"]);
+
+        let mut known = 0;
+        for (i, (a, a_exonic)) in labels.iter().enumerate() {
+            for (j, (b, b_exonic)) in labels.iter().enumerate() {
+                // The parser itself rejects some reversed plain ranges.
+                let Ok(v) = parse_hgvs(&format!("NM_000088.3:c.{a}_{b}del")) else {
+                    assert!(j < i, "c.{a}_{b}del should parse");
+                    continue;
+                };
+                let got = get_indel_length(&v);
+                if j < i {
+                    assert_eq!(got, None, "reversed c.{a}_{b}");
+                    continue;
+                }
+                let Some(n) = got else { continue };
+                let expected = if *a_exonic && *b_exonic {
+                    labels[i..=j].iter().filter(|(_, e)| *e).count()
+                } else {
+                    j - i + 1
+                };
+                assert_eq!(-n, expected as i64, "c.{a}_{b}");
+                known += 1;
+            }
+        }
+        // Spans crossing c.-1/c.1, on one intronic anchor, at an exon edge and
+        // within *N must all be among the known ones.
+        assert!(known >= 100, "only {known} known spans");
+    }
+
+    /// `get_indel_length_base_arithmetic` is the pre-#2317 arithmetic, kept as
+    /// `ferro annotate-vcf`'s fallback: `end.base - start.base + 1` on every axis, offsets
+    /// and `*` ignored. The rows are the shapes where it and
+    /// [`get_indel_length`] disagree, valued as `origin/main` at `f1a4c197e`
+    /// valued them.
+    #[test]
+    fn test_indel_length_base_arithmetic_matches_pre_2317() {
+        for (input, expected) in [
+            ("NM_000088.3:c.-1_1del", Some(-3)),
+            ("NM_000088.3:c.100+5_100+7del", Some(-1)),
+            ("NM_000088.3:c.152_*2delCGTA", Some(149)),
+            ("NM_000088.3:c.152_*1delCGT", Some(150)),
+            ("NM_000088.3:c.100+1_101-1del", Some(-2)),
+            ("NM_000088.3:c.1_2del", Some(-2)),
+            ("NC_000001.11:g.100_102del", Some(-3)),
+            ("NC_012920.1:m.16560_10del", None),
+        ] {
+            let v = parse_hgvs(input).unwrap();
+            assert_eq!(get_indel_length_base_arithmetic(&v), expected, "{input}");
+        }
     }
 
     // ===== Frameshift Tests =====

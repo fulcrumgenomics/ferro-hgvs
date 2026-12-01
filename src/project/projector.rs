@@ -545,7 +545,9 @@ fn classify_cis_member(proj: &VariantProjection, ref_cds_len: i64) -> CisMemberC
         }
     }
     // Rule 8: terminal catch-all — most importantly a one-offset exon-boundary
-    // member (e.g. `c.5_5+2del`), whose offset-dropping length is untrustworthy.
+    // member (e.g. `c.5_5+2del`), which removes intronic bases the combined CDS
+    // splice cannot place. Its own length counts the offsets (#2317), but that
+    // is a nucleotide count, not a CDS-frame one.
     CisMemberClass::Opaque
 }
 
@@ -594,16 +596,35 @@ fn protein_consequence_is_frameshift(protein: &HgvsVariant) -> bool {
 /// consequence is a frameshift form ([`protein_consequence_is_frameshift`]),
 /// keeping the flag consistent with `.protein`: an extension or an in-frame
 /// stop-delins is not reported as a frameshift even though its nucleotide length
-/// is not a multiple of three. When no protein was predicted (intronic / UTR /
-/// non-coding / a prediction the projector declined), fall back to the length
-/// heuristic [`is_frameshift`], which still signals the raw frame effect where a
-/// concrete consequence is unavailable. A genuine frameshift always has
-/// `net % 3 != 0`, so this only ever *removes* false-positive frameshift flags
-/// the bare heuristic raised — it never adds one.
-fn frameshift_flag_from_consequence(protein: &Option<HgvsVariant>, fallback: &HgvsVariant) -> bool {
-    match protein {
-        Some(p) => protein_consequence_is_frameshift(p),
-        None => is_frameshift(fallback),
+/// is not a multiple of three.
+///
+/// When no protein was predicted (intronic / UTR / non-coding / a prediction the
+/// projector declined), the flag falls back to the net nucleotide length: `true`
+/// iff it is known, non-zero and not a multiple of three. That is a count of
+/// nucleotides gained or lost, not a statement about the CDS reading frame —
+/// for an intronic deletion it says nothing about splicing. The length is read
+/// from the transcript-axis form (`fallback`) first. Whenever that length is
+/// unknown — in practice because the span needs the transcript's structure
+/// (#2317: an offset across two bases such as `c.9_10+3del`, or a `c.16_*1`
+/// range) — `genomic_len` supplies the net length in the genome frame, which
+/// numbers every nucleotide (`c.9_10+3del` is `g.1008_1012del`, -5). It is
+/// called only when needed: the projection's own `g.` form where there is one,
+/// else the span of the variant's endpoints mapped onto the genome through the
+/// transcript's exons ([`VariantProjector::bare_transcript_genome_span`]), so a
+/// bare `NM_` input, which exposes no `g.` axis (#327), gets the same flag as
+/// its `g.` spelling. With neither length known the flag is `false`.
+fn frameshift_flag_from_consequence(
+    protein: &Option<HgvsVariant>,
+    fallback: &HgvsVariant,
+    genomic_len: impl FnOnce() -> Option<i64>,
+) -> bool {
+    if let Some(p) = protein {
+        return protein_consequence_is_frameshift(p);
+    }
+    if crate::python_helpers::get_indel_length(fallback).is_some() {
+        is_frameshift(fallback)
+    } else {
+        matches!(genomic_len(), Some(n) if n != 0 && n % 3 != 0)
     }
 }
 
@@ -3096,6 +3117,110 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         Ok(())
     }
 
+    /// The net indel length of a transcript-axis variant counted in the genome
+    /// frame, for the `is_frameshift` fallback only (#2317): the length of its
+    /// `g.` form when the projection has one, else
+    /// [`Self::bare_transcript_genome_span`] applied to its edit.
+    fn genome_frame_indel_length(
+        &self,
+        variant: &HgvsVariant,
+        genomic: Option<&HgvsVariant>,
+        transcript_id: &str,
+    ) -> Option<i64> {
+        if let Some(g) = genomic {
+            return crate::python_helpers::get_indel_length(g);
+        }
+        let span = self.bare_transcript_genome_span(variant, transcript_id)?;
+        crate::python_helpers::indel_length_from_span(variant, |_| Some(span))
+    }
+
+    /// The number of genome bases a bare `c.`/`n.`/`r.` interval covers, from
+    /// its endpoints mapped through the transcript's exons, or `None` when an
+    /// endpoint cannot be mapped or the interval runs backwards on the genome.
+    ///
+    /// Used only to compute a length for the `is_frameshift` fallback (#2317)
+    /// when the projection exposes no `g.` axis. It writes no coordinate: #327
+    /// keeps a bare transcript input from naming a genomic parent, and nothing
+    /// here does. The endpoints are mapped exactly as the genome pivot maps
+    /// them ([`Self::map_cnr_position_to_genome`]), so the span equals the
+    /// length of the `g.` form the same variant gets with a parent.
+    fn bare_transcript_genome_span(
+        &self,
+        variant: &HgvsVariant,
+        transcript_id: &str,
+    ) -> Option<i64> {
+        use crate::hgvs::location::CdsPos;
+        let (start, end, tx_relative) = match variant {
+            HgvsVariant::Cds(v) => (
+                *v.loc_edit.location.start.inner()?,
+                *v.loc_edit.location.end.inner()?,
+                false,
+            ),
+            HgvsVariant::Tx(v) => {
+                let (s, e) = (
+                    v.loc_edit.location.start.inner()?,
+                    v.loc_edit.location.end.inner()?,
+                );
+                // `n.*N` has no genome mapping here (see the pivot's #1768 guard).
+                if s.downstream || e.downstream {
+                    return None;
+                }
+                let to_cds = |p: &TxPos| CdsPos {
+                    base: p.base,
+                    offset: p.offset,
+                    utr3: false,
+                    special: None,
+                };
+                (to_cds(s), to_cds(e), true)
+            }
+            HgvsVariant::Rna(v) => {
+                let (s, e) = (
+                    v.loc_edit.location.start.inner()?,
+                    v.loc_edit.location.end.inner()?,
+                );
+                let to_cds = |p: &crate::hgvs::location::RnaPos| CdsPos {
+                    base: p.base,
+                    offset: p.offset,
+                    utr3: p.utr3,
+                    special: None,
+                };
+                (to_cds(s), to_cds(e), false)
+            }
+            _ => return None,
+        };
+        if start.is_unknown() || start.is_special() || end.is_unknown() || end.is_special() {
+            return None;
+        }
+        let cdot_tx = self
+            .projector
+            .mapper()
+            .cdot()
+            .get_transcript(transcript_id)?;
+        let is_coding = cdot_tx.cds_start.is_some() && cdot_tx.cds_end.is_some();
+        if !is_coding && (start.utr3 || end.utr3) {
+            return None;
+        }
+        let is_cds_input = matches!(variant, HgvsVariant::Cds(_));
+        let map = |p: CdsPos| {
+            self.map_cnr_position_to_genome(
+                cdot_tx,
+                transcript_id,
+                p,
+                is_coding,
+                is_cds_input,
+                tx_relative,
+                None,
+            )
+            .ok()
+        };
+        let (g_start, g_end) = (map(start)?, map(end)?);
+        let (lo, hi) = match cdot_tx.strand {
+            crate::reference::Strand::Minus => (g_end, g_start),
+            _ => (g_start, g_end),
+        };
+        (lo <= hi).then(|| (hi - lo + 1) as i64)
+    }
+
     /// Map a single c./n./r. position (as `CdsPos`) onto a genome coordinate on
     /// the transcript's chromosome. Encapsulates: the n./r. → CDS-frame
     /// conversion (`to_cds_frame`, #693), the coding (`cds_to_genome_on_build`)
@@ -4621,7 +4746,10 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
     /// more than one member, even though the sequence determined the answer.
     /// Everything else keeps today's behavior:
     /// - an untrustworthy (`Opaque`) member, or a combined build the guards
-    ///   decline, → `p.?` — the honest whole-protein-unknown (#855);
+    ///   decline, → `p.?` — the honest whole-protein-unknown (#855). The one
+    ///   exception: when every `Opaque` member carries its own protein (one in
+    ///   the codon the classifier treats as the terminal stop, say) and no member is flagged a frameshift, the
+    ///   all-or-nothing form is kept, since every member's consequence is known;
     /// - an initiation-codon member → `p.(Met1?)`/`p.?` (#771), which wins first;
     /// - a plain in-frame allele → the all-or-nothing / combined-substitution form.
     #[allow(clippy::too_many_arguments)]
@@ -4684,6 +4812,40 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             }
         };
 
+        // The whole-protein unknown for this allele. When no member carries a
+        // protein there is no member accession to stamp on the `p.?`, so name
+        // the transcript's protein the way the single-variant path does (LRG
+        // protein, else the cdot/reference protein id, else the transcript
+        // id). The version gate mirrors that path too: a silently
+        // version-substituted transcript predicts no protein.
+        let frameshift_unknown = || -> Option<HgvsVariant> {
+            // Match the single-variant path's cdot-first CDS-start gate.
+            let incomplete = self
+                .projector
+                .mapper()
+                .cdot()
+                .get_transcript(transcript_id)
+                .map_or(tx.cds_start_incomplete, |t| t.cds_start_incomplete);
+            if incomplete {
+                return None;
+            }
+            build_cis_frameshift_unknown().or_else(|| {
+                if !self.provider.has_transcript_version_exact(transcript_id) {
+                    return None;
+                }
+                let prot_acc = lrg_protein_accession(transcript_id)
+                    .or_else(|| {
+                        self.projector
+                            .mapper()
+                            .cdot()
+                            .get_transcript(transcript_id)
+                            .and_then(|t| t.protein.clone())
+                    })
+                    .or_else(|| tx.protein_id.clone())
+                    .unwrap_or_else(|| transcript_id.to_string());
+                Some(build_whole_protein_unknown(&prot_acc, &tx))
+            })
+        };
         let ref_cds_len = bundle.ref_cds.len() as i64;
         let classes: Vec<CisMemberClass> = inner_projections
             .iter()
@@ -4812,7 +4974,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
                 // propagates rather than being masked as a `p.?` projection.
                 Err(FerroError::UnsupportedProjection { .. })
                 | Err(FerroError::ProteinSequenceUnavailable { .. }) => {
-                    return Ok((base_flag, build_cis_frameshift_unknown()));
+                    return Ok((base_flag, frameshift_unknown()));
                 }
                 Err(other) => return Err(other),
             }
@@ -4901,7 +5063,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
                             }
                             Err(FerroError::UnsupportedProjection { .. })
                             | Err(FerroError::ProteinSequenceUnavailable { .. }) => {
-                                return Ok((base_flag, build_cis_frameshift_unknown()));
+                                return Ok((base_flag, frameshift_unknown()));
                             }
                             Err(other) => return Err(other),
                         }
@@ -4911,7 +5073,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             }
         }
 
-        // No combined path. The two halves arrive here for different reasons, so
+        // No combined path. Three cases arrive here for different reasons, so
         // read them separately:
         //
         // - `base_flag == true` now implies an `Opaque` member. With no Opaque
@@ -4923,9 +5085,24 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         // - `base_flag == false` is reached constantly with NO Opaque member —
         //   `cds_frame_net == Some(0)`, or net-in-frame with no individually
         //   frameshifting member, or the residue/codon paths above declining — and
-        //   uses the all-or-nothing / combined-subs form.
-        if base_flag {
-            Ok((true, build_cis_frameshift_unknown()))
+        //   uses the all-or-nothing / combined-subs form, except for the next case.
+        // - An `Opaque` member with no protein of its own (an exon-boundary
+        //   deletion such as `c.9_10+3del`, or a CDS→3'UTR span such as
+        //   `c.16_*1del`) also takes `p.?`, whatever the flag says. Its effect
+        //   on the product is unknown, and the all-or-nothing form would drop
+        //   the allele's protein altogether, because that member has none. This
+        //   used to depend on the member's own length: before #2317 a wrong
+        //   offset-dropping length happened to read most such members as
+        //   frameshifts, so `c.[4_6del;9_10+3del]` was `p.?` while
+        //   `c.[4_6del;8_10+3del]` had no protein. An `Opaque` member that does
+        //   carry its own protein (one in the codon the classifier treats as the
+        //   terminal stop) keeps the all-or-nothing form.
+        let opaque_without_protein = classes
+            .iter()
+            .zip(inner_projections)
+            .any(|(c, p)| matches!(c, CisMemberClass::Opaque) && p.protein.is_none());
+        if base_flag || opaque_without_protein {
+            Ok((base_flag, frameshift_unknown()))
         } else {
             Ok((false, build_all_or_nothing()))
         }
@@ -5594,8 +5771,6 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             normalized,
         )?;
 
-        let frameshift = frameshift_flag_from_consequence(&protein, normalized);
-
         // c↔n axis: derive the n. (transcript-relative) form from the resolved
         // CDS positions via the exon/CIGAR-aware mapper. Carry the *input's*
         // gene symbol (`cds.gene_symbol`) so the n. form matches the `coding`
@@ -5658,6 +5833,12 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
                 Some(self.bare_transcript_genomic_decline(transcript_id, "c.")),
             )
         };
+        // Computed after `genomic`, which it falls back to when the `c.` length
+        // is unknown (#2317). A bare `NM_` has no `g.` axis (#327), so the
+        // fallback maps the endpoints through the exons instead.
+        let frameshift = frameshift_flag_from_consequence(&protein, normalized, || {
+            self.genome_frame_indel_length(normalized, genomic.as_ref(), transcript_id)
+        });
 
         // #972: decline coding/protein on a `cds_start_NF` transcript — see the
         // genome-pivot path's identical guard for the rationale. `.noncoding`
@@ -6032,7 +6213,9 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             loc_edit: LocEdit::new(CdsInterval::new(cds_start, cds_end), c_edit.clone()),
         });
 
-        let frameshift = frameshift_flag_from_consequence(&protein, normalized);
+        let frameshift = frameshift_flag_from_consequence(&protein, normalized, || {
+            self.genome_frame_indel_length(normalized, genomic.as_ref(), transcript_id)
+        });
 
         let rna = crate::project::rna::predict_rna(&coding, &tx);
         // The synthesized `coding` form carries a cdot-looked-up gene symbol the
@@ -6705,7 +6888,9 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             &cache_variant,
         )?;
 
-        let frameshift = frameshift_flag_from_consequence(&protein, &coding);
+        let frameshift = frameshift_flag_from_consequence(&protein, &coding, || {
+            crate::python_helpers::get_indel_length(&projected_genome)
+        });
 
         // c↔n axis. For a coding transcript derive the n. form genome-free from
         // the resolved CDS positions (same edit, reframed coordinates);
@@ -8878,6 +9063,13 @@ mod tests {
     }
 
     fn make_intronic_test_data() -> (Projector, MockProvider) {
+        make_intronic_test_data_with_incomplete_start(false, false)
+    }
+
+    fn make_intronic_test_data_with_incomplete_start(
+        incomplete: bool,
+        provider_incomplete: bool,
+    ) -> (Projector, MockProvider) {
         // Two-exon coding transcript on chr1, plus strand.
         //
         //   Exon 1: genome [1000, 1010), tx [0, 10)  — 10 bp
@@ -8895,7 +9087,7 @@ mod tests {
         cdot.add_transcript(
             "NM_INTR.1".to_string(),
             CdotTranscript {
-                cds_start_incomplete: false,
+                cds_start_incomplete: incomplete,
                 gene_name: Some("INTRGENE".to_string()),
                 contig: "chr1".to_string(),
                 strand: ProvStrand::Plus,
@@ -8911,7 +9103,7 @@ mod tests {
 
         let mut provider = MockProvider::new();
         provider.add_transcript(Transcript {
-            cds_start_incomplete: false,
+            cds_start_incomplete: provider_incomplete,
             id: "NM_INTR.1".to_string(),
             gene_symbol: Some("INTRGENE".to_string()),
             strand: TxStrand::Plus,
@@ -8953,6 +9145,205 @@ mod tests {
             c.contains('+'),
             "expected intronic offset notation (e.g. c.9+6 or c.10+6), got: {}",
             c
+        );
+    }
+
+    /// #2317: with no protein consequence, `is_frameshift` falls back to the
+    /// indel length, which used to drop the intronic offsets and read every
+    /// one of these as -1. The lengths are the offset spans.
+    #[test]
+    fn project_intronic_deletion_frameshift_uses_offset_span() {
+        let (projector, provider) = make_intronic_test_data();
+        let vp = VariantProjector::new(projector, provider);
+        for (g, c, fs) in [
+            (
+                "NC_000001.11:g.1015_1016del",
+                "NC_000001.11(NM_INTR.1):c.10+6_10+7del",
+                true,
+            ),
+            (
+                "NC_000001.11:g.1015_1017del",
+                "NC_000001.11(NM_INTR.1):c.10+6_10+8del",
+                false,
+            ),
+            (
+                "NC_000001.11:g.1015_1019del",
+                "NC_000001.11(NM_INTR.1):c.10+6_10+10del",
+                true,
+            ),
+        ] {
+            let result = vp.project(g, "NM_INTR.1").expect(g);
+            assert_eq!(result.coding.as_ref().expect(g).to_string(), c);
+            assert!(result.protein.is_none(), "{g}: no protein expected");
+            assert_eq!(result.is_frameshift, fs, "{g}");
+        }
+    }
+
+    /// #2317, single projections whose `c.` span needs the transcript
+    /// structure. `get_indel_length` is `None` for these (an offset across two
+    /// bases, or a CDS→3'UTR range), so with no protein the flag falls back to
+    /// the length of the projection's own `g.` form. Through the genome pivot
+    /// that form exists: `c.9_10+3del` is `g.1008_1012del`, 5 nucleotides, so
+    /// `true`; `c.8_10+3del` is 6, so `false`. A bare `NM_` input exposes no
+    /// `g.` axis, but the flag reads the same pivot internally and agrees.
+    #[test]
+    fn project_boundary_deletion_frameshift_falls_back_to_genomic_length() {
+        let (projector, provider) = make_intronic_test_data();
+        let vp = VariantProjector::new(projector, provider);
+        for (input, c, fs) in [
+            (
+                "NC_000001.11:g.1008_1012del",
+                "NC_000001.11(NM_INTR.1):c.9_10+3del",
+                true,
+            ),
+            (
+                "NC_000001.11:g.1007_1012del",
+                "NC_000001.11(NM_INTR.1):c.8_10+3del",
+                false,
+            ),
+            (
+                "NC_000001.11:g.1008_1010del",
+                "NC_000001.11(NM_INTR.1):c.9_10+1del",
+                false,
+            ),
+        ] {
+            let v = crate::parse_hgvs(input).expect(input);
+            let proj = vp.project_variant(&v, "NM_INTR.1").expect(input);
+            assert_eq!(proj.coding.as_ref().expect(input).to_string(), c);
+            assert!(proj.protein.is_none(), "{input}: no protein expected");
+            let g = proj.genomic.as_ref().expect(input);
+            assert_eq!(
+                crate::python_helpers::get_indel_length(proj.coding.as_ref().unwrap()),
+                None,
+                "{input}: the c. span needs the exon structure"
+            );
+            assert_eq!(
+                proj.is_frameshift,
+                crate::python_helpers::get_indel_length(g).is_some_and(|n| n % 3 != 0),
+                "{input}: flag follows the g. length of {g}"
+            );
+            assert_eq!(proj.is_frameshift, fs, "{input}");
+        }
+        // The bare-`NM_` path exposes no `g.` axis, but reads the same length
+        // from the genome pivot, so the flag does not depend on the spelling.
+        for (input, fs) in [
+            ("NM_INTR.1:c.9_10+3del", true),
+            ("NM_INTR.1:c.8_10+3del", false),
+            ("NM_INTR.1:c.9_10+1del", false),
+            ("NM_INTR.1:c.11-2_12del", true),
+            ("NM_INTR.1:c.16_*1del", true),
+        ] {
+            let v = crate::parse_hgvs(input).unwrap();
+            let proj = vp.project_variant(&v, "NM_INTR.1").unwrap();
+            assert!(proj.genomic.is_none(), "{input}");
+            assert!(proj.protein.is_none(), "{input}");
+            assert_eq!(proj.is_frameshift, fs, "{input}");
+        }
+    }
+
+    /// #2317, cis side. An exon-boundary or CDS→3'UTR member is `Opaque` and
+    /// predicts no protein of its own, so the allele is `p.?` whatever the
+    /// members' flags say. Before #2317 that hung on the member's (wrong)
+    /// offset-dropping length: an odd one made the allele a frameshift and
+    /// `p.?`, an even one left it with no protein at all, so siblings
+    /// disagreed (`c.10_10+1del` `p.?`, `c.9_10+1del` nothing). Once the length
+    /// counted the offsets, members whose span needs the exon structure read
+    /// `None`, and the allele lost its `p.?` (`c.[4_6del;9_10+3del]`). The flag
+    /// is the per-member OR: the member's own `c.` length where it is known
+    /// (`c.10_10+2del` removes 3, so `false`; `c.10_10+1del` removes 2, so
+    /// `true`), and its `g.` length where it is not (`c.9_10+3del` removes 5).
+    #[test]
+    fn project_cis_opaque_member_without_protein_forces_unknown() {
+        let (projector, provider) = make_intronic_test_data();
+        let vp = VariantProjector::new(projector, provider);
+        for (member, fs) in [
+            ("10_10+1del", true),
+            ("10_10+2del", false),
+            ("10_10+3del", true),
+            ("11-1_11del", true),
+            ("11-2_11del", false),
+            ("9_10+1del", false),
+            ("9_10+3del", true),
+            ("8_10+3del", false),
+            ("10_10+1delinsT", true),
+            ("16_*1del", true),
+        ] {
+            let input = format!("NM_INTR.1:c.[4_6del;{member}]");
+            let v = crate::parse_hgvs(&input).expect(&input);
+            let proj = vp.project_variant(&v, "NM_INTR.1").expect(&input);
+            assert_eq!(proj.is_frameshift, fs, "{input}");
+            assert_eq!(
+                proj.protein.map(|p| p.to_string()).as_deref(),
+                Some("NP_INTR.1:p.?"),
+                "{input}"
+            );
+        }
+    }
+
+    /// #2317: when every member is an `Opaque` member without a protein, no
+    /// member supplies the accession for `p.?`, so it comes from the
+    /// transcript's own protein accession instead of the allele losing its
+    /// protein.
+    #[test]
+    fn project_cis_all_opaque_members_without_protein_still_unknown() {
+        let (projector, provider) = make_intronic_test_data();
+        let vp = VariantProjector::new(projector, provider);
+        for input in [
+            "NM_INTR.1:c.[8_10+3del;11-2_11del]",
+            "NM_INTR.1:c.[9_10+1del;16_*1del]",
+        ] {
+            let v = crate::parse_hgvs(input).expect(input);
+            let proj = vp.project_variant(&v, "NM_INTR.1").expect(input);
+            assert_eq!(
+                proj.protein.map(|p| p.to_string()).as_deref(),
+                Some("NP_INTR.1:p.?"),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_cis_incomplete_cds_start_suppresses_unknown_protein() {
+        // Match the single-variant path's cdot-first metadata precedence even
+        // when the provider's record disagrees about the CDS start.
+        for provider_incomplete in [false, true] {
+            let (projector, provider) =
+                make_intronic_test_data_with_incomplete_start(true, provider_incomplete);
+            let vp = VariantProjector::new(projector, provider);
+            for input in [
+                "NM_INTR.1:c.8_10+3del",
+                "NM_INTR.1:c.11-2_11del",
+                "NM_INTR.1:c.[8_10+3del;11-2_11del]",
+                "NM_INTR.1:c.[9_10+1del;16_*1del]",
+                "NM_INTR.1:c.[4_6del;9_10+3del]",
+            ] {
+                let proj = vp.project(input, "NM_INTR.1").expect(input);
+                assert!(proj.coding.is_none(), "{input}: no confirmed CDS start");
+                assert!(
+                    proj.protein.is_none(),
+                    "{input}: incomplete CDS must suppress protein, got {:?}",
+                    proj.protein
+                );
+            }
+        }
+    }
+
+    /// #2317 guard for the rule above: it is narrow. An `Opaque` member that
+    /// carries its own protein does not force `p.?`. On NM_INTR.1 the CDS is
+    /// 18 bases, so the classifier treats c.16-c.18 as the terminal codon and
+    /// `c.17C>A` is `Opaque` (rule 5), yet it predicts `p.(Pro6His)`. (The
+    /// fixture's own in-frame stop is earlier, `TAA` at c.13-c.15; the
+    /// classifier reads only the CDS length.)
+    #[test]
+    fn project_cis_opaque_member_with_protein_keeps_all_or_nothing() {
+        let (projector, provider) = make_intronic_test_data();
+        let vp = VariantProjector::new(projector, provider);
+        let v = crate::parse_hgvs("NM_INTR.1:c.[4C>G;17C>A]").unwrap();
+        let proj = vp.project_variant(&v, "NM_INTR.1").unwrap();
+        assert!(!proj.is_frameshift);
+        assert_eq!(
+            proj.protein.map(|p| p.to_string()).as_deref(),
+            Some("NP_INTR.1:p.[(Arg2Gly);(Pro6His)]")
         );
     }
 
@@ -9675,12 +10066,14 @@ mod tests {
         assert!(is_frameshift(&del1), "sanity: bare heuristic true for -1");
         // With a protein present, the flag follows it — an extension is NOT a
         // frameshift even though the fallback heuristic would say true.
-        assert!(!frameshift_flag_from_consequence(&Some(ext), &del1));
-        assert!(frameshift_flag_from_consequence(&Some(fs), &del1));
+        assert!(!frameshift_flag_from_consequence(&Some(ext), &del1, || {
+            None
+        }));
+        assert!(frameshift_flag_from_consequence(&Some(fs), &del1, || None));
         // No protein → heuristic fallback (true for -1, false for -3).
-        assert!(frameshift_flag_from_consequence(&None, &del1));
+        assert!(frameshift_flag_from_consequence(&None, &del1, || None));
         let del3 = crate::parse_hgvs("NM_X.1:c.4_6del").expect("del3 parse");
-        assert!(!frameshift_flag_from_consequence(&None, &del3));
+        assert!(!frameshift_flag_from_consequence(&None, &del3, || None));
     }
 
     #[test]
@@ -16663,8 +17056,8 @@ mod tests {
     }
 
     /// #1070 rule-8 catch-all: an exon-boundary member with exactly one offset
-    /// endpoint (`c.10_10+2del` on NM_INTR.1) has an untrustworthy
-    /// offset-dropping length, so it is classified Opaque, which blocks the
+    /// endpoint (`c.10_10+2del` on NM_INTR.1) removes intronic bases the
+    /// combined CDS splice cannot place, so it is classified Opaque, which blocks the
     /// combined gate. The allele takes the conservative fallback: flag via the
     /// per-member OR and protein `p.?` — NOT a wrong in-frame delins. No panic.
     #[test]
@@ -16704,8 +17097,8 @@ mod tests {
 
     /// #1588 guard: widening the combined gate to net-frameshift alleles must NOT
     /// widen it past an `Opaque` member. `c.[4del;10_10+2del]` on NM_INTR.1 pairs
-    /// a plain −1 deletion with an exon-boundary member whose offset-dropping
-    /// length is untrustworthy, so the CDS-frame net is indeterminate and no
+    /// a plain −1 deletion with an exon-boundary member that removes intronic
+    /// bases the combined CDS splice cannot place, so the CDS-frame net is indeterminate and no
     /// combined CDS can be spliced. There is no honest `p.(…fs…)` to emit — the
     /// frame breaks somewhere the classifier cannot locate — so the whole-protein
     /// unknown `p.?` (#855) is still the right answer.

@@ -187,39 +187,27 @@ fn get_hgvs_g(ann: &HgvsAnnotation) -> Option<String> {
     }
 }
 
-/// The frameshift test [`determine_consequence`] applies to a coding indel.
+/// The frameshift test [`determine_consequence`] applies to a coding indel: a
+/// known, non-zero net length not divisible by 3.
 ///
-/// It is the crate-wide [`is_frameshift`](crate::hgvs::variant::is_frameshift) rule except for an exonic interval
-/// that runs from the 5' UTR into the CDS (`c.-1_1`). HGVS has no `c.0`, so
-/// that interval covers `end - start` bases, one fewer than the
-/// `end - start + 1` that `get_indel_length` reads off it (#2317). On a
-/// minus-strand transcript such an interval is what a replacement over the
-/// start codon renders now that ranges run 5' to 3' (`c.-1_1delinsAC`, a
-/// two-for-two replacement), so the missing base is taken off the span here.
+/// The length is the crate-wide [`get_indel_length`](crate::python_helpers::get_indel_length),
+/// which counts no `c.0` in an interval running from the 5' UTR into the CDS
+/// (#2317): `c.-1_1delGT` removes two bases, so it is a frameshift, and
+/// `c.-1_1delinsAC` replaces two with two, so it is not. On a minus-strand
+/// transcript such an interval is what a replacement over the start codon
+/// renders now that ranges run 5' to 3'.
+///
+/// Where that length is `None` because the span needs the transcript's
+/// structure (a CDS-to-3'UTR range such as `c.152_*2delCGTA`; an intronic
+/// endpoint never reaches this test) the classifier falls back to the pre-#2317 arithmetic
+/// [`get_indel_length_base_arithmetic`](crate::python_helpers::get_indel_length_base_arithmetic),
+/// so those rows keep the consequence they had. That fallback is not a
+/// correct count; giving those spans a consequence that does not depend on it
+/// is a separate change.
 fn annotate_is_frameshift(variant: &HgvsVariant) -> bool {
-    let Some(mut len) = crate::python_helpers::get_indel_length(variant) else {
-        return false;
-    };
-    if let HgvsVariant::Cds(v) = variant {
-        let location = &v.loc_edit.location;
-        let crosses_c0 = match (location.start.inner(), location.end.inner()) {
-            (Some(start), Some(end)) => {
-                let plain = |p: &CdsPos| p.offset.is_none() && !p.utr3 && p.special.is_none();
-                plain(start) && plain(end) && start.base < 0 && end.base > 0
-            }
-            _ => false,
-        };
-        if crosses_c0 {
-            // The span is subtracted by a deletion or delins and added by a
-            // duplication; an insertion's length does not read the span.
-            match v.loc_edit.edit.inner() {
-                Some(NaEdit::Deletion { .. }) | Some(NaEdit::Delins { .. }) => len += 1,
-                Some(NaEdit::Duplication { .. }) | Some(NaEdit::DupIns { .. }) => len -= 1,
-                _ => {}
-            }
-        }
-    }
-    len != 0 && len % 3 != 0
+    let len = crate::python_helpers::get_indel_length(variant)
+        .or_else(|| crate::python_helpers::get_indel_length_base_arithmetic(variant));
+    matches!(len, Some(len) if len != 0 && len % 3 != 0)
 }
 
 /// Determine the consequence from an HGVS annotation
@@ -332,10 +320,13 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
             // and was order-dependent and brittle — the same anti-pattern that
             // caused the protein-arm bug fixed in #228.
             //
-            // The length comes from `get_indel_length`, which returns `None`
-            // when the net length is non-deterministic (uncertain/ranged
-            // inserted length, named/reference insertion, N-padded deletion).
-            // In that case the flag is `false`, so the variant stays in
+            // `annotate_is_frameshift` reads the crate-wide length and falls
+            // back to the pre-#2317 span arithmetic only where that length
+            // needs the transcript structure; see its doc.
+            //
+            // The length is `None` when the net length is non-deterministic
+            // (uncertain/ranged inserted length, named/reference insertion,
+            // N-padded deletion). The flag is then `false`, so the variant stays in
             // its in-frame category rather than being asserted a frameshift —
             // the conservative choice, since we never claim a frameshift we
             // cannot prove.
@@ -377,7 +368,7 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
                 // A duplication is an insertion of the copied span; a
                 // non-standard dup-ins additionally inserts a sequence, so its
                 // net length is the duplicated span plus the inserted length.
-                // Both have deterministic net lengths in `get_indel_length`, so
+                // Both have deterministic net lengths when the span is known, so
                 // the frameshift branch is live for each (a non-3n net length
                 // yields `Frameshift`). Previously `dup` fell through to
                 // `Unknown`; classifying it here is a strict improvement.
@@ -1658,11 +1649,32 @@ mod tests {
         );
     }
 
+    /// The corrected `get_indel_length` gives `None` for a CDS→`*N` span, which
+    /// read as `false` would turn the frameshift rows here into
+    /// `inframe_deletion`. The classifier falls back to the pre-#2317 span
+    /// arithmetic there, so these match `origin/main` at `2d7797758`. The
+    /// same rows are pinned end to end in
+    /// `tests/it/issue_2317_annotate_vcf_consequence.rs`.
+    #[test]
+    fn test_coding_consequence_star_span_keeps_pre_2317_arithmetic() {
+        for (hgvs, expected) in [
+            ("NM_000088.3:c.152_*1delCGT", Consequence::InframeDeletion),
+            ("NM_000088.3:c.152_*2delCGTA", Consequence::Frameshift),
+            ("NM_000088.3:c.152_*3delCGTAC", Consequence::Frameshift),
+            (
+                "NM_000088.3:c.151_*3delCGTACG",
+                Consequence::InframeDeletion,
+            ),
+        ] {
+            assert_eq!(coding_consequence(hgvs), expected, "{hgvs}");
+        }
+    }
+
     #[test]
     fn test_coding_npadded_deletion_inframe() {
         // An N-padded deletion (`delN[k]`) reports only a count of unknown
-        // bases, so its net length is non-deterministic: `get_indel_length`
-        // returns `None` and `is_frameshift` is `false` regardless of the
+        // bases, so its net length is non-deterministic: `annotate_is_frameshift`
+        // sees no length and returns `false` regardless of the
         // count. It therefore classifies as `InframeDeletion` (its in-frame
         // category) rather than being asserted a frameshift, even when the
         // count is not a multiple of 3.
