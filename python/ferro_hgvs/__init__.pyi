@@ -176,6 +176,11 @@ def from_sequences_detailed(
 def parse_spdi(spdi_string: str) -> SpdiVariant:
     """Parse an SPDI variant string.
 
+    The deletion field may be the deleted bases or, when it is all digits, the
+    number of deleted bases (``NC_000001.11:100:2:``); see
+    ``SpdiVariant.deletion_length``. A deletion field mixing digits with
+    anything else, or a digit in the insertion field, is refused.
+
     Args:
         spdi_string: The SPDI variant description (e.g., "NC_000001.11:12344:A:G")
 
@@ -189,7 +194,15 @@ def parse_spdi(spdi_string: str) -> SpdiVariant:
     ...
 
 def hgvs_to_spdi(variant: HgvsVariant) -> SpdiVariant:
-    """Convert an HGVS variant to SPDI format.
+    """Convert an HGVS variant to SPDI format, without reference data.
+
+    A deletion or delins that does not spell its deleted bases converts to
+    SPDI's length form: ``NC_000001.11:g.101_102del`` becomes
+    ``NC_000001.11:100:2:``. A stated length that disagrees with the interval
+    (``g.101_103del5``) is refused. ``inv`` and ``dup`` without their bases
+    need the reference, as does such a deletion on a coding transcript's
+    ``r.`` axis, whose positions count from the CDS start; use
+    ``Normalizer.to_spdi``.
 
     Args:
         variant: An HgvsVariant object
@@ -812,9 +825,12 @@ class Normalizer:
     def to_spdi(self, variant: HgvsVariant) -> SpdiVariant:
         """Convert to SPDI, resolving edits that need the reference (#1159).
 
-        The module-level `hgvs_to_spdi` does no reference lookup and so fails on
-        `del`, `delins`, `inv` and `dup`; this uses the reference this Normalizer
-        holds and resolves them.
+        The module-level `hgvs_to_spdi` does no reference lookup: it writes a
+        `del` or `delins` that omits its bases in SPDI's length form
+        (`NC_000001.11:100:2:`, #2307) and fails on `inv` and `dup`, and on an
+        unspelled `r.` deletion on a coding transcript, whose position needs
+        the CDS start. This uses the reference this Normalizer holds, resolves
+        all of them and always writes the deleted bases.
 
         Preserves how the variant was written, so it is a transliteration and NOT
         an encoding-invariant key — use `canonical_spdi` for that. A multi-member
@@ -1050,14 +1066,34 @@ class Normalizer:
 class SpdiVariant:
     """SPDI (Sequence, Position, Deletion, Insertion) variant representation."""
 
-    def __init__(self, sequence: str, position: int, deletion: str, insertion: str) -> None:
+    def __init__(
+        self,
+        sequence: str,
+        position: int,
+        deletion: str,
+        insertion: str,
+        *,
+        deletion_length: int | None = None,
+    ) -> None:
         """Create a new SPDI variant.
 
         Args:
             sequence: Reference sequence identifier (e.g., "NC_000001.11")
             position: 0-based interbase position
-            deletion: Deleted sequence (can be empty for insertions)
+            deletion: Deleted sequence (can be empty for insertions). Must be
+                empty when ``deletion_length`` is given.
             insertion: Inserted sequence (can be empty for deletions)
+            deletion_length: The number of deleted bases, for SPDI's length
+                form (``NC_000001.11:100:2:``), which does not carry the bases.
+                A length of 0 equals the empty sequence-form deletion.
+
+        Raises:
+            ValueError: If both ``deletion`` and ``deletion_length`` are given,
+                or ``deletion`` or ``insertion`` contains a digit (write a
+                length with ``deletion_length``), so the value always prints as
+                text ``parse_spdi`` reads back to it.
+            OverflowError: If ``position`` or ``deletion_length`` is negative
+                or does not fit in 64 bits.
         """
         ...
 
@@ -1073,7 +1109,16 @@ class SpdiVariant:
 
     @property
     def deletion(self) -> str:
-        """Deleted sequence."""
+        """Deleted sequence. Empty for the length form; see ``deletion_length``."""
+        ...
+
+    @property
+    def deletion_length(self) -> int | None:
+        """The deletion written as a length (``NC_000001.11:100:2:``), or None."""
+        ...
+
+    def deleted_len(self) -> int:
+        """Number of reference bases replaced, whichever form the deletion is in."""
         ...
 
     @property
@@ -1110,11 +1155,20 @@ class SpdiVariant:
         ...
 
     def to_one_based_position(self) -> int:
-        """Convert 0-based SPDI position to 1-based HGVS position."""
+        """Convert 0-based SPDI position to 1-based HGVS position.
+
+        Raises:
+            OverflowError: If the position is 2**64 - 1, whose 1-based position
+                does not fit in 64 bits.
+        """
         ...
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to a dictionary representation."""
+        """Convert to a dictionary representation.
+
+        Keys: ``sequence``, ``position``, ``deletion``, ``deletion_length``
+        (None for the sequence form), ``insertion`` and ``variant_type``.
+        """
         ...
 
     def __str__(self) -> str: ...

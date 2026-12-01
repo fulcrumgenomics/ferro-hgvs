@@ -857,6 +857,11 @@ impl<P: ReferenceProvider> EquivalenceChecker<P> {
 
         let mut mapped = Vec::with_capacity(triples.len());
         for triple in triples {
+            // `edit_triples` refuses the length form (#2307); declined here too
+            // rather than read as the pure insertion its empty `deletion` mimics.
+            if triple.deletion_is_length() {
+                return None;
+            }
             let (start, deletion, insertion) = if triple.deletion.is_empty() {
                 // A pure insertion sits at interbase `position`, between
                 // transcript bases `position` and `position + 1` (1-based).
@@ -1198,7 +1203,8 @@ impl<P: ReferenceProvider> EquivalenceChecker<P> {
         let mut triples = Vec::with_capacity(members.len());
         for member in members {
             let spdi = hgvs_to_spdi(member, self.normalizer.provider())
-                .map_err(TripleDecline::from_conversion_error)?;
+                .map_err(TripleDecline::from_conversion_error)
+                .and_then(refuse_length_form)?;
             match &accession {
                 None => accession = Some(spdi.sequence.clone()),
                 Some(acc) if *acc != spdi.sequence => {
@@ -1845,6 +1851,34 @@ impl DeclineSite {
     }
 }
 
+/// Refuse a member triple in SPDI's length form (#2307), which says how many
+/// bases it deletes but not which.
+///
+/// Everything downstream of [`EquivalenceChecker::edit_triples`] reads the
+/// deleted bases off `deletion`, and a length-form triple's is empty, so it
+/// would read as a pure insertion. The provider-backed `hgvs_to_spdi` always
+/// writes the bases, so this does not fire today; it keeps a future change
+/// from handing the checker a triple that silently means "nothing deleted".
+///
+/// Classified through [`TripleDecline::from_conversion_error`] as
+/// [`ConversionError::MissingReferenceData`], which is what it is: the bases
+/// are absent because the reference did not supply them, so a better
+/// provisioned provider changes the answer and the result is
+/// [`TripleDecline::ReferenceUnavailable`], not a decided negative.
+fn refuse_length_form(spdi: SpdiVariant) -> Result<SpdiVariant, TripleDecline> {
+    if !spdi.deletion_is_length() {
+        return Ok(spdi);
+    }
+    Err(TripleDecline::from_conversion_error(
+        ConversionError::MissingReferenceData {
+            description: format!(
+                "the SPDI triple {spdi} gives the deletion as a length, without the deleted \
+                 bases the comparison applies"
+            ),
+        },
+    ))
+}
+
 impl TripleDecline {
     /// Classify a [`ConversionError`] raised while converting a member to SPDI.
     /// The two reference-availability errors are the only ones that must not be
@@ -1993,7 +2027,7 @@ where
     let (mut win_start, mut win_end) = (u64::MAX, u64::MIN);
     for t in all {
         win_start = win_start.min(t.position);
-        win_end = win_end.max(t.position + t.deletion.len() as u64);
+        win_end = win_end.max(t.position + t.deleted_len());
     }
     if win_start > win_end {
         return SequenceVerdict::Declined;
@@ -2249,6 +2283,27 @@ mod tests {
 
     fn checker() -> EquivalenceChecker<MockProvider> {
         EquivalenceChecker::new(MockProvider::with_test_data())
+    }
+
+    /// A length-form triple (#2307) carries no deleted bases, so
+    /// `edit_triples` refuses it as want of reference data rather than reading
+    /// its empty `deletion` as a pure insertion. Unreachable through
+    /// `hgvs_to_spdi` today, so the guard is pinned directly.
+    #[test]
+    fn edit_triples_refuses_a_length_form_triple_as_reference_unavailable() {
+        let length = SpdiVariant::with_deletion_length("NC_000001.11", 99, 3, "T");
+        let decline = refuse_length_form(length).expect_err("the length form must decline");
+        assert!(
+            matches!(
+                &decline,
+                TripleDecline::ReferenceUnavailable(DeclineSite::MemberConversion {
+                    error: ConversionError::MissingReferenceData { .. }
+                })
+            ),
+            "{decline:?}"
+        );
+        let bases = SpdiVariant::delins("NC_000001.11", 99, "ACG", "T");
+        assert_eq!(refuse_length_form(bases.clone()), Ok(bases));
     }
 
     #[test]

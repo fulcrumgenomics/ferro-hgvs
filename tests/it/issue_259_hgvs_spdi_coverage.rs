@@ -8,6 +8,10 @@
 //!    the reverse leg and round-trip verbatim (see syntactic section).
 //! 3. Provider-required / unsupported: returns a typed error.
 //!
+//! A deletion or delins that does not spell its deleted bases is in section
+//! 1, not 3: it converts to SPDI's length form (`NC_000001.11:99:3:`) and
+//! back to the same bare `del` / `delins` (#2307). It used to decline.
+//!
 //! Out of scope: length-mismatch input (`g.100_110delAAAATTTGCC` with
 //! 10-base seq across 11 positions) — the parser silently accepts it and
 //! the SPDI conversion clips to the seq length. Tracked separately.
@@ -123,6 +127,39 @@ mod semantic_round_trip {
 }
 
 // =============================================================================
+// SECTION 1b — Syntactic round-trip through SPDI's length form (#2307)
+// =============================================================================
+
+mod length_form_round_trip {
+    use super::*;
+
+    #[test]
+    fn range_del_without_seq_round_trips() {
+        assert_syntactic_round_trip("NC_000001.11:g.100_102del");
+    }
+
+    #[test]
+    fn single_base_del_without_seq_round_trips() {
+        assert_syntactic_round_trip("NC_000001.11:g.100del");
+    }
+
+    #[test]
+    fn delins_without_del_seq_round_trips() {
+        assert_syntactic_round_trip("NC_000001.11:g.100_102delinsTTCC");
+    }
+
+    #[test]
+    fn mt_del_without_seq_round_trips() {
+        assert_syntactic_round_trip("NC_012920.1:m.100_102del");
+    }
+
+    // The intermediate triple itself (the length form, not a sequence form
+    // with invented bases) and the direct SPDI -> HGVS leg are pinned once, by
+    // `test_hgvs_to_spdi_deletion_without_seq`, `test_hgvs_to_spdi_delins_without_ref`
+    // and `test_spdi_to_hgvs_length_form` in `src/spdi/convert.rs`.
+}
+
+// =============================================================================
 // SECTION 3 — Provider-required (errors with MissingReferenceData)
 // =============================================================================
 
@@ -132,14 +169,6 @@ mod provider_required {
     fn try_to_spdi(s: &str) -> Result<(), ConversionError> {
         let hgvs = parse_hgvs(s).unwrap();
         hgvs_to_spdi_simple(&hgvs).map(|_| ())
-    }
-
-    #[test]
-    fn del_without_seq_requires_provider() {
-        assert!(matches!(
-            try_to_spdi("NC_000001.11:g.100_102del"),
-            Err(ConversionError::MissingReferenceData { .. })
-        ));
     }
 
     #[test]
@@ -159,27 +188,22 @@ mod provider_required {
     }
 
     #[test]
-    fn delins_without_del_seq_requires_provider() {
-        assert!(matches!(
-            try_to_spdi("NC_000001.11:g.100_102delinsTTCC"),
-            Err(ConversionError::MissingReferenceData { .. })
-        ));
-    }
-
-    #[test]
-    fn single_base_del_without_seq_requires_provider() {
-        assert!(matches!(
-            try_to_spdi("NC_000001.11:g.100del"),
-            Err(ConversionError::MissingReferenceData { .. })
-        ));
-    }
-
-    #[test]
     fn cds_variant_requires_provider() {
         assert!(matches!(
             try_to_spdi("NM_000088.3:c.100A>G"),
             Err(ConversionError::ProviderRequired { .. })
         ));
+    }
+
+    /// A coding `r.N` counts from the CDS start, so the length form cannot be
+    /// placed without one; a non-coding `r.N` can.
+    #[test]
+    fn coding_rna_del_without_seq_requires_provider() {
+        assert!(matches!(
+            try_to_spdi("NM_000088.3:r.100_102del"),
+            Err(ConversionError::MissingReferenceData { .. })
+        ));
+        assert!(try_to_spdi("NR_046018.2:r.5_7del").is_ok());
     }
 
     #[test]

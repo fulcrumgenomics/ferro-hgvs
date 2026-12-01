@@ -386,7 +386,13 @@ pub fn assert_padded_preserving(core: &str, input: &str) -> String {
         };
         let mut triples = Vec::new();
         for member in &members {
-            triples.push(hgvs_to_spdi(member, &provider).ok()?);
+            let triple = hgvs_to_spdi(member, &provider).ok()?;
+            // Applied by reading `deletion`'s bases, which SPDI's length form
+            // (#2307) does not carry.
+            if triple.deletion_is_length() {
+                return None;
+            }
+            triples.push(triple);
         }
         // 3'-to-5', and at a tied position the *longer* deletion first. A
         // deletion and an insertion can both touch one interbase (`262_263insA`

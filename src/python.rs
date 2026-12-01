@@ -2074,10 +2074,14 @@ impl PyNormalizer {
 
     /// Convert a variant to SPDI, resolving edits that need the reference (#1159).
     ///
-    /// The module-level `hgvs_to_spdi` does no reference lookup, so it fails on
-    /// every edit whose bases only the reference knows — `del`, `delins`, `inv`,
-    /// `dup` all raise `ProjectionError`. This uses the reference this Normalizer
-    /// already holds and resolves them.
+    /// The module-level `hgvs_to_spdi` does no reference lookup. It converts a
+    /// `del` or `delins` that omits its bases to SPDI's length form
+    /// (`NC_000001.11:100:2:`, the count without the bases, #2307), and raises
+    /// `ProjectionError` on `inv` and `dup`, whose triples need the bases
+    /// themselves, and on an unspelled `r.` deletion on a coding transcript,
+    /// whose position needs the CDS start. This uses the reference this
+    /// Normalizer already holds, resolves all of them and always writes the
+    /// deleted bases.
     ///
     /// This preserves how the variant was written, so it is a transliteration and
     /// **not** an encoding-invariant key: a spanning `delins` and its decomposed
@@ -3310,16 +3314,21 @@ impl PyVariantProjector {
 // SPDI Module
 // ============================================================================
 
-/// Parse an SPDI variant string
+/// Parse an SPDI variant string.
+///
+/// The deletion field may be the deleted bases or, when it is all digits, the
+/// number of deleted bases (`NC_000001.11:100:2:`); see
+/// `SpdiVariant.deletion_length`. A deletion field mixing digits with anything
+/// else, or a digit in the insertion field, is refused.
 ///
 /// Args:
 ///     spdi_string: The SPDI variant description to parse (e.g., "NC_000001.11:12344:A:G")
 ///
 /// Returns:
-///     A PySpdiVariant object representing the parsed variant
+///     A SpdiVariant object representing the parsed variant
 ///
 /// Raises:
-///     ValueError: If the SPDI string cannot be parsed
+///     ParseError: If the SPDI string cannot be parsed (a subclass of ValueError).
 #[pyfunction]
 fn parse_spdi(spdi_string: &str) -> PyResult<PySpdiVariant> {
     match rust_parse_spdi(spdi_string) {
@@ -3335,16 +3344,24 @@ fn parse_spdi(spdi_string: &str) -> PyResult<PySpdiVariant> {
     }
 }
 
-/// Convert an HGVS variant to SPDI format (simple conversion without reference lookup)
+/// Convert an HGVS variant to SPDI format, without reference data.
+///
+/// A deletion or delins that does not spell its deleted bases converts to
+/// SPDI's length form: `NC_000001.11:g.101_102del` becomes
+/// `NC_000001.11:100:2:`. A stated length that disagrees with the interval
+/// (`g.101_103del5`) is refused. `inv` and `dup` without their bases need the
+/// reference, as does such a deletion on a coding transcript's `r.` axis,
+/// whose positions count from the CDS start; use `Normalizer.to_spdi`.
 ///
 /// Args:
 ///     variant: An HgvsVariant object
 ///
 /// Returns:
-///     A PySpdiVariant object
+///     A SpdiVariant object
 ///
 /// Raises:
-///     ValueError: If the conversion fails
+///     ProjectionError: If the conversion fails (a subclass of ValueError and
+///         RuntimeError).
 #[pyfunction]
 fn hgvs_to_spdi(variant: &PyHgvsVariant) -> PyResult<PySpdiVariant> {
     match hgvs_to_spdi_simple(&variant.inner) {
@@ -3397,13 +3414,47 @@ impl PySpdiVariant {
     /// Args:
     ///     sequence: Reference sequence identifier (e.g., "NC_000001.11")
     ///     position: 0-based interbase position
-    ///     deletion: Deleted sequence (can be empty for insertions)
+    ///     deletion: Deleted sequence (can be empty for insertions). Must be
+    ///         empty when `deletion_length` is given.
     ///     insertion: Inserted sequence (can be empty for deletions)
+    ///     deletion_length: The number of deleted bases, for SPDI's length form
+    ///         (`NC_000001.11:100:2:`), which does not carry the bases. A length
+    ///         of 0 equals the empty sequence-form deletion.
+    ///
+    /// Raises:
+    ///     ValueError: If both `deletion` and `deletion_length` are given, or
+    ///         `deletion` or `insertion` contains a digit (write a length with
+    ///         `deletion_length`), so the value always prints as text
+    ///         `parse_spdi` reads back to it.
+    ///     OverflowError: If `position` or `deletion_length` is negative or
+    ///         does not fit in 64 bits.
     #[new]
-    fn new(sequence: &str, position: u64, deletion: &str, insertion: &str) -> Self {
-        Self {
-            inner: SpdiVariant::new(sequence, position, deletion, insertion),
-        }
+    #[pyo3(signature = (sequence, position, deletion, insertion, *, deletion_length = None))]
+    fn new(
+        sequence: &str,
+        position: u64,
+        deletion: &str,
+        insertion: &str,
+        deletion_length: Option<u64>,
+    ) -> PyResult<Self> {
+        // The parser's own rule, so `parse_spdi(str(v)) == v` for every value
+        // built here: an all-digit `deletion` would print as a length, and any
+        // other digit does not parse at all.
+        crate::spdi::check_base_fields(deletion, insertion)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        let inner = match deletion_length {
+            None => SpdiVariant::new(sequence, position, deletion, insertion),
+            Some(_) if !deletion.is_empty() => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "SpdiVariant takes the deleted bases or `deletion_length`, not both; \
+                     pass deletion=\"\" with deletion_length",
+                ));
+            }
+            Some(length) => {
+                SpdiVariant::with_deletion_length(sequence, position, length, insertion)
+            }
+        };
+        Ok(Self { inner })
     }
 
     /// Get the string representation of the variant
@@ -3440,10 +3491,24 @@ impl PySpdiVariant {
         self.inner.position
     }
 
-    /// Deleted sequence
+    /// Deleted sequence. Empty for the length form, which does not carry the
+    /// bases; see `deletion_length`.
     #[getter]
     fn deletion(&self) -> &str {
         &self.inner.deletion
+    }
+
+    /// The deletion written as a length (`NC_000001.11:100:2:`), or None for
+    /// the sequence form.
+    #[getter]
+    fn deletion_length(&self) -> Option<u64> {
+        self.inner.deletion_length
+    }
+
+    /// The number of reference bases this variant replaces, whichever form
+    /// the deletion is written in.
+    fn deleted_len(&self) -> u64 {
+        self.inner.deleted_len()
     }
 
     /// Inserted sequence
@@ -3488,16 +3553,28 @@ impl PySpdiVariant {
     }
 
     /// Convert 0-based SPDI position to 1-based HGVS position
-    fn to_one_based_position(&self) -> u64 {
-        self.inner.to_one_based_position()
+    ///
+    /// Raises:
+    ///     OverflowError: If the position is 2**64 - 1, whose 1-based position
+    ///         does not fit in 64 bits.
+    fn to_one_based_position(&self) -> PyResult<u64> {
+        self.inner.position.checked_add(1).ok_or_else(|| {
+            pyo3::exceptions::PyOverflowError::new_err(
+                "SPDI position 2**64 - 1 has no 1-based position in 64 bits",
+            )
+        })
     }
 
-    /// Convert to a dictionary representation
+    /// Convert to a dictionary representation.
+    ///
+    /// Keys: `sequence`, `position`, `deletion`, `deletion_length` (None for
+    /// the sequence form), `insertion` and `variant_type`.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
         dict.set_item("sequence", &self.inner.sequence)?;
         dict.set_item("position", self.inner.position)?;
         dict.set_item("deletion", &self.inner.deletion)?;
+        dict.set_item("deletion_length", self.inner.deletion_length)?;
         dict.set_item("insertion", &self.inner.insertion)?;
         dict.set_item("variant_type", self.inner.variant_type())?;
         Ok(dict)

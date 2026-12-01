@@ -1,9 +1,12 @@
 """Tests for reference-aware SPDI and apply-to-reference (#1159).
 
 #1159 reports that there is no way to get an encoding-invariant variant key from
-Python. The module-level ``hgvs_to_spdi`` does no reference lookup, so it fails on
+Python. The module-level ``hgvs_to_spdi`` does no reference lookup, so it failed on
 every edit whose bases only the reference knows — ``del``, ``delins``, ``inv``,
-``dup``. And the two fallbacks are unavailable: normalized HGVS strings are not
+``dup``. Since #2307 a ``del`` or ``delins`` converts to SPDI's length form, the
+count of deleted bases without the bases, so only ``inv`` and ``dup`` still fail.
+The length form is a transliteration with no bases, so it is no key either. And
+the two fallbacks are unavailable: normalized HGVS strings are not
 encoding-invariant for complex indels (#1157), and ``EquivalenceChecker`` was
 affected too (#1158).
 
@@ -49,7 +52,8 @@ def normalizer():
     return ferro_hgvs.Normalizer(reference_json=str(path))
 
 
-# The four edit types #1159 names as failing without a reference.
+# The four edit types #1159 names as failing without a reference. Since #2307 only
+# the inv and dup still fail there; the del and delins take the length form.
 NEEDS_REFERENCE = [
     "TEMPLATE:n.3_7delinsGGCTA",
     "TEMPLATE:n.3_5del",
@@ -58,13 +62,47 @@ NEEDS_REFERENCE = [
 ]
 
 
-@pytest.mark.parametrize("descriptor", NEEDS_REFERENCE)
+@pytest.mark.parametrize("descriptor", ["TEMPLATE:n.3_5inv", "TEMPLATE:n.3dup"])
 def test_the_module_level_conversion_still_declines(descriptor):
     """The behaviour #1159 reports, pinned so the new methods are measured against
-    a real gap rather than a supposed one."""
+    a real gap rather than a supposed one. A deletion and a delins no longer
+    decline (#2307); see the test below."""
     with pytest.raises(ferro_hgvs.ProjectionError) as excinfo:
         ferro_hgvs.hgvs_to_spdi(ferro_hgvs.parse(descriptor))
     assert "reference" in str(excinfo.value).lower()
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "expected"),
+    [
+        ("TEMPLATE:n.3_7delinsGGCTA", "TEMPLATE:2:5:GGCTA"),
+        ("TEMPLATE:n.3_5del", "TEMPLATE:2:3:"),
+    ],
+)
+def test_the_module_level_conversion_writes_the_length_form(descriptor, expected):
+    """Without a reference, a deletion or delins converts to SPDI's length form
+    (#2307): the span is known even though the deleted bases are not. The
+    reference-aware conversion below still fills in the bases."""
+    spdi = ferro_hgvs.hgvs_to_spdi(ferro_hgvs.parse(descriptor))
+    assert str(spdi) == expected
+    assert spdi.deletion == ""
+
+
+@pytest.mark.parametrize("descriptor", ["TEMPLATE:n.3_5del5", "TEMPLATE:n.3_5del5insT"])
+def test_a_contradicting_stated_length_is_refused_on_both_paths(normalizer, descriptor):
+    """A stated length that disagrees with the interval is refused with or without
+    a reference (#2314); the reference-aware path used to drop it silently."""
+    variant = ferro_hgvs.parse(descriptor)
+    with pytest.raises(ferro_hgvs.ProjectionError, match="disagrees"):
+        ferro_hgvs.hgvs_to_spdi(variant)
+    with pytest.raises(ferro_hgvs.ProjectionError, match="disagrees"):
+        normalizer.to_spdi(variant)
+
+
+def test_an_agreeing_stated_length_converts_on_both_paths(normalizer):
+    variant = ferro_hgvs.parse("TEMPLATE:n.3_5del3")
+    assert str(ferro_hgvs.hgvs_to_spdi(variant)) == "TEMPLATE:2:3:"
+    assert str(normalizer.to_spdi(variant)) == "TEMPLATE:2:ATT:"
 
 
 @pytest.mark.parametrize("descriptor", NEEDS_REFERENCE)

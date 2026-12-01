@@ -3547,8 +3547,10 @@ impl<P: ReferenceProvider> Normalizer<P> {
     ///
     /// Unlike [`crate::spdi::hgvs_to_spdi_simple`], which is what the Python
     /// `hgvs_to_spdi` used to be limited to, this resolves the edits that need the
-    /// reference to know their bases — `del`, `delins`, `inv`, `dup` — instead of
-    /// failing on them (#1159).
+    /// reference to know their bases — `del`, `delins`, `inv`, `dup` (#1159). The
+    /// simple path fails on `inv` and `dup`, and writes a `del` or `delins` that
+    /// omits its bases in SPDI's length form, the count without the bases
+    /// (#2307); this always writes the deleted bases.
     ///
     /// This preserves the input's partitioning, so it is **not** an
     /// encoding-invariant key; a cis allele is not one triple at all and is

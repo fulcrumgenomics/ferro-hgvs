@@ -563,23 +563,17 @@ fn test_singleton_cis_allele_preserves_wrapper() {
 }
 
 #[test]
-fn test_merged_delins_spdi_needs_reference() {
-    // Documents that hgvs_to_spdi_simple cannot encode a merged delins
-    // without reference data: the merged form drops per-base ref info from
-    // the input subs, and SPDI requires the deleted bases. Pre-merge this
-    // call would have failed with UnsupportedVariantType (Allele); post-merge
-    // it fails with MissingReferenceData (Delins). The capability hasn't
-    // changed — just the failure mode.
+fn test_merged_delins_spdi_uses_the_length_form() {
+    // The merged form drops per-base ref info from the input subs, so
+    // hgvs_to_spdi_simple has no deleted bases to write. It used to fail with
+    // MissingReferenceData; it now writes SPDI's length form, which needs only
+    // the span (#2307). The reference bases are still not recovered.
     let normalizer = Normalizer::new(MockProvider::new());
     let parsed = parse_hgvs("NC_000001.11:g.[1000G>A;1001A>C]").expect("parse failed");
     let normalized = normalizer.normalize(&parsed).expect("normalize failed");
-    let err = hgvs_to_spdi_simple(&normalized).expect_err("delins requires ref data");
-    let msg = format!("{:?}", err);
-    assert!(
-        msg.contains("MissingReferenceData") || msg.contains("reference"),
-        "expected ref-data failure, got {}",
-        msg
-    );
+    let spdi = hgvs_to_spdi_simple(&normalized).expect("the length form needs no bases");
+    assert_eq!(spdi.to_string(), "NC_000001.11:999:2:AC");
+    assert_eq!(spdi.deletion, "", "the reference bases are not recovered");
 }
 
 #[test]

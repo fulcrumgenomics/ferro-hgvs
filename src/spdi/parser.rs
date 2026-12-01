@@ -35,6 +35,19 @@ pub enum SpdiParseError {
         /// The position value that was too large.
         value: String,
     },
+    /// The deletion field is neither a sequence nor a non-negative integer
+    /// length: it mixes digits with other characters (`2A`), or is a length
+    /// too large for a `u64`.
+    InvalidDeletion {
+        /// The deletion field as written.
+        value: String,
+    },
+    /// The insertion field contains a digit. Unlike the deletion field, SPDI
+    /// has no length form for the insertion: it is always the inserted bases.
+    InvalidInsertion {
+        /// The insertion field as written.
+        value: String,
+    },
 }
 
 impl fmt::Display for SpdiParseError {
@@ -74,6 +87,22 @@ impl fmt::Display for SpdiParseError {
                     value
                 )
             }
+            SpdiParseError::InvalidDeletion { value } => {
+                write!(
+                    f,
+                    "invalid SPDI format: deletion '{}' is neither a sequence nor a \
+                     non-negative integer length",
+                    value
+                )
+            }
+            SpdiParseError::InvalidInsertion { value } => {
+                write!(
+                    f,
+                    "invalid SPDI format: insertion '{}' contains a digit; the insertion \
+                     field is always a sequence",
+                    value
+                )
+            }
         }
     }
 }
@@ -83,6 +112,13 @@ impl std::error::Error for SpdiParseError {}
 /// Parse an SPDI format string.
 ///
 /// The SPDI format is: `sequence:position:deletion:insertion`
+///
+/// The deletion field is either the deleted bases or, when it is made up only
+/// of ASCII digits, the number of deleted bases (the SPDI paper's primary
+/// definition of the field; Holmes et al. 2020, §2.1). The two readings cannot
+/// collide, since no nucleotide or IUPAC code is a digit. A field mixing digits
+/// with anything else (`2A`) is refused rather than read as a sequence, and so
+/// is a digit anywhere in the insertion field, which has no length form.
 ///
 /// # Arguments
 ///
@@ -110,6 +146,11 @@ impl std::error::Error for SpdiParseError {}
 /// // Insertion
 /// let spdi = parse_spdi("NC_000001.11:100::ATG").unwrap();
 /// assert!(spdi.is_insertion());
+///
+/// // Deletion written as a length
+/// let spdi = parse_spdi("NC_000001.11:100:2:").unwrap();
+/// assert_eq!(spdi.deletion_length, Some(2));
+/// assert!(spdi.is_deletion());
 /// ```
 pub fn parse_spdi(input: &str) -> Result<SpdiVariant, SpdiParseError> {
     let input = input.trim();
@@ -158,12 +199,52 @@ pub fn parse_spdi(input: &str) -> Result<SpdiVariant, SpdiParseError> {
             value: position_str.to_string(),
         })?;
 
-    Ok(SpdiVariant {
-        sequence: sequence.to_string(),
-        position,
-        deletion: deletion.to_string(),
-        insertion: insertion.to_string(),
-    })
+    if has_digit(insertion) {
+        return Err(SpdiParseError::InvalidInsertion {
+            value: insertion.to_string(),
+        });
+    }
+
+    // Before #2307 the field was stored verbatim, so `100:2:` read as a
+    // deletion of the one "base" `2` and `100:2:TT` converted to a one-base
+    // `g.101delinsTT`. An all-digit field is the length form; a field with a
+    // digit in it is neither form.
+    if !deletion.is_empty() && deletion.bytes().all(|b| b.is_ascii_digit()) {
+        let length: u64 = deletion
+            .parse()
+            .map_err(|_| SpdiParseError::InvalidDeletion {
+                value: deletion.to_string(),
+            })?;
+        return Ok(SpdiVariant::with_deletion_length(
+            sequence, position, length, insertion,
+        ));
+    }
+    check_base_fields(deletion, insertion)?;
+
+    Ok(SpdiVariant::new(sequence, position, deletion, insertion))
+}
+
+fn has_digit(field: &str) -> bool {
+    field.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// The check [`parse_spdi`] applies to a sequence-form triple's two base
+/// fields: neither may hold an ASCII digit, since an all-digit deletion field
+/// reads as a length and any other digit is refused. Shared with
+/// `Deserialize` and the Python constructor so a value they build always
+/// `Display`s as text that parses back to it.
+pub(crate) fn check_base_fields(deletion: &str, insertion: &str) -> Result<(), SpdiParseError> {
+    if has_digit(deletion) {
+        return Err(SpdiParseError::InvalidDeletion {
+            value: deletion.to_string(),
+        });
+    }
+    if has_digit(insertion) {
+        return Err(SpdiParseError::InvalidInsertion {
+            value: insertion.to_string(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -341,5 +422,124 @@ mod tests {
         let input = "NC_000001.11:100::ATG";
         let spdi = parse_spdi(input).unwrap();
         assert_eq!(spdi.to_string(), input);
+    }
+
+    // Length form (#2307)
+
+    /// The SPDI paper's primary definition of the third field, and NCBI's own
+    /// example `Seq1:4:1:`.
+    #[test]
+    fn test_parse_deletion_length() {
+        let spdi = parse_spdi("NC_000001.11:100:2:").unwrap();
+        assert_eq!(spdi.position, 100);
+        assert_eq!(spdi.deletion_length, Some(2));
+        assert_eq!(spdi.deletion, "", "the length form carries no bases");
+        assert_eq!(spdi.deleted_len(), 2);
+        assert!(spdi.is_deletion());
+        assert_eq!(spdi.variant_type(), "deletion");
+
+        let ncbi = parse_spdi("Seq1:4:1:").unwrap();
+        assert_eq!(ncbi.deletion_length, Some(1));
+        assert!(ncbi.is_deletion());
+    }
+
+    #[test]
+    fn test_parse_delins_length() {
+        let spdi = parse_spdi("NC_000001.11:100:2:TTC").unwrap();
+        assert_eq!(spdi.deletion_length, Some(2));
+        assert_eq!(spdi.insertion, "TTC");
+        assert!(spdi.is_delins());
+        // Same length on both sides is still a delins: without the deleted bases
+        // it cannot be shown to be a substitution.
+        let same = parse_spdi("NC_000001.11:100:1:T").unwrap();
+        assert!(same.is_delins());
+        assert!(!same.is_substitution());
+        assert!(!same.is_identity());
+    }
+
+    /// A zero length deletes nothing, so with an insertion it is a pure
+    /// insertion and without one a zero-width no-op.
+    #[test]
+    fn test_parse_zero_length() {
+        let ins = parse_spdi("NC_000001.11:100:0:ATG").unwrap();
+        assert_eq!(ins.deletion_length, Some(0));
+        assert!(ins.is_insertion());
+        assert_eq!(ins.variant_type(), "insertion");
+
+        let empty = parse_spdi("NC_000001.11:100:0:").unwrap();
+        assert!(empty.is_identity());
+    }
+
+    /// A digit cannot be a base, so a field mixing the two is neither form —
+    /// before #2307 `2A` was stored as a two-character "sequence".
+    #[test]
+    fn test_parse_mixed_deletion_field_is_refused() {
+        for field in ["2A", "A2", "1A2", "-2", "+2", "2.5"] {
+            let input = format!("NC_000001.11:100:{field}:");
+            assert_eq!(
+                parse_spdi(&input),
+                Err(SpdiParseError::InvalidDeletion {
+                    value: field.to_string()
+                }),
+                "`{input}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_overflowing_deletion_length_is_refused() {
+        let result = parse_spdi("NC_000001.11:100:99999999999999999999:");
+        assert!(matches!(
+            result,
+            Err(SpdiParseError::InvalidDeletion { .. })
+        ));
+    }
+
+    /// The insertion field has no length form, so a digit there is an error
+    /// rather than a one-character "sequence".
+    #[test]
+    fn test_parse_numeric_insertion_is_refused() {
+        for field in ["2", "A2"] {
+            let input = format!("NC_000001.11:100::{field}");
+            assert_eq!(
+                parse_spdi(&input),
+                Err(SpdiParseError::InvalidInsertion {
+                    value: field.to_string()
+                }),
+                "`{input}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_roundtrip_length_form() {
+        for input in [
+            "NC_000001.11:100:2:",
+            "NC_000001.11:100:2:TTC",
+            "NC_000001.11:100:0:ATG",
+            "NC_000001.11:100:0:",
+        ] {
+            let spdi = parse_spdi(input).unwrap();
+            assert_eq!(spdi.to_string(), input);
+            assert_eq!(parse_spdi(&spdi.to_string()).unwrap(), spdi);
+        }
+    }
+
+    /// Leading zeros are accepted and the length is formatted canonically, so
+    /// this one spelling does not round-trip byte-for-byte.
+    #[test]
+    fn test_leading_zero_length_formats_canonically() {
+        let spdi = parse_spdi("NC_000001.11:100:02:").unwrap();
+        assert_eq!(spdi.deletion_length, Some(2));
+        assert_eq!(spdi.to_string(), "NC_000001.11:100:2:");
+    }
+
+    #[test]
+    fn test_length_error_display() {
+        let err = SpdiParseError::InvalidDeletion {
+            value: "2A".to_string(),
+        };
+        assert!(err.to_string().contains("'2A'"));
+        assert!(err.to_string().contains("length"));
     }
 }

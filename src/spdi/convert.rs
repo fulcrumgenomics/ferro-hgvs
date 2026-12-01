@@ -16,20 +16,26 @@
 //! | HGVS | SPDI | Provider |
 //! |------|------|----------|
 //! | Substitution `g.12345A>G` | `seq:12344:A:G` | not required |
-//! | Deletion `g.100_102del` | `seq:99:ATG:` | required (short form) |
+//! | Deletion `g.100_102del` | `seq:99:ATG:` | used when given (short form) |
+//! | Deletion `g.100_102del` | `seq:99:3:` (length form) | not given (short form) |
 //! | Deletion `g.100_102delATG` | `seq:99:ATG:` | not required (explicit form) |
 //! | Insertion `g.100_101insATG` | `seq:100::ATG` | not required |
-//! | Delins `g.100_102delinsATG` | `seq:99:ATG:ATG` | required |
+//! | Delins `g.100_102delinsATG` | `seq:99:ATG:ATG` | used when given |
+//! | Delins `g.100_102delinsATG` | `seq:99:3:ATG` (length form) | not given |
 //! | Duplication `g.100_102dup` | `seq:102::ATG` | required (short form) |
 //! | Duplication `g.100_102dupATG` | `seq:102::ATG` | not required (explicit form) |
 //! | Inversion `g.100_102inv` | `seq:99:ATG:CAT` | required (short form) |
 //! | Inversion `g.100_102invATG` | `seq:99:ATG:CAT` | not required (explicit form) |
 //! | Repeat `g.100_105AT[5]` | `seq:99:ATATAT:ATATATATAT` | required |
 //!
-//! Short-form deletions, delins, duplications, inversions, and repeats use
-//! [`hgvs_to_spdi`] with a [`ReferenceProvider`] to fetch reference bases for
-//! SPDI's mandatory `del` (or, for duplication, `ins`) field. Explicit forms
-//! do not consult the provider.
+//! Short-form duplications, inversions, and repeats need [`hgvs_to_spdi`] with
+//! a [`ReferenceProvider`] to fetch the reference bases their triple carries
+//! (for a duplication, in the `ins` field). A short-form deletion or delins
+//! uses the provider the same way when one is given, to write the deleted
+//! bases; without one it converts to SPDI's length form, which writes their
+//! count instead (#2307). Explicit forms do not consult the provider. A stated
+//! deletion length (`g.100_102del3`) must agree with the interval on every
+//! path, or the conversion is refused (#2314).
 //!
 //! SPDI has no native `inv` or repeat shape; both convert to `delins`. The
 //! inverse direction ([`spdi_to_hgvs`]) is therefore lossy for these edits —
@@ -61,7 +67,9 @@
 //! `n.`/`r.` positions by consulting a [`ReferenceProvider`] for transcript
 //! metadata, and uses the same provider to fetch reference bases for
 //! short-form `Deletion` / `Duplication` / `Delins` edits across all
-//! coordinate systems. Intronic `n.`/`r.` positions remain unsupported
+//! coordinate systems (without it, a short-form `Deletion` / `Delins` takes
+//! the length form instead, except on a coding transcript's `r.` axis, where
+//! it declines). Intronic `n.`/`r.` positions remain unsupported
 //! (SPDI has no offset notation; genomic projection is future work). Per
 //! the [SPDI spec], the SPDI accession matches the HGVS accession (NCBI
 //! Variation Services emits SPDI on transcript accessions the same way).
@@ -794,13 +802,24 @@ fn reject_unresolvable_genomic_position(
 /// | `m.` (mito) | yes | mito accession is genomic; same as `g.`; wraparound rejected |
 /// | `o.` (circular) | yes | same path as `g.`/`m.`; wraparound rejected |
 /// | `n.` (non-coding tx) | exonic, positive base | SPDI sits on the transcript accession |
-/// | `r.` (RNA) | exonic, positive base | `u`/`U` rewritten to `T`; SPDI uses DNA alphabet |
+/// | `r.` (RNA) | exonic, positive base | `u`/`U` rewritten to `T`; SPDI uses DNA alphabet; an unspelled deletion or delins on a coding accession declines (its `r.N` counts from the CDS start) |
 /// | `c.` (CDS) | NO — needs CDS start | use [`hgvs_to_spdi`] |
 /// | `p.` (protein) | NO | not representable in SPDI |
 ///
-/// For `c.`, UTR-style `n.`/`r.`, or deletion/dup variants without an
-/// explicit deleted sequence, use [`hgvs_to_spdi`] which consults a
-/// [`ReferenceProvider`]. Intronic `n.`/`r.` positions are not supported
+/// A deletion or delins that does not spell its deleted bases
+/// (`g.101_102del`, `g.101_102delinsTT`) converts to SPDI's **length form**,
+/// which writes the number of deleted bases in the third field
+/// (`NC_000001.11:100:2:`, `NC_000001.11:100:2:TT`) — the SPDI paper's primary
+/// definition of that field (Holmes et al. 2020, §2.1). See
+/// [`SpdiVariant::deletion_length`]. [`hgvs_to_spdi`] fills in the bases
+/// instead, so its output is unchanged. On a coding transcript's `r.` axis
+/// such a deletion declines instead, since `r.N` there counts from the CDS
+/// start and this path cannot place it.
+///
+/// For `c.`, UTR-style `n.`/`r.`, or dup / inversion / identity variants
+/// without explicit bases, use [`hgvs_to_spdi`] which consults a
+/// [`ReferenceProvider`]: those triples need the bases themselves, not just
+/// their count. Intronic `n.`/`r.` positions are not supported
 /// by either entry point — SPDI has no offset notation, and genomic
 /// projection is future work; both functions return
 /// [`ConversionError::MissingReferenceData`]. A `g.`/`m.`/`o.` position
@@ -847,7 +866,14 @@ fn reject_unresolvable_genomic_position(
 /// let hgvs = parse_hgvs("NR_046018.2:n.5C>G").unwrap();
 /// let spdi = hgvs_to_spdi_simple(&hgvs).unwrap();
 /// assert_eq!(spdi.to_string(), "NR_046018.2:4:C:G");
+///
+/// // A deletion without its bases: SPDI's length form
+/// let hgvs = parse_hgvs("NC_000001.11:g.101_102del").unwrap();
+/// let spdi = hgvs_to_spdi_simple(&hgvs).unwrap();
+/// assert_eq!(spdi.to_string(), "NC_000001.11:100:2:");
 /// ```
+///
+/// [`SpdiVariant::deletion_length`]: crate::spdi::SpdiVariant::deletion_length
 ///
 /// [`ReferenceProvider`]: crate::reference::provider::ReferenceProvider
 pub fn hgvs_to_spdi_simple(variant: &HgvsVariant) -> Result<SpdiVariant, ConversionError> {
@@ -885,10 +911,12 @@ pub fn hgvs_to_spdi_simple(variant: &HgvsVariant) -> Result<SpdiVariant, Convers
 ///
 /// This is the provider-aware companion to [`hgvs_to_spdi_simple`]. It
 /// handles `c.` (CDS) variants, `n.`/`r.` variants with UTR-style positions
-/// (`*N` downstream), and populates SPDI's mandatory `del` field for
-/// short-form deletions / delins / identities (and the symmetric `ins` field
-/// for short-form duplications) by fetching the reference bases for the
-/// variant's interval. Explicit-form input (`g.100_102delATG`,
+/// (`*N` downstream), and populates SPDI's `del` field with the deleted bases
+/// for short-form deletions / delins / identities (and the symmetric `ins`
+/// field for short-form duplications) by fetching the reference bases for the
+/// variant's interval. It always emits that sequence form, never the length
+/// form [`hgvs_to_spdi_simple`] falls back to for a deletion or delins, which
+/// is the form NCBI's own canonical SPDI uses. Explicit-form input (`g.100_102delATG`,
 /// `g.100_102dupATG`, `g.100A=`, etc.) emits the user-supplied bases as-is
 /// and does not consult the provider. Intronic `n.`/`r.` positions remain
 /// unsupported (SPDI has no offset notation) and return
@@ -1113,10 +1141,36 @@ fn tx_to_spdi_simple(variant: &TxVariant) -> Result<SpdiVariant, ConversionError
 /// edit's deletion/insertion sequences are rewritten with `u`/`U → T` so the
 /// output uses the DNA alphabet that SPDI uses by convention (RefSeq stores
 /// transcript sequences as DNA even on `NR_*` and `NM_*` accessions).
+///
+/// A deletion or delins that does not spell its deleted bases declines here
+/// unless the accession is non-coding (`NR_`/`XR_`). On a coding transcript
+/// `r.N` counts from the CDS start (#469), so the transcript-absolute position
+/// this path assumes is wrong, and the length form, carrying no bases, gives
+/// a consumer nothing to notice the shift by. [`hgvs_to_spdi`] resolves the
+/// position through the transcript's CDS start instead.
 fn rna_to_spdi_simple(variant: &RnaVariant) -> Result<SpdiVariant, ConversionError> {
     let edit = unwrap_edit(&variant.loc_edit.edit)?;
     let start_pos = rna_pos_for_simple_path(&variant.loc_edit.location, "r")?;
     let end_pos = rna_end_for_simple_path(&variant.loc_edit.location, "r")?;
+    let takes_length_form = matches!(edit, NaEdit::Deletion { sequence: None, .. })
+        || matches!(
+            edit,
+            NaEdit::Delins {
+                deleted: None,
+                substitution_reference: None,
+                ..
+            }
+        );
+    if takes_length_form && !variant.accession.is_noncoding_rna() {
+        return Err(ConversionError::MissingReferenceData {
+            description: format!(
+                "cannot convert {} to SPDI without a reference provider: on a coding \
+                 transcript r. positions count from the CDS start, which needs transcript \
+                 metadata to place. Convert with a reference provider.",
+                variant
+            ),
+        });
+    }
     emit_spdi_for_edit(
         transcript_axis_sequence(&variant.accession),
         start_pos,
@@ -1979,8 +2033,9 @@ fn ensure_tx_in_bounds<P: std::fmt::Display + Copy>(
 /// When `provider` is `Some` and the edit is a short-form deletion,
 /// duplication, delins, or identity (i.e. lacks an explicit deleted
 /// sequence), the reference bases for `[start_one_based, end_one_based]` are
-/// fetched via the provider so SPDI's mandatory `del` field can be populated.
-/// When `provider` is `None`, those cases return
+/// fetched via the provider so SPDI's `del` field carries the bases.
+/// When `provider` is `None`, a deletion or delins is emitted in SPDI's length
+/// form instead (#2307), and the duplication and identity cases return
 /// [`ConversionError::MissingReferenceData`].
 ///
 /// A **whole-entity** identity (`g.=`) is the one exception: it names no
@@ -2085,17 +2140,28 @@ where
             ))
         }
         NaEdit::Deletion {
-            sequence: del_seq, ..
+            sequence: del_seq,
+            length: stated_length,
         } => {
+            // Before choosing a path, so a stated length gets one verdict
+            // whether or not a provider is given (#2314).
+            check_stated_deletion_length(
+                start_one_based,
+                end_one_based,
+                *stated_length,
+                del_seq.as_ref(),
+            )?;
             let del_str = match del_seq {
                 Some(seq) => sequence_to_string(seq),
                 None => match provider {
                     Some(p) => fetch_reference_bases(p, &sequence, start_one_based, end_one_based)?,
+                    // No bases and no reference: SPDI's length form says exactly
+                    // what the description does (#2307).
                     None => {
-                        return Err(unspelled_bases_error(
-                            UnspelledBases::Deleted,
-                            start_one_based,
-                            end_one_based,
+                        let length =
+                            deletion_span_length(start_one_based, end_one_based, *stated_length)?;
+                        return Ok(SpdiVariant::with_deletion_length(
+                            sequence, spdi_pos, length, "",
                         ));
                     }
                 },
@@ -2110,9 +2176,17 @@ where
         NaEdit::Delins {
             sequence: ins_seq,
             deleted,
-            deleted_length: _,
+            deleted_length,
             substitution_reference: None,
         } => {
+            // As the Deletion arm: one verdict on a stated length for every
+            // path (#2314).
+            check_stated_deletion_length(
+                start_one_based,
+                end_one_based,
+                *deleted_length,
+                deleted.as_ref(),
+            )?;
             // Closes #394 item 3. An inserted sequence reaches SPDI when its
             // exact bases are known. Three shapes are handled: a literal; a
             // same-reference position-range insert (`delins50_57`,
@@ -2150,11 +2224,12 @@ where
                 Some(seq) => sequence_to_string(seq),
                 None => match provider {
                     Some(p) => fetch_reference_bases(p, &sequence, start_one_based, end_one_based)?,
+                    // As the Deletion arm: the length form needs no bases (#2307).
                     None => {
-                        return Err(unspelled_bases_error(
-                            UnspelledBases::DeletedInDelins,
-                            start_one_based,
-                            end_one_based,
+                        let length =
+                            deletion_span_length(start_one_based, end_one_based, *deleted_length)?;
+                        return Ok(SpdiVariant::with_deletion_length(
+                            sequence, spdi_pos, length, ins_str,
                         ));
                     }
                 },
@@ -2421,22 +2496,90 @@ where
     }
 }
 
+/// The deletion length a provider-less conversion writes into SPDI's length
+/// form (`sequence:position:length:insertion`, #2307): the number of bases in
+/// the 1-based closed interval `[start_one_based, end_one_based]`.
+///
+/// `stated` is a length the description also wrote (`g.10_12del3`,
+/// `g.10_12del3insT`). The interval is what the triple's position is taken
+/// from, so a stated length that disagrees with it is refused rather than
+/// letting either number silently win: the lenient parser accepts
+/// `g.101_103del5insT`, and emitting `100:3:T` or `100:5:T` for it would each
+/// discard half of what was written. [`check_stated_deletion_length`] applies
+/// the same rule on the provider-backed and spelled-bases paths (#2314).
+fn deletion_span_length(
+    start_one_based: u64,
+    end_one_based: u64,
+    stated: Option<u64>,
+) -> Result<u64, ConversionError> {
+    let span = end_one_based
+        .checked_sub(start_one_based)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| ConversionError::InvalidPosition {
+            description: format!(
+                "cannot convert to SPDI: the deletion's end {end_one_based} precedes its start \
+                 {start_one_based}"
+            ),
+        })?;
+    match stated {
+        Some(length) if length != span => Err(ConversionError::InvalidPosition {
+            description: format!(
+                "cannot convert to SPDI: the stated deletion length {length} disagrees with \
+                 the {span} bases at {start_one_based}..={end_one_based}"
+            ),
+        }),
+        _ => Ok(span),
+    }
+}
+
+/// Refuse a stated deletion length (`g.101_103del5`, `g.101_103del5insT`)
+/// that disagrees with the interval, or with the deleted bases when the edit
+/// also spells them, on every conversion path (#2314).
+///
+/// Without a stated length there is nothing to check, so a spelled
+/// (`g.101_103delACG`) or bare (`g.101_103del`) deletion is unaffected. Spelled
+/// bases whose count disagrees with the interval are a separate question this
+/// does not settle; the conversion still takes the bases as written there.
+fn check_stated_deletion_length(
+    start_one_based: u64,
+    end_one_based: u64,
+    stated: Option<u64>,
+    spelled: Option<&Sequence>,
+) -> Result<(), ConversionError> {
+    let Some(length) = stated else {
+        return Ok(());
+    };
+    deletion_span_length(start_one_based, end_one_based, Some(length))?;
+    match spelled {
+        Some(seq) if seq.len() as u64 != length => Err(ConversionError::InvalidPosition {
+            description: format!(
+                "cannot convert to SPDI: the stated deletion length {length} disagrees with the \
+                 {} bases the description spells",
+                seq.len()
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// The edit shapes whose SPDI form needs reference bases the description did
 /// not spell out. Each names what is unknown and how the caller could spell it.
 ///
-/// Exists so the six arms of [`hgvs_to_spdi`] that hit this wall decline in one
+/// Exists so the arms of [`hgvs_to_spdi`] that hit this wall decline in one
 /// voice. They previously carried six hand-written strings, none of which named
 /// the interval that could not be resolved or either way out, and one of which
 /// (`Delins`) had drifted into a different sentence shape than its siblings.
+///
+/// A deletion and a delins no longer hit it: without their bases they convert
+/// to SPDI's length form (#2307). What is left are the shapes whose triple
+/// needs the bases themselves — a duplication and an inversion insert them, an
+/// identity re-inserts them, and a repeat needs the tract's extent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnspelledBases {
     Duplicated,
-    Deleted,
-    DeletedInDelins,
     Unchanged,
     Inverted,
-    /// A repeat's pre-expansion tract. The odd one out: see
-    /// [`Self::spelled_example`].
+    /// A repeat's pre-expansion tract. See [`Self::spelling`].
     RepeatTract,
 }
 
@@ -2445,35 +2588,34 @@ impl UnspelledBases {
     fn adjective(self) -> &'static str {
         match self {
             Self::Duplicated => "duplicated",
-            Self::Deleted | Self::DeletedInDelins => "deleted",
             Self::Unchanged => "unchanged",
             Self::Inverted => "inverted",
             Self::RepeatTract => "pre-expansion repeat-tract",
         }
     }
 
-    /// A spelled-out form of this shape, offered as the example in the message —
-    /// or `None` where the description has no way to carry the bases.
+    /// A spelled-out form of this shape, offered as the example in the message
+    /// (`Ok`), or why no description ferro accepts can carry the bases (`Err`).
     ///
-    /// `RepeatTract` is that case, and it is why this returns an `Option`. The
-    /// other five arms all read an optional sequence off the edit first and only
-    /// consult the provider when it is absent, so "spell it" is genuinely a way
-    /// out. The repeat arm has no such field to fill: the notation states the
-    /// *unit* (`g.10AC[3]`), never the span the tract currently occupies, so the
-    /// provider is the only route and suggesting otherwise would send the caller
-    /// after a description they cannot write.
-    ///
-    /// Every `Some` here **must parse** — an error message that suggests a
-    /// description ferro would itself reject is worse than one that suggests
-    /// nothing. `spelled_examples_are_parseable` holds them to that.
-    fn spelled_example(self) -> Option<&'static str> {
+    /// Every `Ok` here **must parse in strict mode** — an error message that
+    /// suggests a description ferro would itself reject is worse than one that
+    /// suggests nothing. `spelled_examples_are_parseable` holds them to that.
+    /// It used to check only the default lenient parser, which let
+    /// `g.10_12delACG` and `g.10_12dupACG` through; strict parsing refuses both
+    /// ("the position range already determines it"; `DNA/deletion.md`,
+    /// `DNA/duplication.md`).
+    fn spelling(self) -> Result<&'static str, &'static str> {
         match self {
-            Self::Duplicated => Some("g.10_12dupACG"),
-            Self::Deleted => Some("g.10_12delACG"),
-            Self::DeletedInDelins => Some("g.10_12delACGinsT"),
-            Self::Unchanged => Some("g.10A="),
-            Self::Inverted => Some("g.10_12invACG"),
-            Self::RepeatTract => None,
+            Self::Unchanged => Ok("g.10A="),
+            Self::Inverted => Ok("g.10_12invACG"),
+            Self::Duplicated => Err(
+                "a spec-conformant description cannot spell a duplication's bases \
+                 (strict parsing refuses `g.10_12dupACG`; only the lenient parser accepts it)",
+            ),
+            Self::RepeatTract => Err(
+                "the repeat notation states the unit, not the span its tract currently \
+                 occupies, so the bases cannot be spelled in the description",
+            ),
         }
     }
 }
@@ -2489,14 +2631,11 @@ fn unspelled_bases_error(
     start_one_based: u64,
     end_one_based: u64,
 ) -> ConversionError {
-    let remedy = match what.spelled_example() {
-        Some(example) => format!(
+    let remedy = match what.spelling() {
+        Ok(example) => format!(
             "Spell them in the description (e.g. `{example}`) or convert with a reference provider."
         ),
-        None => "Convert with a reference provider: the repeat notation states the unit, \
-                 not the span its tract currently occupies, so the bases cannot be spelled \
-                 in the description."
-            .to_string(),
+        Err(why) => format!("Convert with a reference provider: {why}."),
     };
     ConversionError::MissingReferenceData {
         description: format!(
@@ -2852,6 +2991,10 @@ pub(crate) fn apply_alphabet(s: &str, alphabet: AlphabetMode) -> String {
 /// let spdi = SpdiVariant::new("NC_000001.11", 12344, "A", "G");
 /// let hgvs = spdi_to_hgvs(&spdi).unwrap();
 /// assert_eq!(hgvs.to_string(), "NC_000001.11:g.12345A>G");
+///
+/// // The length form names no bases, so it becomes a bare `del`
+/// let spdi: SpdiVariant = "NC_000001.11:99:3:".parse().unwrap();
+/// assert_eq!(spdi_to_hgvs(&spdi).unwrap().to_string(), "NC_000001.11:g.100_102del");
 /// ```
 pub fn spdi_to_hgvs(spdi: &SpdiVariant) -> Result<HgvsVariant, ConversionError> {
     // Parse the accession using the HGVS parser
@@ -2861,10 +3004,20 @@ pub fn spdi_to_hgvs(spdi: &SpdiVariant) -> Result<HgvsVariant, ConversionError> 
             description: format!("could not parse accession: {}", spdi.sequence),
         })?;
 
-    // Convert 0-based SPDI position to 1-based HGVS position using type-safe conversion
-    let spdi_pos_zb = ZeroBasedPos::new(spdi.position);
-    let hgvs_pos_ob = spdi_pos_zb.to_one_based();
-    let hgvs_pos = hgvs_pos_ob.value();
+    // Convert 0-based SPDI position to 1-based HGVS position. Checked rather
+    // than `ZeroBasedPos::to_one_based`, whose `+ 1` is unchecked: the parser
+    // accepts position `u64::MAX`, which used to wrap to an invalid `g.0…` in
+    // release builds and panic in debug ones. Every later `hgvs_pos`/`position`
+    // `+ 1` below is bounded by this check.
+    let hgvs_pos =
+        spdi.position
+            .checked_add(1)
+            .ok_or_else(|| ConversionError::InvalidPosition {
+                description: format!(
+                    "SPDI position {} has no 1-based HGVS position in the coordinate space",
+                    spdi.position
+                ),
+            })?;
 
     // Determine the edit type based on deletion and insertion
     let (interval, edit) = if spdi.is_identity() {
@@ -2875,7 +3028,10 @@ pub fn spdi_to_hgvs(spdi: &SpdiVariant) -> Result<HgvsVariant, ConversionError> 
         // error #1362 fixed on the way out. `is_identity()` is `deletion ==
         // insertion`, so a both-empty triple reaches this arm and not the
         // deletion/insertion ones below; refusing here covers it.
-        if spdi.deletion.is_empty() {
+        //
+        // A length-form identity is only ever the zero-width `N:0:` (see
+        // `SpdiVariant::is_identity`), so `deleted_len() == 0` covers it too.
+        if spdi.deleted_len() == 0 {
             return Err(ConversionError::UnsupportedEditType {
                 description: "a zero-width SPDI triple names no bases, so it cannot be \
                               converted to an identity over an interval"
@@ -2887,23 +3043,14 @@ pub fn spdi_to_hgvs(spdi: &SpdiVariant) -> Result<HgvsVariant, ConversionError> 
         // needs a span interval — a point interval would render `g.27GT=`,
         // whose location says one base while its sequence says two. Mirrors
         // the `is_deletion()` arm below.
-        let del_len = spdi.deletion.len();
-        let interval = if del_len > 1 {
-            Interval::new(
-                GenomePos::new(hgvs_pos),
-                GenomePos::new(hgvs_pos + del_len as u64 - 1),
-            )
-        } else {
-            Interval::point(GenomePos::new(hgvs_pos))
-        };
         (
-            interval,
+            deleted_interval(hgvs_pos, spdi.deleted_len())?,
             NaEdit::Identity {
                 sequence: seq,
                 whole_entity: false,
             },
         )
-    } else if spdi.deletion.len() == 1 && spdi.insertion.len() == 1 {
+    } else if !spdi.deletion_is_length() && spdi.deletion.len() == 1 && spdi.insertion.len() == 1 {
         // SNV substitution
         let ref_base = char_to_base(spdi.deletion.chars().next().unwrap())?;
         let alt_base = char_to_base(spdi.insertion.chars().next().unwrap())?;
@@ -2915,21 +3062,17 @@ pub fn spdi_to_hgvs(spdi: &SpdiVariant) -> Result<HgvsVariant, ConversionError> 
             },
         )
     } else if spdi.is_deletion() {
-        // Pure deletion
-        let del_len = spdi.deletion.len();
-        let del_seq = string_to_sequence(&spdi.deletion)?;
-        let interval = if del_len > 1 {
-            Interval::new(
-                GenomePos::new(hgvs_pos),
-                GenomePos::new(hgvs_pos + del_len as u64 - 1),
-            )
+        // Pure deletion. The length form (`99:3:`, #2307) carries no bases, so
+        // it becomes the bare `del` its interval already determines.
+        let del_seq = if spdi.deletion_is_length() {
+            None
         } else {
-            Interval::point(GenomePos::new(hgvs_pos))
+            Some(string_to_sequence(&spdi.deletion)?)
         };
         (
-            interval,
+            deleted_interval(hgvs_pos, spdi.deleted_len())?,
             NaEdit::Deletion {
-                sequence: Some(del_seq),
+                sequence: del_seq,
                 length: None,
             },
         )
@@ -2959,7 +3102,8 @@ pub fn spdi_to_hgvs(spdi: &SpdiVariant) -> Result<HgvsVariant, ConversionError> 
                 sequence: InsertedSequence::Literal(ins_seq),
             },
         )
-    } else if !spdi.deletion.is_empty()
+    } else if !spdi.deletion_is_length()
+        && !spdi.deletion.is_empty()
         && spdi.deletion.len() == spdi.insertion.len()
         && spdi.deletion.len() >= 2
         && reverse_complement(&spdi.deletion).eq_ignore_ascii_case(&spdi.insertion)
@@ -2971,32 +3115,23 @@ pub fn spdi_to_hgvs(spdi: &SpdiVariant) -> Result<HgvsVariant, ConversionError> 
         // recover when the seqs differ from a plain identity — which
         // they don't, so identity catches them first.
         let inv_seq = string_to_sequence(&spdi.deletion)?;
-        let del_len = spdi.deletion.len();
-        let interval = Interval::new(
-            GenomePos::new(hgvs_pos),
-            GenomePos::new(hgvs_pos + del_len as u64 - 1),
-        );
         (
-            interval,
+            // Checked like every other span: `hgvs_pos + len - 1` can overflow
+            // near the end of the coordinate space.
+            deleted_interval(hgvs_pos, spdi.deleted_len())?,
             NaEdit::Inversion {
                 sequence: Some(inv_seq),
                 length: None,
             },
         )
     } else {
-        // Delins (different lengths or MNV)
-        let del_len = spdi.deletion.len();
+        // Delins (different lengths or MNV). The deleted bases are dropped in
+        // either form, so the length form (`99:3:TTCC`, #2307) needs only its
+        // span — which used to be read off `deletion.len()`, making the
+        // pre-#2307 parse of `100:2:TT` (deletion "2") a one-base delins.
         let ins_seq = string_to_sequence(&spdi.insertion)?;
-        let interval = if del_len > 1 {
-            Interval::new(
-                GenomePos::new(hgvs_pos),
-                GenomePos::new(hgvs_pos + del_len as u64 - 1),
-            )
-        } else {
-            Interval::point(GenomePos::new(hgvs_pos))
-        };
         (
-            interval,
+            deleted_interval(hgvs_pos, spdi.deleted_len())?,
             NaEdit::Delins {
                 sequence: InsertedSequence::Literal(ins_seq),
                 deleted: None,
@@ -3033,6 +3168,28 @@ fn is_mitochondrial_accession(accession: &Accession) -> bool {
     accession.is_mitochondrial()
 }
 
+/// The HGVS interval covering the `del_len` bases a triple replaces, starting at
+/// 1-based `hgvs_pos`: a point for one base, a span otherwise.
+///
+/// Checked because a length-form triple (#2307) carries its length as a number
+/// the caller wrote, so `NC_000001.11:100:18446744073709551615:` must decline
+/// rather than overflow.
+fn deleted_interval(hgvs_pos: u64, del_len: u64) -> Result<Interval<GenomePos>, ConversionError> {
+    if del_len <= 1 {
+        return Ok(Interval::point(GenomePos::new(hgvs_pos)));
+    }
+    let end =
+        hgvs_pos
+            .checked_add(del_len - 1)
+            .ok_or_else(|| ConversionError::InvalidPosition {
+                description: format!(
+                    "SPDI deletion of {del_len} bases at position {hgvs_pos} runs past the end of \
+                 the coordinate space"
+                ),
+            })?;
+    Ok(Interval::new(GenomePos::new(hgvs_pos), GenomePos::new(end)))
+}
+
 /// Convert an SPDI variant to HGVS, using a reference provider to recover
 /// duplication form for SPDI insertions whose inserted sequence equals the
 /// immediately-5' reference flank.
@@ -3047,7 +3204,18 @@ fn is_mitochondrial_accession(accession: &Accession) -> bool {
 /// is rendered as HGVS `dup` rather than `ins`.
 ///
 /// All other SPDI shapes (substitution, deletion, delins, identity) are
-/// returned unchanged from [`spdi_to_hgvs`].
+/// returned unchanged from [`spdi_to_hgvs`]. That includes a length-form
+/// deletion or delins (`NC_000001.11:99:3:`): it converts to the bare
+/// `g.100_102del` its interval determines, and the reference is not consulted
+/// to fill in the bases. One check does use it: when the provider reports the
+/// contig's length ([`ReferenceProvider::get_sequence_length`]), a triple
+/// whose replaced span runs past the contig's end, or an insertion that stays
+/// an insertion and has no reference base to its right, is refused with
+/// [`ConversionError::InvalidPosition`], since a length or position the
+/// caller wrote is otherwise taken on trust. A provider that reports no
+/// length skips the check. A terminal insertion (`position` equal to the
+/// contig length) that recovers to a dup is accepted, since a dup names only
+/// the bases 5' of the position.
 ///
 /// SPDI itself is canonical and places the insertion at its rightmost
 /// shiftable offset, so the matched 5' flank is already the most-3' position;
@@ -3088,16 +3256,65 @@ where
     // Build the base HGVS variant using the existing reference-free path.
     let base = spdi_to_hgvs(spdi)?;
 
+    // The reference bases a replacement touches end at `position +
+    // deleted_len`. An insertion's interbase position must lie on the contig
+    // (`position <= contig_len`); whether it also needs a base to its right
+    // depends on the form it takes, so that check waits for dup recovery
+    // below. `spdi_to_hgvs` has bounded the arithmetic, so the sum fits
+    // whenever it succeeded; checked anyway rather than relied on.
+    let contig_len = reference.get_sequence_length(&spdi.sequence).ok();
+    let past_end = |what: String, contig_len: u64| ConversionError::InvalidPosition {
+        description: format!(
+            "SPDI triple {spdi} {what}, past the end of {} ({contig_len} bases)",
+            spdi.sequence
+        ),
+    };
+    let insertion_without_right_flank = |contig_len: u64| {
+        past_end(
+            format!(
+                "inserts between bases {} and {}, and base {} does not exist",
+                spdi.position,
+                spdi.position.saturating_add(1),
+                spdi.position.saturating_add(1)
+            ),
+            contig_len,
+        )
+    };
+
     // Only insertions are candidates for dup recovery. Everything else
     // (substitution, deletion, delins, identity) passes through unchanged.
     if !spdi.is_insertion() {
+        let deleted_len = spdi.deleted_len();
+        if let Some(contig_len) = contig_len.filter(|_| deleted_len > 0) {
+            let end = spdi.position.checked_add(deleted_len);
+            if end.is_none_or(|end| end > contig_len) {
+                return Err(past_end(
+                    format!(
+                        "replaces {deleted_len} bases from position {}",
+                        spdi.position
+                    ),
+                    contig_len,
+                ));
+            }
+        }
         return Ok(base);
     }
 
-    // Try to recover dup form. If the inserted sequence does not match the
-    // 5' flank, fall through and return the original `ins`-form variant.
+    // An interbase position past the contig's end leaves nothing to flank
+    // either way.
+    if let Some(contig_len) = contig_len.filter(|&len| spdi.position > len) {
+        return Err(insertion_without_right_flank(contig_len));
+    }
+
+    // Try to recover dup form. A dup names only the bases it copies, which lie
+    // 5' of the position, so a terminal insertion (`position == contig_len`)
+    // that matches its 5' flank is a valid `dup`.
     if let Some(dup_variant) = recover_dup_from_insertion(spdi, reference, &base)? {
         return Ok(dup_variant);
+    }
+    // Still an insertion: `g.P_(P+1)ins` needs base `P + 1` to exist.
+    if let Some(contig_len) = contig_len.filter(|&len| spdi.position >= len) {
+        return Err(insertion_without_right_flank(contig_len));
     }
     Ok(base)
 }
@@ -3258,35 +3475,39 @@ mod tests {
     // what they said.
     // ------------------------------------------------------------------
 
-    /// Every example offered in a decline must be a description ferro accepts.
-    /// Suggesting a form the parser rejects would send the caller somewhere
-    /// worse than saying nothing, and the suggestion is a literal that no other
-    /// test exercises.
+    /// Every example offered in a decline must be a description ferro accepts
+    /// in **strict** mode. Suggesting a form the parser rejects would send the
+    /// caller somewhere worse than saying nothing, and the suggestion is a
+    /// literal that no other test exercises. This used to check the lenient
+    /// default parser only, which let `g.10_12delACG` and `g.10_12dupACG`
+    /// through although strict parsing refuses both (#2307).
     #[test]
     fn spelled_examples_are_parseable() {
+        use crate::error_handling::ErrorConfig;
+        use crate::hgvs::parser::parse_hgvs_with_config;
         for what in [
             UnspelledBases::Duplicated,
-            UnspelledBases::Deleted,
-            UnspelledBases::DeletedInDelins,
             UnspelledBases::Unchanged,
             UnspelledBases::Inverted,
             UnspelledBases::RepeatTract,
         ] {
-            let Some(example) = what.spelled_example() else {
-                // `RepeatTract` offers no example on purpose — the notation
-                // cannot carry the bases. Assert that rather than skipping it,
-                // so adding an example here without a parseable form fails.
-                assert_eq!(
-                    what,
-                    UnspelledBases::RepeatTract,
-                    "only the repeat tract may decline without offering an example"
+            let Ok(example) = what.spelling() else {
+                // These offer no example on purpose — no accepted notation
+                // carries the bases. Assert the set rather than skipping, so
+                // dropping an example from another shape is a visible change.
+                assert!(
+                    matches!(
+                        what,
+                        UnspelledBases::Duplicated | UnspelledBases::RepeatTract
+                    ),
+                    "{what:?} unexpectedly declines without offering an example"
                 );
                 continue;
             };
             let prefixed = format!("NC_000001.11:{example}");
             assert!(
-                parse_hgvs(&prefixed).is_ok(),
-                "{what:?} suggests `{example}`, which ferro cannot parse as `{prefixed}`"
+                parse_hgvs_with_config(&prefixed, ErrorConfig::strict()).is_ok(),
+                "{what:?} suggests `{example}`, which strict parsing refuses as `{prefixed}`"
             );
         }
     }
@@ -3317,8 +3538,6 @@ mod tests {
         // each shape's message is assembled from a different pair of literals.
         for what in [
             UnspelledBases::Duplicated,
-            UnspelledBases::Deleted,
-            UnspelledBases::DeletedInDelins,
             UnspelledBases::Unchanged,
             UnspelledBases::Inverted,
             UnspelledBases::RepeatTract,
@@ -3355,8 +3574,6 @@ mod tests {
     fn each_shape_declines_distinguishably() {
         let messages: Vec<String> = [
             UnspelledBases::Duplicated,
-            UnspelledBases::Deleted,
-            UnspelledBases::DeletedInDelins,
             UnspelledBases::Unchanged,
             UnspelledBases::Inverted,
             UnspelledBases::RepeatTract,
@@ -3365,8 +3582,6 @@ mod tests {
         .map(|w| unspelled_bases_error(*w, 10, 12).to_string())
         .collect();
 
-        // `Deleted` and `DeletedInDelins` share an adjective by design — both
-        // are the deleted span — but differ in the example they offer.
         let unique: std::collections::BTreeSet<&String> = messages.iter().collect();
         assert_eq!(
             unique.len(),
@@ -3379,16 +3594,15 @@ mod tests {
     /// each shape that can hit the wall. Pins that the helper is actually wired
     /// in — a unit test on the helper alone would pass with the arms unchanged.
     ///
-    /// All **six** shapes, including the repeat tract. It is the one arm whose
-    /// remedy differs, so leaving it to the helper-level tests would have left
-    /// the only differing branch unproven end-to-end — and it is reachable
-    /// without a provider exactly like its siblings.
+    /// Every shape, including the two whose remedy names only the provider —
+    /// leaving them to the helper-level tests would have left that branch
+    /// unproven end-to-end. A deletion and a delins are not here: they convert
+    /// to the length form (#2307), pinned by
+    /// `test_hgvs_to_spdi_deletion_without_seq` and its siblings.
     #[test]
     fn a_provider_less_conversion_declines_with_the_span() {
         for (descriptor, adjective, span) in [
             ("NC_000001.11:g.10_12dup", "duplicated", "10..=12"),
-            ("NC_000001.11:g.10_12del", "deleted", "10..=12"),
-            ("NC_000001.11:g.10_12delinsT", "deleted", "10..=12"),
             ("NC_000001.11:g.10_12=", "unchanged", "10..=12"),
             ("NC_000001.11:g.10_12inv", "inverted", "10..=12"),
             (
@@ -3440,23 +3654,373 @@ mod tests {
         assert_eq!(spdi.insertion, "");
     }
 
+    /// #2307: a deletion that does not spell its bases converts to SPDI's
+    /// length form rather than declining. It used to return
+    /// `MissingReferenceData` and suggest `g.10_12delACG`, a form strict
+    /// parsing refuses.
     #[test]
     fn test_hgvs_to_spdi_deletion_without_seq() {
-        let hgvs = parse_hgvs("NC_000001.11:g.100_102del").unwrap();
-        let result = hgvs_to_spdi_simple(&hgvs);
+        for (hgvs, expected) in [
+            ("NC_000001.11:g.100_102del", "NC_000001.11:99:3:"),
+            ("NC_000001.11:g.101_102del", "NC_000001.11:100:2:"),
+            ("NC_000001.11:g.101del", "NC_000001.11:100:1:"),
+            // A stated length that agrees with the interval.
+            ("NC_000001.11:g.101_103del3", "NC_000001.11:100:3:"),
+            ("NC_012920.1:m.100_102del", "NC_012920.1:99:3:"),
+            ("NR_046018.2:n.5_7del", "NR_046018.2:4:3:"),
+            ("NR_046018.2:r.5_7del", "NR_046018.2:4:3:"),
+            // Circular `o.` reaches the same arm through `circular_to_spdi_simple`.
+            ("NC_001422.1:o.10_12del", "NC_001422.1:9:3:"),
+        ] {
+            let spdi = hgvs_to_spdi_simple(&parse_hgvs(hgvs).unwrap())
+                .unwrap_or_else(|e| panic!("`{hgvs}` must convert: {e}"));
+            assert_eq!(spdi.to_string(), expected, "`{hgvs}`");
+            assert!(spdi.deletion_is_length(), "`{hgvs}`");
+            assert_eq!(spdi.deletion, "", "`{hgvs}` carries no bases");
+            assert!(spdi.is_deletion(), "`{hgvs}`");
+        }
+    }
+
+    /// #2307: the delins sibling of the above.
+    #[test]
+    fn test_hgvs_to_spdi_delins_without_ref() {
+        for (hgvs, expected) in [
+            ("NC_000001.11:g.100_102delinsTTCC", "NC_000001.11:99:3:TTCC"),
+            ("NC_000001.11:g.101delinsTT", "NC_000001.11:100:1:TT"),
+            ("NC_000001.11:g.101_103del3insT", "NC_000001.11:100:3:T"),
+            // RNA alphabet folds to DNA on the insertion, as for every other shape.
+            ("NR_046018.2:r.5_7delinsuu", "NR_046018.2:4:3:TT"),
+            ("NC_001422.1:o.10_12delinsTT", "NC_001422.1:9:3:TT"),
+        ] {
+            let spdi = hgvs_to_spdi_simple(&parse_hgvs(hgvs).unwrap())
+                .unwrap_or_else(|e| panic!("`{hgvs}` must convert: {e}"));
+            assert_eq!(spdi.to_string(), expected, "`{hgvs}`");
+            assert!(spdi.is_delins(), "`{hgvs}`");
+        }
+    }
+
+    /// A contig whose 1-based bases 101..=103 read `ACG`, for the tests that
+    /// pin the provider-backed path beside the provider-less one.
+    fn provider_101_acg() -> crate::reference::mock::MockProvider {
+        let mut provider = crate::reference::mock::MockProvider::new();
+        let mut contig = "N".repeat(100);
+        contig.push_str("ACGTTTTTTT");
+        provider.add_genomic_sequence("NC_000001.11", &contig);
+        provider
+    }
+
+    /// The discriminating case: a stated length that disagrees with the
+    /// interval is refused, not resolved in favour of either number, and with
+    /// the same verdict whether or not a provider is given (#2314). The
+    /// lenient parser accepts both inputs, and the provider-backed path used
+    /// to fetch the interval's bases and drop the stated length.
+    #[test]
+    fn test_hgvs_to_spdi_refuses_a_contradicting_stated_length_on_both_paths() {
+        let provider = provider_101_acg();
+        for hgvs in [
+            "NC_000001.11:g.101_103del5",
+            "NC_000001.11:g.101_103del5insT",
+        ] {
+            let variant = parse_hgvs(hgvs).unwrap();
+            for (path, result) in [
+                ("provider-less", hgvs_to_spdi_simple(&variant)),
+                ("provider-backed", hgvs_to_spdi(&variant, &provider)),
+            ] {
+                let err = result.expect_err(&format!("`{hgvs}` must not convert ({path})"));
+                assert!(
+                    matches!(err, ConversionError::InvalidPosition { .. }),
+                    "`{hgvs}` ({path}): {err}"
+                );
+                assert!(
+                    err.to_string().contains("disagrees"),
+                    "`{hgvs}` ({path}): {err}"
+                );
+            }
+        }
+    }
+
+    /// The check fires only on a stated length: spelled and bare forms, and a
+    /// stated length that agrees, convert on both paths.
+    #[test]
+    fn test_hgvs_to_spdi_stated_length_check_leaves_agreeing_forms_alone() {
+        let provider = provider_101_acg();
+        for (hgvs, simple, backed) in [
+            (
+                "NC_000001.11:g.101_103del",
+                "NC_000001.11:100:3:",
+                "NC_000001.11:100:ACG:",
+            ),
+            (
+                "NC_000001.11:g.101_103del3",
+                "NC_000001.11:100:3:",
+                "NC_000001.11:100:ACG:",
+            ),
+            (
+                "NC_000001.11:g.101_103delACG",
+                "NC_000001.11:100:ACG:",
+                "NC_000001.11:100:ACG:",
+            ),
+            (
+                "NC_000001.11:g.101_103delinsT",
+                "NC_000001.11:100:3:T",
+                "NC_000001.11:100:ACG:T",
+            ),
+            (
+                "NC_000001.11:g.101_103del3insT",
+                "NC_000001.11:100:3:T",
+                "NC_000001.11:100:ACG:T",
+            ),
+            (
+                "NC_000001.11:g.101_103delACGinsT",
+                "NC_000001.11:100:ACG:T",
+                "NC_000001.11:100:ACG:T",
+            ),
+        ] {
+            let variant = parse_hgvs(hgvs).unwrap();
+            assert_eq!(
+                hgvs_to_spdi_simple(&variant)
+                    .unwrap_or_else(|e| panic!("`{hgvs}` (provider-less): {e}"))
+                    .to_string(),
+                simple
+            );
+            assert_eq!(
+                hgvs_to_spdi(&variant, &provider)
+                    .unwrap_or_else(|e| panic!("`{hgvs}` (provider-backed): {e}"))
+                    .to_string(),
+                backed
+            );
+        }
+    }
+
+    /// An edit built with both spelled bases and a stated length (the parser
+    /// does not produce one, but `NaEdit` is public) must have them agree.
+    #[test]
+    fn test_check_stated_deletion_length_compares_the_spelled_bases() {
+        let acg: Sequence = "ACG".parse().unwrap();
+        assert!(check_stated_deletion_length(101, 103, Some(3), Some(&acg)).is_ok());
+        assert!(check_stated_deletion_length(101, 103, None, Some(&acg)).is_ok());
+        assert!(check_stated_deletion_length(101, 103, None, None).is_ok());
+        let err = check_stated_deletion_length(101, 102, Some(2), Some(&acg)).unwrap_err();
+        assert!(err.to_string().contains("spells"), "{err}");
+        assert!(check_stated_deletion_length(101, 103, Some(2), Some(&acg)).is_err());
+    }
+
+    /// The provider-backed path keeps emitting the sequence form: the length
+    /// form is only the provider-less fallback.
+    #[test]
+    fn test_hgvs_to_spdi_with_provider_keeps_the_sequence_form() {
+        use crate::reference::mock::MockProvider;
+        let mut provider = MockProvider::new();
+        let mut contig = "N".repeat(99);
+        contig.push_str("ATGC");
+        provider.add_genomic_sequence("NC_000001.11", &contig);
+        for (hgvs, expected) in [
+            ("NC_000001.11:g.100_102del", "NC_000001.11:99:ATG:"),
+            ("NC_000001.11:g.100_102delinsTT", "NC_000001.11:99:ATG:TT"),
+        ] {
+            let spdi = hgvs_to_spdi(&parse_hgvs(hgvs).unwrap(), &provider).unwrap();
+            assert_eq!(spdi.to_string(), expected, "`{hgvs}`");
+            assert!(!spdi.deletion_is_length(), "`{hgvs}`");
+        }
+    }
+
+    /// `spdi_to_hgvs` on the length form yields the bare `del` / `delins` its
+    /// interval determines, and the reference-free round trip closes.
+    #[test]
+    fn test_spdi_to_hgvs_length_form() {
+        for (spdi, expected) in [
+            ("NC_000001.11:99:3:", "NC_000001.11:g.100_102del"),
+            ("NC_000001.11:99:1:", "NC_000001.11:g.100del"),
+            ("NC_000001.11:99:3:TTCC", "NC_000001.11:g.100_102delinsTTCC"),
+            // Same length both sides: still a delins, the reference bases are
+            // unknown so it cannot be a substitution.
+            ("NC_000001.11:99:1:T", "NC_000001.11:g.100delinsT"),
+            ("NC_000001.11:99:2:TT", "NC_000001.11:g.100_101delinsTT"),
+            // Zero length: a pure insertion, exactly as `99::ATG`.
+            ("NC_000001.11:99:0:ATG", "NC_000001.11:g.99_100insATG"),
+            ("NC_012920.1:99:3:", "NC_012920.1:m.100_102del"),
+        ] {
+            let parsed: SpdiVariant = spdi.parse().unwrap();
+            let hgvs =
+                spdi_to_hgvs(&parsed).unwrap_or_else(|e| panic!("`{spdi}` must convert: {e}"));
+            assert_eq!(hgvs.to_string(), expected, "`{spdi}`");
+            // And back: HGVS -> SPDI reproduces the same value. For the
+            // zero-length row that is the sequence-form insertion, which a zero
+            // length equals.
+            let back = hgvs_to_spdi_simple(&hgvs).unwrap();
+            assert_eq!(back, parsed, "`{spdi}`");
+            assert_eq!(
+                back.deletion_is_length(),
+                parsed.deleted_len() > 0,
+                "`{spdi}`"
+            );
+        }
+    }
+
+    /// A zero-width length-form triple names no bases, exactly like `99::`.
+    #[test]
+    fn test_spdi_to_hgvs_zero_width_length_form_is_refused() {
+        let parsed: SpdiVariant = "NC_000001.11:99:0:".parse().unwrap();
         assert!(matches!(
-            result,
-            Err(ConversionError::MissingReferenceData { .. })
+            spdi_to_hgvs(&parsed),
+            Err(ConversionError::UnsupportedEditType { .. })
         ));
     }
 
+    /// A length the caller wrote cannot overflow the interval arithmetic.
     #[test]
-    fn test_hgvs_to_spdi_delins_without_ref() {
-        // Without reference data, delins with unknown deletion sequence returns error
-        let hgvs = parse_hgvs("NC_000001.11:g.100_102delinsTTCC").unwrap();
-        let result = hgvs_to_spdi_simple(&hgvs);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("unknown"));
+    fn test_spdi_to_hgvs_length_form_overflow_declines() {
+        let parsed = SpdiVariant::with_deletion_length("NC_000001.11", 99, u64::MAX, "");
+        assert!(matches!(
+            spdi_to_hgvs(&parsed),
+            Err(ConversionError::InvalidPosition { .. })
+        ));
+    }
+
+    /// Nor can the position: `u64::MAX` has no 1-based position. It used to
+    /// wrap to `g.0…` in release and panic in debug, whatever the shape —
+    /// including the inversion-recovery arm, whose span was also unchecked.
+    #[test]
+    fn test_spdi_to_hgvs_position_overflow_declines() {
+        for spdi in [
+            SpdiVariant::new("NC_000001.11", u64::MAX, "A", "G"),
+            SpdiVariant::new("NC_000001.11", u64::MAX, "A", ""),
+            SpdiVariant::new("NC_000001.11", u64::MAX, "", "A"),
+            SpdiVariant::new("NC_000001.11", u64::MAX, "AC", "GT"),
+            SpdiVariant::with_deletion_length("NC_000001.11", u64::MAX, 2, ""),
+            "NC_000001.11:18446744073709551615:A:G".parse().unwrap(),
+        ] {
+            let err = spdi_to_hgvs(&spdi).expect_err(&format!("`{spdi}` must decline"));
+            assert!(
+                matches!(err, ConversionError::InvalidPosition { .. }),
+                "`{spdi}`: {err}"
+            );
+        }
+        // One short of the end converts the inversion-recovery shape's span
+        // only if it fits: `AC`->`GT` at `u64::MAX - 1` would end at 2^64.
+        let inv = SpdiVariant::new("NC_000001.11", u64::MAX - 1, "AC", "GT");
+        assert!(matches!(
+            spdi_to_hgvs(&inv),
+            Err(ConversionError::InvalidPosition { .. })
+        ));
+    }
+
+    /// With a provider that reports the contig's length, a span running past
+    /// its end is refused; within it, the bare form is unchanged.
+    #[test]
+    fn test_spdi_to_hgvs_with_ref_refuses_a_span_past_the_contig_end() {
+        use crate::reference::mock::MockProvider;
+        let mut provider = MockProvider::new();
+        provider.add_genomic_sequence("NC_000001.11", "N".repeat(103));
+        for spdi in ["NC_000001.11:99:5:", "NC_000001.11:99:NNNNN:"] {
+            let parsed: SpdiVariant = spdi.parse().unwrap();
+            let err = spdi_to_hgvs_with_ref(&parsed, &provider)
+                .expect_err(&format!("`{spdi}` runs past a 103-base contig"));
+            assert!(
+                matches!(err, ConversionError::InvalidPosition { .. }),
+                "`{spdi}`: {err}"
+            );
+        }
+        let fits: SpdiVariant = "NC_000001.11:99:4:".parse().unwrap();
+        assert_eq!(
+            spdi_to_hgvs_with_ref(&fits, &provider).unwrap().to_string(),
+            "NC_000001.11:g.100_103del"
+        );
+        // A provider that knows no length for the accession skips the check.
+        let far: SpdiVariant = "NC_000002.12:99:500:".parse().unwrap();
+        assert_eq!(
+            spdi_to_hgvs_with_ref(&far, &provider).unwrap().to_string(),
+            "NC_000002.12:g.100_599del"
+        );
+    }
+
+    /// An insertion needs a base on each side, so on a 103-base contig an
+    /// insertion at interbase 103 (after the last base) or beyond is refused,
+    /// whatever its length; one between bases 102 and 103 still converts.
+    #[test]
+    fn test_spdi_to_hgvs_with_ref_refuses_an_insertion_past_the_contig_end() {
+        use crate::reference::mock::MockProvider;
+        let mut provider = MockProvider::new();
+        provider.add_genomic_sequence("NC_000001.11", "N".repeat(103));
+        let long = "A".repeat(105);
+        for spdi in [
+            format!("NC_000001.11:103:0:{long}"),
+            format!("NC_000001.11:104:0:{long}"),
+            "NC_000001.11:103::T".to_string(),
+            "NC_000001.11:104::T".to_string(),
+        ] {
+            let parsed: SpdiVariant = spdi.parse().unwrap();
+            let err = spdi_to_hgvs_with_ref(&parsed, &provider)
+                .expect_err(&format!("`{spdi}` inserts past a 103-base contig"));
+            assert!(
+                matches!(
+                    &err,
+                    ConversionError::InvalidPosition { description }
+                        if description.contains("does not exist")
+                            && description.contains("(103 bases)")
+                ),
+                "`{spdi}`: {err}"
+            );
+        }
+        let fits: SpdiVariant = "NC_000001.11:102::T".parse().unwrap();
+        assert_eq!(
+            spdi_to_hgvs_with_ref(&fits, &provider).unwrap().to_string(),
+            "NC_000001.11:g.102_103insT"
+        );
+    }
+
+    /// A terminal insertion that copies its 5' flank is a dup, which needs no
+    /// base to its right, so it converts where the insertion form would be
+    /// refused. On a contig ending `...ATG`, `103::G` is `g.103dupG` and
+    /// `103::TG` is `g.102_103dupTG`; `103::C` stays an insertion and is refused.
+    #[test]
+    fn test_spdi_to_hgvs_with_ref_accepts_a_terminal_duplication() {
+        use crate::reference::mock::MockProvider;
+        let mut provider = MockProvider::new();
+        let mut contig = "N".repeat(100);
+        contig.push_str("ATG");
+        provider.add_genomic_sequence("NC_000001.11", &contig);
+        for (spdi, expected) in [
+            ("NC_000001.11:103::G", "NC_000001.11:g.103dupG"),
+            ("NC_000001.11:103::TG", "NC_000001.11:g.102_103dupTG"),
+        ] {
+            let parsed: SpdiVariant = spdi.parse().unwrap();
+            let hgvs = spdi_to_hgvs_with_ref(&parsed, &provider)
+                .unwrap_or_else(|e| panic!("`{spdi}` is a terminal dup: {e}"));
+            assert_eq!(hgvs.to_string(), expected, "`{spdi}`");
+        }
+        for spdi in ["NC_000001.11:103::C", "NC_000001.11:104::G"] {
+            let parsed: SpdiVariant = spdi.parse().unwrap();
+            let err = spdi_to_hgvs_with_ref(&parsed, &provider)
+                .expect_err(&format!("`{spdi}` has no right flank and is no dup"));
+            assert!(
+                matches!(
+                    &err,
+                    ConversionError::InvalidPosition { description }
+                        if description.contains("does not exist")
+                ),
+                "`{spdi}`: {err}"
+            );
+        }
+    }
+
+    /// With a reference, the length form still converts to the bare form; the
+    /// reference is consulted only for dup recovery on insertions.
+    #[test]
+    fn test_spdi_to_hgvs_with_ref_length_form_stays_bare() {
+        use crate::reference::mock::MockProvider;
+        let mut provider = MockProvider::new();
+        let mut contig = "N".repeat(99);
+        contig.push_str("ATGC");
+        provider.add_genomic_sequence("NC_000001.11", &contig);
+        for (spdi, expected) in [
+            ("NC_000001.11:99:3:", "NC_000001.11:g.100_102del"),
+            ("NC_000001.11:99:3:TT", "NC_000001.11:g.100_102delinsTT"),
+        ] {
+            let parsed: SpdiVariant = spdi.parse().unwrap();
+            let hgvs = spdi_to_hgvs_with_ref(&parsed, &provider).unwrap();
+            assert_eq!(hgvs.to_string(), expected, "`{spdi}`");
+        }
     }
 
     #[test]
@@ -4389,12 +4953,15 @@ mod tests {
 
     #[test]
     fn hgvs_to_spdi_simple_pins_existing_short_form_failures() {
-        // The simple (no-provider) entry point continues to err on the
-        // three short-form cases, matching the existing audit pin.
+        // The simple (no-provider) entry point still errs on the short forms
+        // whose triple needs the bases themselves: a dup and an inversion insert
+        // them, an identity re-inserts them. A short-form deletion and delins no
+        // longer do: they convert to the length form (#2307), pinned by
+        // `test_hgvs_to_spdi_deletion_without_seq`.
         for input in [
-            "NC_000001.11:g.100_102del",
             "NC_000001.11:g.100_102dup",
-            "NC_000001.11:g.100_102delinsTTCC",
+            "NC_000001.11:g.100_102inv",
+            "NC_000001.11:g.100_102=",
         ] {
             let hgvs = parse_hgvs(input).unwrap();
             let r = hgvs_to_spdi_simple(&hgvs);
@@ -4636,14 +5203,13 @@ mod tests {
         assert_eq!(back.deletion, "A");
         assert_eq!(back.insertion, "G");
 
-        // Test multi-base delins - without reference data, the roundtrip
-        // cannot reconstruct the deletion sequence and returns an error
+        // Multi-base delins: `spdi_to_hgvs` drops the deleted bases, so without
+        // reference data the way back cannot reconstruct them. It returns the
+        // length form over the same span (#2307) — it used to return an error.
         let spdi_delins = SpdiVariant::new("NC_000001.11", 100, "ACGT", "TGCA");
         let hgvs_delins = spdi_to_hgvs(&spdi_delins).unwrap();
-        let back_delins = hgvs_to_spdi_simple(&hgvs_delins);
-
-        // Without reference, this should fail since the deletion sequence is unknown
-        assert!(back_delins.is_err());
+        let back_delins = hgvs_to_spdi_simple(&hgvs_delins).unwrap();
+        assert_eq!(back_delins.to_string(), "NC_000001.11:100:4:TGCA");
     }
 
     #[test]
@@ -5251,15 +5817,12 @@ mod tests {
     }
 
     #[test]
-    fn test_hgvs_to_spdi_simple_mt_deletion_without_seq_needs_ref() {
-        // Without an explicit deleted sequence, the simple path can't supply
-        // the SPDI deletion field — same as g.
+    fn test_hgvs_to_spdi_simple_mt_deletion_without_seq_uses_length_form() {
+        // Without an explicit deleted sequence, the simple path cannot supply
+        // the deleted bases, so it emits SPDI's length form — same as g. (#2307).
         let hgvs = parse_hgvs("NC_012920.1:m.3243_3245del").unwrap();
-        let result = hgvs_to_spdi_simple(&hgvs);
-        assert!(matches!(
-            result,
-            Err(ConversionError::MissingReferenceData { .. })
-        ));
+        let spdi = hgvs_to_spdi_simple(&hgvs).unwrap();
+        assert_eq!(spdi.to_string(), "NC_012920.1:3242:3:");
     }
 
     #[test]
@@ -5797,6 +6360,35 @@ mod tests {
             matches!(result, Err(ConversionError::InvalidPosition { .. })),
             "over-length exonic coding r.N must decline with InvalidPosition, got {result:?}"
         );
+    }
+
+    /// On a coding transcript `r.N` counts from the CDS start (#469), which
+    /// the provider-free path cannot place, so an unspelled `r.` deletion or
+    /// delins there declines rather than taking the length form at a
+    /// transcript-absolute position. With the provider, `NM_TEST.1:r.1del`
+    /// sits at 5 (CDS start 6), where the provider-free path would have
+    /// written 0. A non-coding `NR_` transcript keeps the length form, pinned
+    /// by `test_hgvs_to_spdi_deletion_without_seq`.
+    #[test]
+    fn test_hgvs_to_spdi_simple_declines_an_unspelled_coding_rna_deletion() {
+        for hgvs in [
+            "NM_TEST.1:r.1del",
+            "NM_TEST.1:r.1_3del",
+            "NM_TEST.1:r.1_3delinsuu",
+        ] {
+            let result = hgvs_to_spdi_simple(&parse_hgvs(hgvs).unwrap());
+            assert!(
+                matches!(
+                    &result,
+                    Err(ConversionError::MissingReferenceData { description })
+                        if description.contains("CDS start")
+                ),
+                "`{hgvs}` must decline without a provider, got {result:?}"
+            );
+        }
+        let provider = make_test_provider();
+        let spdi = hgvs_to_spdi(&parse_hgvs("NM_TEST.1:r.1del").unwrap(), &provider).unwrap();
+        assert_eq!(spdi.to_string(), "NM_TEST.1:5:T:");
     }
 
     #[test]

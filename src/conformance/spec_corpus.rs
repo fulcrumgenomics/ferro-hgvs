@@ -1168,6 +1168,12 @@ pub fn triples_of(
     let mut triples = Vec::with_capacity(members.len());
     for member in &members {
         let triple = hgvs_to_spdi(member, provider).ok()?;
+        // The applier below reads the deleted bases, which SPDI's length form
+        // (#2307) does not carry; the provider-backed conversion always writes
+        // them, so this declines rather than read an empty `deletion` as none.
+        if triple.deletion_is_length() {
+            return None;
+        }
         triples.push((
             usize::try_from(triple.position).ok()?,
             triple.deletion.clone(),
