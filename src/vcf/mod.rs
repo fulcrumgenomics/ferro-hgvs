@@ -7,6 +7,7 @@ mod annotate;
 mod annotator;
 mod batch;
 mod from_hgvs;
+mod line;
 mod parser;
 mod record;
 mod to_hgvs;
@@ -25,6 +26,10 @@ pub use annotator::{
 };
 pub use batch::{BatchConfig, BatchProcessor, BatchStats};
 pub use from_hgvs::{genomic_hgvs_to_vcf, HgvsToVcfConverter, VcfConversionResult};
+pub use line::{
+    parse_vcf_line, parse_vcf_line_extended, parse_vcf_line_extended_with_build,
+    parse_vcf_line_with_build,
+};
 pub use parser::{open_vcf, parse_vcf_string, split_multiallelic, VcfHeader, VcfReader};
 pub use record::{
     is_reserved_allele, percent_decode_info_value, percent_encode_info_value, InfoValue, VcfRecord,

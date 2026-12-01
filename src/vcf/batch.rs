@@ -12,16 +12,23 @@ use crate::reference::loader::TranscriptDb;
 use super::annotate::{
     generate_info_header_lines, is_annotation_info_header_line, VcfAnnotator, VCF_FILEFORMAT_LINE,
 };
+use super::line::parse_vcf_line_with_build;
 use super::record::VcfRecord;
 
 /// Statistics from batch processing
+///
+/// [`BatchProcessor`] counts every record it adds to `total` in exactly one
+/// of `annotated` or `failed`, so its stats satisfy
+/// `annotated + failed == total`.
 #[derive(Debug, Clone, Default)]
 pub struct BatchStats {
-    /// Total records processed
+    /// Total records processed, including data lines
+    /// [`process_stream`](BatchProcessor::process_stream) skipped because they
+    /// failed to parse
     pub total: usize,
     /// Successfully annotated records
     pub annotated: usize,
-    /// Records that failed annotation
+    /// Records that failed to parse or to annotate
     pub failed: usize,
     /// Records with no overlapping transcripts
     pub no_transcripts: usize,
@@ -44,6 +51,9 @@ impl BatchStats {
     }
 
     /// Record an error, storing up to MAX_STORED_ERRORS messages
+    ///
+    /// This increments `failed` only; a caller counting a new record must
+    /// also increment `total`.
     pub fn record_error(&mut self, error: &crate::error::FerroError) {
         self.failed += 1;
         if self.errors.len() < MAX_STORED_ERRORS {
@@ -117,6 +127,23 @@ pub struct BatchProcessor<'a> {
 
 impl<'a> BatchProcessor<'a> {
     /// Create a new batch processor
+    ///
+    /// Records read by [`process_stream`](Self::process_stream) and
+    /// [`process_file`](Self::process_file) are tagged with `db.genome_build`,
+    /// the build the database's genomic coordinates are in, so anything that
+    /// derives a genomic accession from a record (e.g. `chr1` → `NC_000001.10`
+    /// on GRCh37) uses the database's build rather than a fixed default.
+    /// Records handed to [`process_record`](Self::process_record) or
+    /// [`process_batch`](Self::process_batch) are the caller's and keep the
+    /// build they already carry.
+    ///
+    /// A database whose build is [`GenomeBuild::Unknown`] tags its records
+    /// `Unknown` too, rather than falling back to GRCh38: a genomic accession
+    /// lookup on such a record then fails instead of naming a build the
+    /// coordinates may not be in. The loaders default to GRCh38, so this
+    /// arises only when a caller sets `Unknown` explicitly.
+    ///
+    /// [`GenomeBuild::Unknown`]: crate::reference::transcript::GenomeBuild::Unknown
     pub fn new(db: &'a TranscriptDb) -> Self {
         Self {
             db,
@@ -202,13 +229,15 @@ impl<'a> BatchProcessor<'a> {
             }
 
             // Parse record
-            let record = match parse_vcf_line(&line) {
+            let record = match self.parse_line(&line) {
                 Ok(r) => r,
                 Err(e) => {
                     if !self.config.skip_failed {
                         return Err(e);
                     }
-                    // Store error for reporting even when skipping
+                    // Count the dropped line and store its error, so the
+                    // stats account for every data line read
+                    self.stats.total += 1;
                     self.stats.record_error(&e);
                     continue;
                 }
@@ -236,6 +265,16 @@ impl<'a> BatchProcessor<'a> {
 
         buf_writer.flush()?;
         Ok(self.stats.clone())
+    }
+
+    /// Parse one VCF data line, tagging the record with the database's build.
+    ///
+    /// The build comes from the [`TranscriptDb`] rather than from
+    /// [`BatchConfig`]: the records are only ever resolved against this
+    /// database's coordinates, so a separate setting could only disagree with
+    /// it.
+    fn parse_line(&self, line: &str) -> Result<VcfRecord, FerroError> {
+        parse_vcf_line_with_build(line, self.db.genome_build)
     }
 
     /// Write a batch of records to the writer
@@ -275,48 +314,6 @@ impl<'a> BatchProcessor<'a> {
     }
 }
 
-/// Parse a single VCF line into a record
-fn parse_vcf_line(line: &str) -> Result<VcfRecord, FerroError> {
-    use crate::reference::transcript::GenomeBuild;
-
-    let fields: Vec<&str> = line.split('\t').collect();
-    if fields.len() < 5 {
-        return Err(FerroError::Parse {
-            msg: "Invalid VCF line: not enough fields".to_string(),
-            pos: 0,
-            diagnostic: None,
-        });
-    }
-
-    let chrom = fields[0].to_string();
-    let pos: u64 = fields[1].parse().map_err(|_| FerroError::Parse {
-        msg: "Invalid position".to_string(),
-        pos: 0,
-        diagnostic: None,
-    })?;
-    let id = if fields[2] == "." {
-        None
-    } else {
-        Some(fields[2].to_string())
-    };
-    let reference = fields[3].to_string();
-    let alternate: Vec<String> = fields[4].split(',').map(|s| s.to_string()).collect();
-
-    Ok(VcfRecord {
-        chrom,
-        pos,
-        id,
-        reference,
-        alternate,
-        quality: None,
-        filter: None,
-        info: Default::default(),
-        format: None,
-        samples: Vec::new(),
-        genome_build: GenomeBuild::GRCh38,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +351,91 @@ mod tests {
         db
     }
 
+    /// #2301: the batch path tagged every record GRCh38 whatever the
+    /// database's build. Records must carry the database's build, and must
+    /// follow it to every value rather than being pinned to one.
+    #[test]
+    fn parse_line_tags_records_with_the_database_build() {
+        let line = "chr1\t12345\t.\tA\tG\t.\t.\t.";
+        for build in [
+            GenomeBuild::GRCh37,
+            GenomeBuild::GRCh38,
+            GenomeBuild::Unknown,
+        ] {
+            let db = TranscriptDb::with_build(build);
+            let record = BatchProcessor::new(&db).parse_line(line).unwrap();
+            assert_eq!(record.genome_build, build);
+        }
+    }
+
+    /// An `Unknown`-build database is not silently treated as GRCh38: the
+    /// genomic accession lookup on its records fails rather than naming the
+    /// GRCh38 chromosome.
+    #[test]
+    fn unknown_database_build_is_not_replaced_by_grch38() {
+        use crate::vcf::to_hgvs::vcf_to_genomic_hgvs;
+
+        let db = TranscriptDb::with_build(GenomeBuild::Unknown);
+        let record = BatchProcessor::new(&db)
+            .parse_line("chr1\t12345\t.\tA\tG")
+            .unwrap();
+        let result = vcf_to_genomic_hgvs(&record, 0);
+        let Err(FerroError::ConversionError { msg }) = &result else {
+            panic!("expected `Err(FerroError::ConversionError {{ msg }})`, got {result:?}");
+        };
+        assert_eq!(
+            msg,
+            "no RefSeq genomic accession for contig 'chr1' on Unknown"
+        );
+    }
+
+    /// `process_stream` parses data lines through the shared build-aware
+    /// parser. The build itself does not reach the stream's output (the
+    /// annotator never reads it), so this pins the observable half: a
+    /// malformed line is reported with the shared parser's wording, both when
+    /// it is skipped and when it aborts the stream.
+    #[test]
+    fn process_stream_reports_parse_errors_from_the_shared_parser() {
+        let db = TranscriptDb::with_build(GenomeBuild::GRCh37);
+        let line = "chr1\tnotanumber\t.\tA\tG";
+        let expected = parse_vcf_line_with_build(line, GenomeBuild::GRCh37)
+            .unwrap_err()
+            .to_string();
+        assert!(expected.contains("Invalid position 'notanumber': not a valid integer"));
+
+        let mut skipping =
+            BatchProcessor::new(&db).with_config(BatchConfig::new().skip_failed(true));
+        let stats = skipping
+            .process_stream(format!("{line}\n").as_bytes(), Vec::new())
+            .unwrap();
+        assert_eq!(stats.errors, vec![expected.clone()]);
+
+        let mut strict =
+            BatchProcessor::new(&db).with_config(BatchConfig::new().skip_failed(false));
+        let err = strict
+            .process_stream(format!("{line}\n").as_bytes(), Vec::new())
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+    }
+
+    /// A data line dropped for failing to parse is counted in `total` as well
+    /// as `failed`, so `success_rate` cannot report 100% while lines are lost.
+    #[test]
+    fn process_stream_counts_unparseable_lines_in_total() {
+        let db = create_test_db();
+        let mut processor =
+            BatchProcessor::new(&db).with_config(BatchConfig::new().skip_failed(true));
+
+        let input = b"##header\nchr1\tinvalidpos\t.\tA\tG\t.\t.\t.\nchr1\t1050\t.\tA\tG\t.\t.\t.\n";
+        let stats = processor.process_stream(&input[..], Vec::new()).unwrap();
+
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.annotated, 1);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.annotated + stats.failed, stats.total);
+        assert!((stats.success_rate() - 0.5).abs() < 0.001);
+    }
+
     #[test]
     fn test_batch_stats() {
         let mut stats = BatchStats::default();
@@ -381,24 +463,6 @@ mod tests {
         let record = VcfRecord::snv("chr1", 1050, 'A', 'G');
         let result = processor.process_record(&record);
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_parse_vcf_line() {
-        let line = "chr1\t12345\t.\tA\tG\t.\t.\t.";
-        let record = parse_vcf_line(line).unwrap();
-        assert_eq!(record.chrom, "chr1");
-        assert_eq!(record.pos, 12345);
-        assert_eq!(record.reference, "A");
-        assert_eq!(record.alternate, vec!["G"]);
-    }
-
-    #[test]
-    fn test_parse_vcf_line_multiallelic() {
-        let line = "chr1\t12345\trs123\tA\tG,C\t.\t.\t.";
-        let record = parse_vcf_line(line).unwrap();
-        assert_eq!(record.id, Some("rs123".to_string()));
-        assert_eq!(record.alternate, vec!["G", "C"]);
     }
 
     // ===== BatchStats Extended Tests =====
@@ -532,58 +596,6 @@ mod tests {
 
         // Should still succeed but without annotation
         assert!(result.is_ok());
-    }
-
-    // ===== parse_vcf_line Extended Tests =====
-
-    #[test]
-    fn test_parse_vcf_line_too_few_fields() {
-        let line = "chr1\t12345\t.\tA";
-        let result = parse_vcf_line(line);
-        let Err(FerroError::Parse { msg, .. }) = &result else {
-            panic!("expected `Err(FerroError::Parse {{ msg, .. }})`, got {result:?}");
-        };
-        assert!(msg.contains("not enough fields"));
-    }
-
-    #[test]
-    fn test_parse_vcf_line_invalid_position() {
-        let line = "chr1\tnotanumber\t.\tA\tG";
-        let result = parse_vcf_line(line);
-        let Err(FerroError::Parse { msg, .. }) = &result else {
-            panic!("expected `Err(FerroError::Parse {{ msg, .. }})`, got {result:?}");
-        };
-        assert!(msg.contains("Invalid position"));
-    }
-
-    #[test]
-    fn test_parse_vcf_line_with_id() {
-        let line = "chr1\t12345\trs12345\tA\tG";
-        let record = parse_vcf_line(line).unwrap();
-        assert_eq!(record.id, Some("rs12345".to_string()));
-    }
-
-    #[test]
-    fn test_parse_vcf_line_deletion() {
-        let line = "chr1\t12345\t.\tATG\tA";
-        let record = parse_vcf_line(line).unwrap();
-        assert_eq!(record.reference, "ATG");
-        assert_eq!(record.alternate, vec!["A"]);
-    }
-
-    #[test]
-    fn test_parse_vcf_line_insertion() {
-        let line = "chr1\t12345\t.\tA\tATGC";
-        let record = parse_vcf_line(line).unwrap();
-        assert_eq!(record.reference, "A");
-        assert_eq!(record.alternate, vec!["ATGC"]);
-    }
-
-    #[test]
-    fn test_parse_vcf_line_symbolic_alt() {
-        let line = "chr1\t12345\t.\tA\t<DEL>";
-        let record = parse_vcf_line(line).unwrap();
-        assert_eq!(record.alternate, vec!["<DEL>"]);
     }
 
     // ===== Stream Processing Tests =====
