@@ -222,6 +222,40 @@ fn annotate_is_frameshift(variant: &HgvsVariant) -> bool {
     len != 0 && len % 3 != 0
 }
 
+/// Whether a CDS edit whose length is read from its span (a deletion,
+/// delins or duplication) may run from the CDS, or the 5' UTR, into the 3' UTR,
+/// so that its span cannot be computed without the CDS length.
+fn crosses_the_stop_codon(v: &crate::hgvs::variant::CdsVariant) -> bool {
+    let reads_span = matches!(
+        v.loc_edit.edit.inner(),
+        Some(
+            NaEdit::Deletion { .. }
+                | NaEdit::NPaddedDeletion { .. }
+                | NaEdit::Delins { .. }
+                | NaEdit::Duplication { .. }
+                | NaEdit::DupIns { .. }
+        )
+    );
+    // Keep both possible zones: (300_*1) can lie before or in the 3' UTR,
+    // whereas both limits in (300_301) are before it.
+    let zones = |boundary: &crate::hgvs::interval::UncertainBoundary<CdsPos>| {
+        use crate::hgvs::interval::UncertainBoundary;
+        let zone = |p: &CdsPos| p.special.is_none().then_some(p.utr3);
+        match boundary {
+            UncertainBoundary::Single(pos) => pos.inner().map(|p| (!p.utr3, p.utr3)),
+            UncertainBoundary::Range { start, end } => {
+                let start = start.inner().and_then(zone)?;
+                let end = end.inner().and_then(zone)?;
+                Some((!start || !end, start || end))
+            }
+        }
+    };
+    let location = &v.loc_edit.location;
+    let (start_before, start_in) = zones(&location.start).unwrap_or((false, false));
+    let (end_before, end_in) = zones(&location.end).unwrap_or((false, false));
+    reads_span && (start_before || end_before) && (start_in || end_in)
+}
+
 /// Determine the consequence from an HGVS annotation
 pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
     // Check for non-coding
@@ -230,6 +264,28 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
             return Consequence::Intronic;
         }
         return Consequence::NonCoding;
+    }
+
+    // A coding-transcript edit that the converter found covering a canonical
+    // donor or acceptor base is `SpliceSite`. The converter tests a range on
+    // its genomic interval, not on the offsets in the string, so a deletion
+    // from an exon deep into the intron (`c.51_52-400del`, which removes +1)
+    // is seen, and so is one whose ends are both exonic (`c.51_52del`, a
+    // whole intron with its flanking bases, which is not intronic). An
+    // insertion or identity never carries this call for a base it does not
+    // change: the converter derives theirs from the flanks, which the
+    // intronic branch below reads with its own rules.
+    if !matches!(
+        &ann.variant,
+        HgvsVariant::Cds(v) if matches!(
+            v.loc_edit.edit.inner(),
+            Some(NaEdit::Insertion { .. }) | Some(NaEdit::Identity { .. })
+        )
+    ) && matches!(
+        ann.intronic_consequence,
+        Some(IntronicConsequence::SpliceDonorVariant | IntronicConsequence::SpliceAcceptorVariant)
+    ) {
+        return Consequence::SpliceSite;
     }
 
     // Check if intronic
@@ -247,7 +303,7 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
         // also reports `SpliceRegionVariant` for an insertion with both flanks
         // at +7 to +20 (or -20 to -13), from the offset alone; that one stays
         // intronic (`c.51+7_51+8insT`), as any other edit there does. Other
-        // edits keep the string match below until #2304.
+        // edits are handled below.
         if let HgvsVariant::Cds(v) = &ann.variant {
             if matches!(
                 v.loc_edit.edit.inner(),
@@ -271,6 +327,8 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
             }
         }
 
+        // Any other edit that covers a canonical site was returned above.
+        // Every other call keeps the string match below until #2304.
         // Check for splice site (within 2bp of exon boundary)
         let hgvs = ann.hgvs_string();
         if hgvs.contains("+1") || hgvs.contains("+2") || hgvs.contains("-1") || hgvs.contains("-2")
@@ -297,18 +355,18 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
     // names the two bases it falls between, so one flank in a UTR is enough:
     // `c.-1_1insT` sits before c.1 and `c.302_*1insT` after the stop codon's
     // last base, and either leaves the coding sequence intact.
+    // Any other edit needs both boundaries to be known: a boundary given as an
+    // uncertain range (`(300_301)`) is not classified, so the other boundary
+    // alone cannot place the whole interval in a UTR.
     if let HgvsVariant::Cds(v) = &ann.variant {
         let location = &v.loc_edit.location;
-        let ends: Vec<&CdsPos> = [location.start.inner(), location.end.inner()]
-            .into_iter()
-            .flatten()
-            .collect();
+        let (start, end) = (location.start.inner(), location.end.inner());
         let insertion = matches!(v.loc_edit.edit.inner(), Some(NaEdit::Insertion { .. }));
         let in_utr = |in_region: fn(&CdsPos) -> bool| {
             if insertion {
-                ends.iter().any(|p| in_region(p))
+                [start, end].into_iter().flatten().any(in_region)
             } else {
-                !ends.is_empty() && ends.iter().all(|p| in_region(p))
+                matches!((start, end), (Some(s), Some(e)) if in_region(s) && in_region(e))
             }
         };
         if in_utr(|p| p.special.is_none() && !p.utr3 && p.base < 0) {
@@ -346,6 +404,18 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
             // non-indel edits (substitution, inversion, repeat, conversion,
             // etc.) have no frame change we can classify here without protein
             // prediction, so they fall through to `Unknown`.
+            //
+            // A span from `c.N` to `c.*M` across the stop codon has no
+            // length the annotation can read: `*M` counts from the end of the
+            // CDS, whose length is not carried here, so `end - start + 1` on
+            // the raw numbers is meaningless (`c.302_*1` would read as -300).
+            // A deletion, delins or duplication over such a span (one that
+            // reads the span for its length) is not given a frame call.
+            // An insertion's length is its inserted sequence; one between
+            // the stop codon and the 3' UTR was classified above.
+            if crosses_the_stop_codon(v) {
+                return Consequence::Unknown;
+            }
             match v.loc_edit.edit.inner() {
                 Some(NaEdit::Insertion { .. }) | Some(NaEdit::BreakpointInsertion { .. }) => {
                     if annotate_is_frameshift(&ann.variant) {
@@ -1172,6 +1242,57 @@ mod tests {
         ));
     }
 
+    /// A deletion from an exon deep into the intron removes the +1 base; the
+    /// converter calls it a donor variant from its genomic interval, and that
+    /// call is read rather than the `-400` in the string.
+    #[test]
+    fn test_determine_consequence_intronic_deletion_uses_the_canonical_call() {
+        use crate::hgvs::parser::parse_hgvs;
+
+        let ann = |hgvs: &str, typed: Option<IntronicConsequence>| HgvsAnnotation {
+            variant: parse_hgvs(hgvs).unwrap(),
+            gene_symbol: None,
+            transcript_accession: Some("NM_000088.3".to_string()),
+            is_coding: true,
+            is_intronic: true,
+            mane_status: ManeStatus::None,
+            intron_number: Some(1),
+            intron_position: None,
+            intronic_consequence: typed,
+        };
+        for (hgvs, typed) in [
+            (
+                "NM_000088.3:c.51_52-400del",
+                IntronicConsequence::SpliceDonorVariant,
+            ),
+            (
+                "NM_000088.3:c.52-400_52delinsA",
+                IntronicConsequence::SpliceAcceptorVariant,
+            ),
+        ] {
+            assert_eq!(
+                determine_consequence(&ann(hgvs, Some(typed))),
+                Consequence::SpliceSite,
+                "{hgvs}"
+            );
+        }
+        // Both ends exonic: a whole intron with its flanking bases.
+        let mut whole = ann(
+            "NM_000088.3:c.51_52del",
+            Some(IntronicConsequence::SpliceDonorVariant),
+        );
+        whole.is_intronic = false;
+        assert_eq!(determine_consequence(&whole), Consequence::SpliceSite);
+        // Other calls keep the string match (#2304).
+        assert_eq!(
+            determine_consequence(&ann(
+                "NM_000088.3:c.51+400_51+410del",
+                Some(IntronicConsequence::IntronVariant)
+            )),
+            Consequence::Intronic
+        );
+    }
+
     #[test]
     fn test_determine_consequence_intronic() {
         use crate::hgvs::parser::parse_hgvs;
@@ -1485,7 +1606,11 @@ mod tests {
     fn coding_consequence(hgvs: &str) -> Consequence {
         use crate::hgvs::parser::parse_hgvs;
 
-        let variant = parse_hgvs(hgvs).unwrap();
+        coding_variant_consequence(parse_hgvs(hgvs).unwrap())
+    }
+
+    /// Classify a coding annotation, including edits built programmatically.
+    fn coding_variant_consequence(variant: HgvsVariant) -> Consequence {
         let ann = HgvsAnnotation {
             variant,
             gene_symbol: Some("COL1A1".to_string()),
@@ -1591,6 +1716,101 @@ mod tests {
         for (hgvs, expected) in cases {
             assert_eq!(coding_consequence(hgvs), expected, "{hgvs}");
         }
+    }
+
+    /// `*M` counts from the end of the CDS, which the annotation does not
+    /// carry, so a span from the CDS into the 3' UTR has no length it can
+    /// read and gets no frame call. Wholly coding spans and `c.-1_1` keep
+    /// theirs.
+    #[test]
+    fn test_coding_indel_across_the_stop_codon_gets_no_frame_call() {
+        let cases = [
+            ("NM_000088.3:c.302_*1del", Consequence::Unknown),
+            ("NM_000088.3:c.300_*2del", Consequence::Unknown),
+            ("NM_000088.3:c.302_*1delinsA", Consequence::Unknown),
+            ("NM_000088.3:c.302_*1dup", Consequence::Unknown),
+            ("NM_000088.3:c.-2_*1del", Consequence::Unknown),
+            ("NM_000088.3:c.(300_301)_*2del", Consequence::Unknown),
+            ("NM_000088.3:c.300_(*1_*2)delinsA", Consequence::Unknown),
+            ("NM_000088.3:c.(300_301)_(*1_*2)dup", Consequence::Unknown),
+            ("NM_000088.3:c.pter_*2del", Consequence::Unknown),
+            // An insertion beside the stop codon leaves the CDS intact.
+            ("NM_000088.3:c.302_*1insT", Consequence::ThreePrimeUtr),
+            // Controls.
+            ("NM_000088.3:c.301_302del", Consequence::Frameshift),
+            ("NM_000088.3:c.*1_*3del", Consequence::ThreePrimeUtr),
+            ("NM_000088.3:c.-1_1del", Consequence::Frameshift),
+        ];
+        for (hgvs, expected) in cases {
+            assert_eq!(coding_consequence(hgvs), expected, "{hgvs}");
+        }
+    }
+
+    #[test]
+    fn test_mixed_zone_boundaries_get_no_span_based_frame_call() {
+        use crate::hgvs::edit::{InsertedSequence, RepeatCount};
+        use crate::hgvs::uncertainty::Mu;
+
+        for location in [
+            "(300_*1)_*2",
+            "300_(301_*2)",
+            "(300_*1)_(301_*2)",
+            "(300_*1)_(*2_*3)",
+            "(299_300)_(301_*2)",
+            "(300_*1)_?",
+            "?_(300_*1)",
+        ] {
+            for edit in ["del", "delinsA", "dup"] {
+                let input = format!("NM_000088.3:c.{location}{edit}");
+                assert_eq!(coding_consequence(&input), Consequence::Unknown, "{input}");
+            }
+            // Dupins is an internal edit, not accepted HGVS input syntax.
+            for edit in [
+                NaEdit::DupIns {
+                    sequence: InsertedSequence::Literal("A".parse().unwrap()),
+                },
+                NaEdit::NPaddedDeletion {
+                    count: RepeatCount::Exact(2),
+                },
+            ] {
+                let mut variant =
+                    crate::parse_hgvs(&format!("NM_000088.3:c.{location}dup")).unwrap();
+                let HgvsVariant::Cds(v) = &mut variant else {
+                    panic!("expected coding variant");
+                };
+                v.loc_edit.edit = Mu::Certain(edit);
+                assert_eq!(
+                    coding_variant_consequence(variant),
+                    Consequence::Unknown,
+                    "{location} with internal span-reading edit"
+                );
+            }
+        }
+    }
+
+    /// A non-insertion is wholly in a UTR only when both of its boundaries
+    /// are known to be: an uncertain coding start (`(300_301)`) with a 3' UTR
+    /// end does not make the deletion a 3' UTR variant, nor is its length
+    /// known well enough to make a frame call across the stop codon.
+    #[test]
+    fn test_utr_call_needs_both_boundaries() {
+        assert_eq!(
+            coding_consequence("NM_000088.3:c.(300_301)_*2del"),
+            Consequence::Unknown
+        );
+        assert_eq!(
+            coding_consequence("NM_000088.3:c.-2_(1_2)del"),
+            Consequence::InframeDeletion
+        );
+        // Exact UTR points and ranges are still UTR variants.
+        assert_eq!(
+            coding_consequence("NM_000088.3:c.*2del"),
+            Consequence::ThreePrimeUtr
+        );
+        assert_eq!(
+            coding_consequence("NM_000088.3:c.-3_-2del"),
+            Consequence::FivePrimeUtr
+        );
     }
 
     #[test]
