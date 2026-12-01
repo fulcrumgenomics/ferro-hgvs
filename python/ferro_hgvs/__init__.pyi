@@ -2287,7 +2287,8 @@ class VcfRecord:
             chrom: Chromosome name (e.g., "chr7")
             pos: 1-based position
             reference: Reference allele
-            alternate: Alternate allele
+            alternate: The alternate allele, as one string. It is stored as given
+                and not split on commas, so the record always has exactly one ALT.
             id: Optional variant ID (e.g., rsID)
         """
         ...

@@ -19,6 +19,15 @@ class TestVcfRecord:
         record = ferro_hgvs.VcfRecord("chr1", 12345, "A", "G", id="rs12345")
         assert record.id == "rs12345"
 
+    def test_alternate_is_one_string_not_split(self) -> None:
+        # #2321: the constructor takes exactly one ALT string, stored as given.
+        record = ferro_hgvs.VcfRecord("chr1", 12345, "A", "G,T")
+        assert record.alternates == ["G,T"]
+
+    def test_alternate_list_is_rejected(self) -> None:
+        with pytest.raises(TypeError, match=r"argument 'alternate'"):
+            ferro_hgvs.VcfRecord("chr1", 12345, "A", ["G", "T"])  # type: ignore[arg-type]
+
     def test_snv_factory(self) -> None:
         record = ferro_hgvs.VcfRecord.snv("chr1", 12345, "A", "G")
         assert record.chrom == "chr1"
