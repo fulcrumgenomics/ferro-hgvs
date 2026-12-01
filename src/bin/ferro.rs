@@ -8,7 +8,7 @@
 use clap::{Parser, Subcommand};
 use ferro_hgvs::cli::{
     normalize_tsv_row, normalize_tsv_summary, output_error as cli_output_error,
-    output_error_with_context as cli_output_error_with_context, parse_genome_build, parse_vcf_line,
+    output_error_with_context as cli_output_error_with_context, parse_vcf_line_with_build,
     process_input_line, OutputFormat, NORMALIZE_TSV_HEADER,
 };
 use ferro_hgvs::config::{apply_override, FerroConfig, OverrideSource};
@@ -16,6 +16,7 @@ use ferro_hgvs::error_handling::{
     get_code_info, list_all_codes, list_error_codes, list_warning_codes, CodeInfo, ErrorConfig,
     ErrorMode,
 };
+use ferro_hgvs::reference::transcript::GenomeBuild;
 use ferro_hgvs::reference::TranscriptDb;
 use ferro_hgvs::vcf::{generate_info_header_lines, open_vcf, VcfAnnotator, VcfRecord};
 use ferro_hgvs::{parse_hgvs, FerroError, NormalizeConfig, Normalizer};
@@ -26,6 +27,27 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Clap value parser shared by every genome-build flag (`--build`, and liftover's
+/// `--from`/`--to`).
+///
+/// The library's `parse_genome_build` maps any spelling it does not recognise to
+/// GRCh38, so on the CLI a typo such as `b37` or `GRCh37.p13` used to run as GRCh38
+/// and exit 0. This accepts the same named spellings (GRCh37/hg19, GRCh38/hg38, in
+/// any case) and rejects everything else. It maps them itself rather than calling
+/// that lenient function, so a spelling can never pass here and still fall through
+/// to its GRCh38 default.
+fn parse_build_arg(value: &str) -> Result<GenomeBuild, String> {
+    match value.to_uppercase().as_str() {
+        "GRCH37" | "HG19" => Ok(GenomeBuild::GRCh37),
+        "GRCH38" | "HG38" => Ok(GenomeBuild::GRCh38),
+        _ => Err(
+            "unrecognised genome build; expected one of GRCh37, hg19, GRCh38, hg38 \
+             (case-insensitive)"
+                .to_string(),
+        ),
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "ferro")]
@@ -65,9 +87,9 @@ enum Commands {
         #[arg(long)]
         fasta: Option<PathBuf>,
 
-        /// Genome build (GRCh37 or GRCh38)
-        #[arg(long, default_value = "GRCh38")]
-        build: String,
+        /// Genome build: GRCh37 or GRCh38 (aliases hg19, hg38; case-insensitive)
+        #[arg(long, default_value = "GRCh38", value_parser = parse_build_arg)]
+        build: GenomeBuild,
 
         /// Use VEP-style ANN field instead of separate INFO fields
         #[arg(long)]
@@ -100,13 +122,13 @@ enum Commands {
         #[arg(long)]
         reverse_chain: Option<PathBuf>,
 
-        /// Source genome build (GRCh37 or GRCh38)
-        #[arg(long, default_value = "GRCh37")]
-        from: String,
+        /// Source genome build: GRCh37 or GRCh38 (aliases hg19, hg38; case-insensitive)
+        #[arg(long, default_value = "GRCh37", value_parser = parse_build_arg)]
+        from: GenomeBuild,
 
-        /// Target genome build (GRCh37 or GRCh38)
-        #[arg(long, default_value = "GRCh38")]
-        to: String,
+        /// Target genome build: GRCh37 or GRCh38 (aliases hg19, hg38; case-insensitive)
+        #[arg(long, default_value = "GRCh38", value_parser = parse_build_arg)]
+        to: GenomeBuild,
 
         /// Output format
         #[arg(short = 'f', long, default_value = "text", value_parser = ["text", "json"])]
@@ -194,9 +216,9 @@ enum Commands {
         #[arg(long)]
         gff: Option<PathBuf>,
 
-        /// Genome build (GRCh37 or GRCh38)
-        #[arg(long, default_value = "GRCh38")]
-        build: String,
+        /// Genome build: GRCh37 or GRCh38 (aliases hg19, hg38; case-insensitive)
+        #[arg(long, default_value = "GRCh38", value_parser = parse_build_arg)]
+        build: GenomeBuild,
     },
 
     /// Convert HGVS to VCF format
@@ -444,9 +466,9 @@ UNSTABLE EVALUATION SWITCH: FERRO_PARTITION
         #[arg(short, long)]
         output: Option<PathBuf>,
 
-        /// Genome build (GRCh37 or GRCh38)
-        #[arg(long, default_value = "GRCh38")]
-        build: String,
+        /// Genome build: GRCh37 or GRCh38 (aliases hg19, hg38; case-insensitive)
+        #[arg(long, default_value = "GRCh38", value_parser = parse_build_arg)]
+        build: GenomeBuild,
 
         /// Only include MANE transcripts
         #[arg(long)]
@@ -777,7 +799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &input,
             output.as_ref(),
             gff.as_ref(),
-            &build,
+            build,
             ann_format,
             all_transcripts,
             workers,
@@ -795,8 +817,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             input.as_ref(),
             &chain,
             reverse_chain.as_ref(),
-            &from,
-            &to,
+            from,
+            to,
             &format,
         ),
         Commands::Describe {
@@ -839,7 +861,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format,
             gff,
             build,
-        } => run_vcf_to_hgvs(&input, &format, gff.as_ref(), &build),
+        } => run_vcf_to_hgvs(&input, &format, gff.as_ref(), build),
         Commands::HgvsToVcf {
             variant,
             input,
@@ -949,7 +971,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &gff,
             fasta.as_ref(),
             output.as_ref(),
-            &build,
+            build,
             mane_only,
             transcripts.as_deref(),
             genes.as_deref(),
@@ -1082,14 +1104,11 @@ fn run_annotate_vcf(
     input: &PathBuf,
     output: Option<&PathBuf>,
     gff: Option<&PathBuf>,
-    build: &str,
+    genome_build: GenomeBuild,
     ann_format: bool,
     all_transcripts: bool,
     workers: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Parse genome build
-    let genome_build = parse_genome_build(build);
-
     // Load transcript database
     let db = if let Some(gff_path) = gff {
         let cfg =
@@ -1134,7 +1153,7 @@ fn run_annotate_vcf(
             writeln!(writer, "{}", line)?;
         }
 
-        for line in stdin.lock().lines() {
+        for (line_num, line) in stdin.lock().lines().enumerate() {
             let line = line?;
             if line.starts_with('#') {
                 if in_header {
@@ -1143,18 +1162,33 @@ fn run_annotate_vcf(
                 }
             } else {
                 in_header = false;
-                // Parse and annotate in place (we own the parsed record).
-                if let Ok(mut record) = parse_vcf_line(&line) {
-                    annotator.annotate_into(&mut record)?;
-                    writeln!(writer, "{}", record)?;
-                } else {
-                    writeln!(writer, "{}", line)?;
+                // Parse and annotate in place (we own the parsed record). A line
+                // that does not parse is passed through unannotated, so the output
+                // keeps every input line; say so on stderr rather than leave an
+                // unannotated record indistinguishable from one with no overlap.
+                match parse_vcf_line_with_build(&line, genome_build) {
+                    Ok(mut record) => {
+                        annotator.annotate_into(&mut record)?;
+                        writeln!(writer, "{}", record)?;
+                    }
+                    Err(e) => {
+                        // A blank line is not a record; pass it through quietly.
+                        if !line.is_empty() {
+                            eprintln!(
+                                "WARNING (line {}): passed through unannotated: {} - {}",
+                                line_num + 1,
+                                line,
+                                e
+                            );
+                        }
+                        writeln!(writer, "{}", line)?;
+                    }
                 }
             }
         }
     } else {
         // Read from file using noodles
-        let reader = open_vcf(input)?;
+        let reader = open_vcf(input)?.with_genome_build(genome_build);
 
         // Write new header with INFO fields
         writeln!(writer, "##fileformat=VCFv4.2")?;
@@ -1215,11 +1249,8 @@ fn run_vcf_to_hgvs(
     input: &PathBuf,
     format: &str,
     gff: Option<&PathBuf>,
-    build: &str,
+    genome_build: GenomeBuild,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Parse genome build
-    let genome_build = parse_genome_build(build);
-
     // Load transcript database
     let db = if let Some(gff_path) = gff {
         let cfg =
@@ -1237,25 +1268,47 @@ fn run_vcf_to_hgvs(
     let stdout = io::stdout();
     let mut handle = stdout.lock();
 
+    // Lines on stdin that do not parse as a VCF record used to be dropped with no
+    // diagnostic and exit 0. They are reported the way `hgvs-to-vcf`, `normalize`,
+    // `parse` and `project` report a per-record failure: continue, write the
+    // diagnostic to stderr with the 1-based input line, and fail the run at the end.
+    let mut skipped = 0usize;
+
     if input.to_string_lossy() == "-" {
+        // `--format` is clap-pinned to text/json, both of which `OutputFormat` parses.
+        let out_format: OutputFormat = format.parse().unwrap_or_default();
         let stdin = io::stdin();
-        for line in stdin.lock().lines() {
+        for (line_num, line) in stdin.lock().lines().enumerate() {
             let line = line?;
             if !line.starts_with('#') && !line.is_empty() {
-                if let Ok(record) = parse_vcf_line(&line) {
-                    output_vcf_hgvs(&record, &db, format, &mut handle)?;
+                match parse_vcf_line_with_build(&line, genome_build) {
+                    Ok(record) => output_vcf_hgvs(&record, &db, format, &mut handle)?,
+                    Err(e) => {
+                        let _ = cli_output_error_with_context(
+                            &mut io::stderr(),
+                            &line,
+                            &e,
+                            out_format,
+                            Some(line_num + 1),
+                        );
+                        skipped += 1;
+                    }
                 }
             }
         }
     } else {
-        let reader = open_vcf(input)?;
+        let reader = open_vcf(input)?.with_genome_build(genome_build);
         for record in reader.records() {
             let record = record?;
             output_vcf_hgvs(&record, &db, format, &mut handle)?;
         }
     }
 
-    Ok(())
+    if skipped > 0 {
+        Err(format!("{skipped} VCF line(s) failed to parse").into())
+    } else {
+        Ok(())
+    }
 }
 
 fn output_vcf_hgvs(
@@ -2355,7 +2408,7 @@ fn run_convert_gff(
     gff: &Path,
     fasta: Option<&PathBuf>,
     output: Option<&PathBuf>,
-    build: &str,
+    build: GenomeBuild,
     mane_only: bool,
     transcripts: Option<&str>,
     genes: Option<&str>,
@@ -2371,7 +2424,7 @@ fn run_convert_gff(
     // serialization itself lives in `ferro_hgvs::reference::annotation::convert_gff`
     // so this command and the Python binding produce byte-identical output.
     let config = ConvertGffConfig {
-        genome_build: parse_genome_build(build),
+        genome_build: build,
         mane_only,
         transcripts: transcripts.map(split_comma_list),
         genes: genes.map(split_comma_list),
@@ -2420,14 +2473,11 @@ fn run_liftover(
     input: Option<&PathBuf>,
     chain: &PathBuf,
     reverse_chain: Option<&PathBuf>,
-    from: &str,
-    to: &str,
+    source_build: GenomeBuild,
+    target_build: GenomeBuild,
     format: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use ferro_hgvs::liftover::{ChainFile, Liftover};
-
-    let source_build = parse_genome_build(from);
-    let target_build = parse_genome_build(to);
 
     // Load chain files
     let forward_chain = ChainFile::from_file(chain)?;
