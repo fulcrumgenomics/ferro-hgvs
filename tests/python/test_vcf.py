@@ -64,4 +64,62 @@ class TestVcfToHgvs:
     def test_vcf_to_genomic_hgvs_insertion(self) -> None:
         record = ferro_hgvs.VcfRecord("NC_000001.11", 12345, "A", "ATG")
         variant = ferro_hgvs.vcf_to_genomic_hgvs(record)
-        assert "ins" in str(variant)
+        # The insertion sits between the anchor (12345) and the next base.
+        assert str(variant) == "NC_000001.11:g.12345_12346insTG"
+
+    def test_vcf_to_genomic_hgvs_identity(self) -> None:
+        record = ferro_hgvs.VcfRecord("NC_000001.11", 12345, "A", "A")
+        variant = ferro_hgvs.vcf_to_genomic_hgvs(record)
+        assert str(variant) == "NC_000001.11:g.12345A="
+
+    def test_vcf_to_genomic_hgvs_identity_at_max_position(self) -> None:
+        # A one-base identity spans only POS, so it is valid at u64::MAX.
+        max_pos = 2**64 - 1
+        record = ferro_hgvs.VcfRecord("NC_000001.11", max_pos, "A", "A")
+        variant = ferro_hgvs.vcf_to_genomic_hgvs(record)
+        assert str(variant) == f"NC_000001.11:g.{max_pos}A="
+
+    def test_vcf_to_genomic_hgvs_mixed_case(self) -> None:
+        # Alleles are case-folded before trimming, so a lower-case anchor
+        # still trims to an insertion and a case-only difference is identity.
+        insertion = ferro_hgvs.VcfRecord("NC_000001.11", 12345, "A", "aT")
+        variant = ferro_hgvs.vcf_to_genomic_hgvs(insertion)
+        assert str(variant) == "NC_000001.11:g.12345_12346insT"
+        identity = ferro_hgvs.VcfRecord("NC_000001.11", 12345, "a", "A")
+        variant = ferro_hgvs.vcf_to_genomic_hgvs(identity)
+        assert str(variant) == "NC_000001.11:g.12345A="
+        # A shared lower-case suffix is trimmed too, leaving a substitution.
+        substitution = ferro_hgvs.VcfRecord("NC_000001.11", 100, "AC", "ag")
+        variant = ferro_hgvs.vcf_to_genomic_hgvs(substitution)
+        assert str(variant) == "NC_000001.11:g.101C>G"
+
+    def test_vcf_to_genomic_hgvs_insertion_after_first_base(self) -> None:
+        # Right-anchored at POS 2: the preceding base is position 1.
+        record = ferro_hgvs.VcfRecord("NC_000001.11", 2, "A", "TGA")
+        variant = ferro_hgvs.vcf_to_genomic_hgvs(record)
+        assert str(variant) == "NC_000001.11:g.1_2insTG"
+
+    def test_vcf_to_genomic_hgvs_insertion_before_first_base_refused(self) -> None:
+        # Right-anchored at POS 1: no base precedes the insertion, so HGVS has
+        # no flanking-base interval for it.
+        record = ferro_hgvs.VcfRecord("NC_000001.11", 1, "A", "TGA")
+        with pytest.raises(ferro_hgvs.ProjectionError, match="first base"):
+            ferro_hgvs.vcf_to_genomic_hgvs(record)
+
+    @pytest.mark.parametrize(
+        ("pos", "reference", "alternate", "message"),
+        [
+            pytest.param(12345, "", "A", "Empty REF", id="empty-ref"),
+            pytest.param(0, "A", "G", "Position 0", id="pos-0-substitution"),
+            # A shared prefix must not shift a POS-0 record onto position 1.
+            pytest.param(0, "AC", "AG", "Position 0", id="pos-0-shared-prefix"),
+            # The insertion's right flank would be POS + 1, past u64::MAX.
+            pytest.param(2**64 - 1, "A", "AT", "overflow", id="pos-overflow"),
+        ],
+    )
+    def test_vcf_to_genomic_hgvs_invalid_record_refused(
+        self, pos: int, reference: str, alternate: str, message: str
+    ) -> None:
+        record = ferro_hgvs.VcfRecord("NC_000001.11", pos, reference, alternate)
+        with pytest.raises(ferro_hgvs.ProjectionError, match=message):
+            ferro_hgvs.vcf_to_genomic_hgvs(record)
