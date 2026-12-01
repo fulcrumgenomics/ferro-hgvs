@@ -1,9 +1,11 @@
 //! Pins the exact `HGVS_C` strings `VcfAnnotator` (the `annotate-vcf` engine)
-//! emits over a GFF3 loaded from disk, for the shapes #2289 and #2295 fixed:
-//! an insertion names both flanking positions, `REF == ALT` is an identity,
-//! and REF/ALT are compared case-insensitively. Substitutions, short
+//! emits over a GFF3 loaded from disk, for the shapes #2289, #2295 and #2291
+//! fixed: an insertion names both flanking positions, `REF == ALT` is an
+//! identity, REF/ALT are compared case-insensitively, and a range keeps both
+//! of its ends (or is refused past the transcript's edge). Substitutions, short
 //! deletions, delins and an intronic substitution are pinned alongside them,
-//! and so is the `CONSEQUENCE` of a coding deletion.
+//! and so is the `CONSEQUENCE` of a coding deletion, of a deletion from an
+//! exon past a canonical splice site, and of one across the stop codon.
 //!
 //! The GFF3 is generated into a temporary directory (the loader writes a
 //! sibling `.tdb` cache beside it), so there is no committed fixture. Each
@@ -13,11 +15,13 @@
 
 use std::io::Write;
 
+use ferro_hgvs::error::FerroError;
 use ferro_hgvs::reference::annotation::{load_annotations, LoaderConfig};
 use ferro_hgvs::reference::loader::TranscriptDb;
 use ferro_hgvs::reference::transcript::GenomeBuild;
 use ferro_hgvs::vcf::{
-    percent_decode_info_value, InfoValue, VcfAnnotator, VcfRecord, INFO_CONSEQUENCE, INFO_HGVS_C,
+    percent_decode_info_value, InfoValue, MultiIsoformAnnotator, VcfAnnotator, VcfRecord,
+    VcfToHgvsConverter, INFO_CONSEQUENCE, INFO_HGVS_C,
 };
 
 const CHROM: &str = "NC_000001.11";
@@ -85,9 +89,15 @@ fn load_db(dir: &std::path::Path) -> TranscriptDb {
     db
 }
 
-/// Annotate one single-ALT record and return its `key` INFO value, decoded
-/// from the percent-encoded form `annotate-vcf` writes.
-fn info(annotator: &VcfAnnotator, key: &str, pos: u64, reference: &str, alt: &str) -> String {
+/// Annotate one single-ALT record and return its `key` INFO value, if any,
+/// decoded from the percent-encoded form `annotate-vcf` writes.
+fn try_info(
+    annotator: &VcfAnnotator,
+    key: &str,
+    pos: u64,
+    reference: &str,
+    alt: &str,
+) -> Option<String> {
     let vcf = VcfRecord::new(
         CHROM.to_string(),
         pos,
@@ -96,14 +106,16 @@ fn info(annotator: &VcfAnnotator, key: &str, pos: u64, reference: &str, alt: &st
     );
     let annotated = annotator.annotate(&vcf).unwrap();
     match annotated.info.get(key) {
-        Some(InfoValue::String(s)) => percent_decode_info_value(s),
+        Some(InfoValue::String(s)) => Some(percent_decode_info_value(s)),
+        None => None,
         other => panic!("{pos} {reference}>{alt}: expected a {key} string, got {other:?}"),
     }
 }
 
 /// Annotate one single-ALT record and return its `HGVS_C` INFO value.
 fn hgvs_c(annotator: &VcfAnnotator, pos: u64, reference: &str, alt: &str) -> String {
-    info(annotator, INFO_HGVS_C, pos, reference, alt)
+    try_info(annotator, INFO_HGVS_C, pos, reference, alt)
+        .unwrap_or_else(|| panic!("{pos} {reference}>{alt}: expected an HGVS_C string, got none"))
 }
 
 #[test]
@@ -149,6 +161,19 @@ fn annotate_vcf_uses_the_shared_edit_builder() {
         (16050, "A", "A", "NR_000099.1:n.50T="),
         (16050, "a", "aT", "NR_000099.1:n.49_50insA"),
         (16050, "A", "G", "NR_000099.1:n.50T>C"),
+        // A range crossing an exon/intron edge keeps both ends (#2291), not
+        // `c.50delAAAA` / `c.51delinsGT`. Deletions of ten or fewer bases
+        // still carry their sequence (#2293).
+        (1097, "AAAAA", "A", "NM_000088.3:c.50_51+2delAAAA"),
+        (5097, "AAAAA", "A", "NR_000001.1:n.99_100+2delAAAA"),
+        (1099, "AA", "GT", "NM_000088.3:c.51_51+1delinsGT"),
+        // From the intron into the exon (already kept both ends).
+        (1995, "AAAAAAAA", "A", "NM_000088.3:c.52-4_54delAAAAAAA"),
+        // Minus-strand mirrors: g.12098-12101 are c.53 .. c.52-2, and
+        // g.12999-13000 are c.51+1, c.51.
+        (12097, "AAAAA", "A", "NM_000099.1:c.52-2_53delTTTT"),
+        (12999, "AA", "GT", "NM_000099.1:c.51_51+1delinsAC"),
+        (16098, "AA", "GT", "NR_000099.1:n.1_2delinsAC"),
     ];
     for (pos, reference, alt, expected) in cases {
         assert_eq!(
@@ -210,9 +235,187 @@ fn annotate_vcf_coding_deletion_consequence_on_both_strands() {
             "{pos} {reference}>{alt}"
         );
         assert_eq!(
-            info(&annotator, INFO_CONSEQUENCE, pos, reference, alt),
-            expected_consequence,
+            try_info(&annotator, INFO_CONSEQUENCE, pos, reference, alt).as_deref(),
+            Some(expected_consequence),
             "{pos} {reference}>{alt}"
+        );
+    }
+}
+
+#[test]
+fn annotate_vcf_whole_intron_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = load_db(dir.path());
+    let annotator = VcfAnnotator::new(&db);
+    // Intron 1 alone (g.1100-1999), and with its flanking exonic bases
+    // (g.1099-2000), which can only be named c.51 and c.52.
+    let intron = "A".repeat(901);
+    let with_flanks = "A".repeat(903);
+    assert_eq!(
+        hgvs_c(&annotator, 1099, &intron, "A"),
+        "NM_000088.3:c.51+1_52-1del"
+    );
+    assert_eq!(
+        hgvs_c(&annotator, 1098, &with_flanks, "A"),
+        "NM_000088.3:c.51_52del"
+    );
+    // Both remove the donor and acceptor sites, so both are splice-site
+    // variants, although `c.51_52del` has no intronic end (its two-base
+    // span is not a frameshift).
+    for (pos, reference) in [(1099, &intron), (1098, &with_flanks)] {
+        assert_eq!(
+            try_info(&annotator, INFO_CONSEQUENCE, pos, reference, "A").as_deref(),
+            Some("splice_region_variant"),
+            "{pos}"
+        );
+    }
+}
+
+#[test]
+fn annotate_vcf_range_past_transcript_edge_has_no_hgvs_c() {
+    // A transcript reference cannot describe bases beyond its boundaries
+    // (`background/numbering.md:44`), so a range running past either end gets
+    // no `HGVS_C`, as an SNV outside it does; before #2291 it collapsed onto
+    // its one mapped end.
+    let dir = tempfile::tempdir().unwrap();
+    let db = load_db(dir.path());
+    let annotator = VcfAnnotator::new(&db);
+    for (transcript_id, pos, reference, alt, needle) in [
+        // Plus strand: past the 3' end (g.3099) and before the 5' end (g.1000).
+        (
+            "NM_000088.3",
+            3095,
+            "AAAAAAAAAA",
+            "A",
+            "both ends of the deletion",
+        ),
+        (
+            "NM_000088.3",
+            995,
+            "AAAAAAAAAA",
+            "A",
+            "both ends of the deletion",
+        ),
+        ("NM_000088.3", 999, "AA", "GT", "both ends of the delins"),
+        // Minus strand: past the 5' end (g.13099) and the 3' end (g.11000).
+        (
+            "NM_000099.1",
+            13095,
+            "AAAAAAAAAA",
+            "A",
+            "both ends of the deletion",
+        ),
+        (
+            "NM_000099.1",
+            10995,
+            "AAAAAAAAAA",
+            "A",
+            "both ends of the deletion",
+        ),
+        // Non-coding.
+        (
+            "NR_000001.1",
+            6095,
+            "AAAAAAAAAA",
+            "A",
+            "both ends of the deletion",
+        ),
+    ] {
+        assert_eq!(
+            try_info(&annotator, INFO_HGVS_C, pos, reference, alt),
+            None,
+            "{pos} {reference}>{alt}"
+        );
+        // The record overlaps the transcript; it is the converter that refuses.
+        let transcript = db.get(transcript_id).unwrap();
+        let vcf = VcfRecord::new(
+            CHROM.to_string(),
+            pos,
+            reference.to_string(),
+            vec![alt.to_string()],
+        );
+        match VcfToHgvsConverter::new(transcript).convert(&vcf) {
+            Err(FerroError::ConversionError { msg }) => assert!(
+                msg.contains(needle) && msg.contains(transcript_id),
+                "{pos} {reference}>{alt}: {msg}"
+            ),
+            other => panic!("{pos} {reference}>{alt}: expected a refusal, got {other:?}"),
+        }
+        // The annotator selects the transcript and reports the same refusal as
+        // that ALT's failure (#2292), so the missing `HGVS_C` is the refusal and
+        // not a missed overlap.
+        let (_, failures) = MultiIsoformAnnotator::new(&db)
+            .annotate_with_failures(&vcf)
+            .unwrap();
+        assert!(
+            failures.iter().any(|f| f.alt_index == 0
+                && f.transcript == transcript_id
+                && f.error.contains(needle)),
+            "{pos} {reference}>{alt}: {failures:?}"
+        );
+    }
+    // A deletion ending on the transcript's last base (g.3096-3099) is annotated.
+    assert_eq!(
+        hgvs_c(&annotator, 3095, "AAAAA", "A"),
+        "NM_000088.3:c.*44_*47delAAAA"
+    );
+}
+
+/// A deletion from an exon deep into the intron removes the +1 base, so its
+/// `CONSEQUENCE` and `ANN` are the canonical splice-site call (`HIGH`), not
+/// the `intron_variant` the deep offset in its string would give, on either
+/// strand.
+#[test]
+fn annotate_vcf_exon_to_deep_intron_deletion_is_a_splice_site_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = load_db(dir.path());
+    let plain = VcfAnnotator::new(&db);
+    let with_ann = VcfAnnotator::new(&db).use_ann_field(true);
+    for (pos, length, expected_hgvs) in [
+        // Deletes g.1099-1600: c.51 (exon 1's last base) through c.52-400.
+        (1098, 503, "NM_000088.3:c.51_52-400del"),
+        // Deletes g.12500-13000: c.51 (g.13000) through c.52-401 (g.12500),
+        // over +1 (g.12999).
+        (12499, 502, "NM_000099.1:c.51_52-401del"),
+    ] {
+        let reference = "A".repeat(length);
+        assert_eq!(hgvs_c(&plain, pos, &reference, "A"), expected_hgvs);
+        assert_eq!(
+            try_info(&plain, INFO_CONSEQUENCE, pos, &reference, "A").as_deref(),
+            Some("splice_region_variant"),
+            "{expected_hgvs}"
+        );
+        let ann = try_info(&with_ann, ferro_hgvs::vcf::INFO_ANN, pos, &reference, "A")
+            .unwrap_or_else(|| panic!("{expected_hgvs}: no ANN"));
+        let entry = ann
+            .split(',')
+            .find(|e| e.contains(expected_hgvs))
+            .unwrap_or_else(|| panic!("no {expected_hgvs} entry in {ann}"));
+        let fields: Vec<&str> = entry.split('|').collect();
+        assert_eq!(fields[1], "splice_region_variant", "{entry}");
+        assert_eq!(fields[2], "HIGH", "{entry}");
+    }
+}
+
+/// `c.*1` counts from the end of the CDS, so a deletion from the stop codon
+/// into the 3' UTR has no span `CONSEQUENCE` can read off the c. numbers; it
+/// is neither a 3' UTR variant nor given a frame call, on either strand.
+#[test]
+fn annotate_vcf_deletion_across_the_stop_codon_has_no_frame_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = load_db(dir.path());
+    let annotator = VcfAnnotator::new(&db);
+    // The loaded CDS includes the stop codon, so c.204 is g.3052 (plus) and
+    // g.11047 (minus), and c.*1 is g.3053 and g.11046.
+    for (pos, expected_hgvs) in [
+        (3051, "NM_000088.3:c.204_*1delAC"),
+        (11045, "NM_000099.1:c.204_*1delGT"),
+    ] {
+        assert_eq!(hgvs_c(&annotator, pos, "AAC", "A"), expected_hgvs);
+        assert_eq!(
+            try_info(&annotator, INFO_CONSEQUENCE, pos, "AAC", "A").as_deref(),
+            Some("sequence_variant"),
+            "{pos}"
         );
     }
 }

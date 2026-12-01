@@ -15,6 +15,7 @@
 
 use crate::data::CigarOp;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
@@ -618,57 +619,66 @@ impl Transcript {
         self.introns().to_vec()
     }
 
-    /// Compute introns from exon boundaries (internal, uncached)
-    fn compute_introns(&self) -> Vec<Intron> {
-        let mut introns = Vec::new();
-
-        // Sort exons by transcript position
+    /// Compute introns from exon boundaries, without the cache.
+    ///
+    /// [`Self::introns`] keeps whatever it computed first, so a caller that
+    /// must agree with the current `exons` (which are public and can be edited
+    /// after the cache is filled) computes them here instead.
+    pub(crate) fn compute_introns(&self) -> Vec<Intron> {
         let mut sorted_exons: Vec<_> = self.exons.iter().collect();
         sorted_exons.sort_by_key(|e| e.start);
+        sorted_exons
+            .windows(2)
+            .enumerate()
+            .map(|(i, pair)| self.intron_between((i + 1) as u32, pair[0], pair[1]))
+            .collect()
+    }
 
-        for (i, window) in sorted_exons.windows(2).enumerate() {
-            let upstream = window[0];
-            let downstream = window[1];
-
-            let intron_number = (i + 1) as u32;
-
-            // Calculate genomic coordinates for the intron if available
-            let (genomic_start, genomic_end) = match self.strand {
-                Strand::Plus => {
-                    // Plus strand: intron starts after upstream exon ends genomically
-                    let g_start = upstream.genomic_end.map(|e| e + 1);
-                    let g_end = downstream.genomic_start.map(|s| s - 1);
-                    (g_start, g_end)
-                }
-                Strand::Minus => {
-                    // Minus strand: genomic coordinates are reversed
-                    // Intron is between downstream's genomic_end+1 and upstream's genomic_start-1
-                    let g_start = downstream.genomic_end.map(|e| e + 1);
-                    let g_end = upstream.genomic_start.map(|s| s - 1);
-                    (g_start, g_end)
-                }
-                Strand::Unknown => (None, None),
-            };
-
-            let mut intron = Intron::new(
-                intron_number,
-                upstream.number,
-                downstream.number,
-                upstream.end,     // tx position of last base in upstream exon
-                downstream.start, // tx position of first base in downstream exon
-            );
-
-            if let (Some(gs), Some(ge)) = (genomic_start, genomic_end) {
-                if ge >= gs {
-                    intron.genomic_start = Some(gs);
-                    intron.genomic_end = Some(ge);
-                }
+    /// Derive one intron from adjacent exons in transcript order.
+    fn intron_between(&self, number: u32, upstream: &Exon, downstream: &Exon) -> Intron {
+        let (genomic_start, genomic_end) = match self.strand {
+            Strand::Plus => (
+                upstream.genomic_end.map(|e| e + 1),
+                downstream.genomic_start.map(|s| s - 1),
+            ),
+            Strand::Minus => (
+                downstream.genomic_end.map(|e| e + 1),
+                upstream.genomic_start.map(|s| s - 1),
+            ),
+            Strand::Unknown => (None, None),
+        };
+        let mut intron = Intron::new(
+            number,
+            upstream.number,
+            downstream.number,
+            upstream.end,
+            downstream.start,
+        );
+        if let (Some(start), Some(end)) = (genomic_start, genomic_end) {
+            if end >= start {
+                intron.genomic_start = Some(start);
+                intron.genomic_end = Some(end);
             }
-
-            introns.push(intron);
         }
+        intron
+    }
 
-        introns
+    /// Borrow the warm cache only if every derived intron still agrees with
+    /// the public exon table and strand; otherwise derive fresh geometry.
+    /// This avoids sorting and allocation for each record on an unchanged
+    /// transcript, without trusting a cache that predates an exon edit.
+    pub(crate) fn current_introns(&self) -> Cow<'_, [Intron]> {
+        let cached = self.introns();
+        if self.exons.is_sorted_by_key(|e| e.start)
+            && cached.len() == self.exons.len().saturating_sub(1)
+            && self.exons.windows(2).enumerate().all(|(i, pair)| {
+                cached[i] == self.intron_between((i + 1) as u32, &pair[0], &pair[1])
+            })
+        {
+            Cow::Borrowed(cached)
+        } else {
+            Cow::Owned(self.compute_introns())
+        }
     }
 
     /// Find which intron contains a genomic position
@@ -677,12 +687,22 @@ impl Transcript {
     /// Positive offset means downstream from 5' boundary (c.N+offset notation).
     /// Negative offset means upstream from 3' boundary (c.N-offset notation).
     pub fn find_intron_at_genomic(&self, genomic_pos: u64) -> Option<(Intron, IntronPosition)> {
+        self.find_intron_at_genomic_in(&self.current_introns(), genomic_pos)
+    }
+
+    /// [`Self::find_intron_at_genomic`] over `introns`, which the caller
+    /// derived from this transcript's exons (e.g. with
+    /// [`Self::compute_introns`]).
+    pub(crate) fn find_intron_at_genomic_in(
+        &self,
+        introns: &[Intron],
+        genomic_pos: u64,
+    ) -> Option<(Intron, IntronPosition)> {
         // Spec §9: transcripts with unknown strand cannot have meaningful intronic positions.
         if self.strand == Strand::Unknown {
             return None;
         }
-        // Use cached introns for O(1) access after first call
-        for intron in self.introns() {
+        for intron in introns {
             if intron.contains_genomic(genomic_pos) {
                 let (g_start, g_end) = (intron.genomic_start?, intron.genomic_end?);
                 // Use saturating_add to prevent overflow at u64::MAX
@@ -756,12 +776,24 @@ impl Transcript {
     /// # Returns
     /// The intron if found, along with whether this is a 5' or 3' boundary reference
     pub fn find_intron_at_tx_boundary(&self, tx_boundary: u64, offset: i64) -> Option<&Intron> {
-        for intron in self.introns() {
+        Self::find_intron_at_tx_boundary_in(self.introns(), tx_boundary, offset)
+    }
+
+    /// Look up a transcript boundary in explicitly selected intron geometry.
+    pub(crate) fn find_intron_at_tx_boundary_in(
+        introns: &[Intron],
+        tx_boundary: u64,
+        offset: i64,
+    ) -> Option<&Intron> {
+        if offset > 0 {
+            // A one-base exon shares the previous intron's 3' boundary and
+            // the next intron's 5' boundary. The exact anchor wins globally.
+            if let Some(intron) = introns.iter().find(|i| i.tx_5prime_boundary == tx_boundary) {
+                return Some(intron);
+            }
+        }
+        for intron in introns {
             if offset > 0 {
-                // Positive offset: c.N+offset means we're after the 5' boundary (end of upstream exon)
-                if intron.tx_5prime_boundary == tx_boundary {
-                    return Some(intron);
-                }
                 // Fallback: CDS-to-tx mapped to the first base of the downstream exon
                 // (e.g., c.729 maps to tx 1054 which is 3' boundary of this intron)
                 if intron.tx_3prime_boundary == tx_boundary {
@@ -790,7 +822,9 @@ impl Transcript {
     /// # Returns
     /// The genomic position if the transcript has genomic coordinates
     pub fn intronic_to_genomic(&self, tx_boundary: u64, offset: i64) -> Option<u64> {
-        let Some(intron) = self.find_intron_at_tx_boundary(tx_boundary, offset) else {
+        let introns = self.current_introns();
+        let Some(intron) = Self::find_intron_at_tx_boundary_in(&introns, tx_boundary, offset)
+        else {
             // No intron matches: the offset may point *past a transcript
             // terminus* rather than into an interior intron (e.g. `c.*N+offset`
             // 3' of the last exon, or `c.-N-offset` 5' of the first). There the
@@ -1163,6 +1197,13 @@ pub enum IntronBoundary {
     ThreePrime,
 }
 
+/// How many intronic bases at each end of an intron form its canonical splice
+/// site: the donor dinucleotide (+1, +2) and the acceptor dinucleotide (-2,
+/// -1). This is the first rung of [`SpliceSiteType::from_distance_on_side`] on
+/// both sides, kept here so a caller that needs the width itself (rather than
+/// one position's bin) does not restate it.
+pub(crate) const CANONICAL_SPLICE_SITE_WIDTH: u64 = 2;
+
 /// Type of splice site position
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpliceSiteType {
@@ -1262,7 +1303,7 @@ impl SpliceSiteType {
         let abs_offset = distance.unsigned_abs();
         if side == IntronBoundary::FivePrime {
             // 5' end of intron = splice donor site
-            if abs_offset <= 2 {
+            if abs_offset <= CANONICAL_SPLICE_SITE_WIDTH {
                 Self::DonorCanonical
             } else if abs_offset <= 6 {
                 Self::DonorExtended
@@ -1275,7 +1316,7 @@ impl SpliceSiteType {
             }
         } else {
             // 3' end of intron = splice acceptor site
-            if abs_offset <= 2 {
+            if abs_offset <= CANONICAL_SPLICE_SITE_WIDTH {
                 Self::AcceptorCanonical
             } else if abs_offset <= 12 {
                 // The 12-rung is the POLYPYRIMIDINE TRACT, which abuts the
@@ -1823,6 +1864,78 @@ mod tests {
             "Should find intron when position is at upstream exon end with negative offset"
         );
         assert_eq!(result.unwrap().number, introns[0].number);
+    }
+
+    #[test]
+    fn exact_intron_boundary_wins_at_a_one_base_exon() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            let exons = match strand {
+                Strand::Plus => vec![
+                    Exon::with_genomic(1, 1, 100, 1000, 1099),
+                    Exon::with_genomic(2, 101, 101, 2000, 2000),
+                    Exon::with_genomic(3, 102, 201, 3000, 3099),
+                ],
+                Strand::Minus => vec![
+                    Exon::with_genomic(1, 1, 100, 3000, 3099),
+                    Exon::with_genomic(2, 101, 101, 2000, 2000),
+                    Exon::with_genomic(3, 102, 201, 1000, 1099),
+                ],
+                _ => unreachable!(),
+            };
+            let tx = Transcript {
+                strand,
+                exons,
+                ..Default::default()
+            };
+            assert_eq!(tx.find_intron_at_tx_boundary(101, 1).unwrap().number, 2);
+            assert_eq!(tx.find_intron_at_tx_boundary(101, -1).unwrap().number, 1);
+            let (after, before) = if strand == Strand::Plus {
+                (2001, 1999)
+            } else {
+                (1999, 2001)
+            };
+            assert_eq!(tx.intronic_to_genomic(101, 1), Some(after));
+            assert_eq!(tx.intronic_to_genomic(101, -1), Some(before));
+        }
+    }
+
+    #[test]
+    fn intronic_projection_tracks_edits_to_cached_geometry() {
+        let mut tx = Transcript {
+            cds_start: Some(1),
+            cds_end: Some(5),
+            exons: vec![
+                Exon::with_genomic(1, 1, 100, 1000, 1099),
+                Exon::with_genomic(2, 101, 200, 2000, 2099),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(tx.intronic_to_genomic(100, 1), Some(1100));
+        tx.exons[0] = Exon::with_genomic(1, 1, 102, 1000, 1101);
+        tx.exons[1] = Exon::with_genomic(2, 103, 202, 2000, 2099);
+        assert_eq!(tx.intronic_to_genomic(102, 1), Some(1102));
+        let (_, position) = tx.find_intron_at_genomic(1102).unwrap();
+        assert_eq!(position.tx_boundary_pos, 102);
+        assert_eq!(position.offset, 1);
+        let mut utr_position = crate::hgvs::location::CdsPos::utr3(97);
+        utr_position.offset = Some(1);
+        assert_eq!(
+            crate::convert::mapper::CoordinateMapper::new(&tx)
+                .fold_non_intronic_utr_offset(&utr_position),
+            None
+        );
+
+        tx.exons.reverse();
+        assert_eq!(tx.intronic_to_genomic(102, 1), Some(1102));
+        tx.strand = Strand::Minus;
+        tx.exons = vec![
+            Exon::with_genomic(1, 1, 102, 2000, 2101),
+            Exon::with_genomic(2, 103, 202, 1000, 1099),
+        ];
+        assert_eq!(tx.intronic_to_genomic(102, 1), Some(1999));
+        assert_eq!(tx.intronic_to_genomic(103, -1), Some(1100));
+        tx.exons.push(Exon::with_genomic(3, 203, 302, 300, 399));
+        assert_eq!(tx.intronic_to_genomic(202, 1), Some(999));
     }
 
     /// A minus-strand transcript whose terminal-exon boundaries we can extend

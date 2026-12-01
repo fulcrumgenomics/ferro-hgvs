@@ -1,18 +1,13 @@
-//! `ferro annotate-vcf` consequences are unchanged by #2317.
+//! Preserve #2317's ordinary coding consequences while declining exact stop crossings.
 //!
-//! #2317 corrected `get_indel_length` for `c.` ranges: it counts no `c.0`, and
-//! it returns `None` where the span needs the transcript structure, such as a
-//! deletion running from the CDS into the 3'UTR (`c.152_*2delCGTA`).
-//! `annotate-vcf` classifies coding indels as frameshift or in-frame from a net
-//! length. It reads the corrected length, which agrees with the `c.0`
-//! correction #2309 had made locally (`c.-2_2delCGTA` is 4 bases, a
-//! frameshift), and falls back to the pre-#2317 arithmetic where the corrected
-//! length is `None`, so the stop-spanning rows below keep the consequence they
-//! had. Every row is the consequence `origin/main` at `2d7797758` emits for the
-//! same input; the plain exonic rows are controls.
+//! #2317 corrected `get_indel_length` and retained legacy annotation arithmetic
+//! when a span needs transcript structure. #2311 now returns `sequence_variant`
+//! for exact CDS-to-3'UTR spans before consulting that fallback. The four
+//! `s_del3` through `s_del6` rows intentionally change from the old frame calls;
+//! all other rows retain the consequences from `origin/main` at `2d7797758`.
 //!
-//! The minus-strand rows carry the 5'-to-3' intervals and transcript-strand
-//! bases #2309 introduced.
+//! The minus-strand rows retain #2309's 5'-to-3' intervals and transcript-strand
+//! bases. Every original input and HGVS string is preserved.
 
 use std::io::Write;
 use std::process::Command;
@@ -125,7 +120,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "s_del3",
         "ACGT",
         "A",
-        "inframe_deletion",
+        "sequence_variant",
         "c.152_*1delCGT",
     ),
     (
@@ -133,7 +128,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "s_del4",
         "ACGTA",
         "A",
-        "frameshift_variant",
+        "sequence_variant",
         "c.152_*2delCGTA",
     ),
     (
@@ -141,7 +136,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "s_del5",
         "ACGTAC",
         "A",
-        "frameshift_variant",
+        "sequence_variant",
         "c.152_*3delCGTAC",
     ),
     (
@@ -149,7 +144,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "s_del6",
         "ACGTACG",
         "A",
-        "inframe_deletion",
+        "sequence_variant",
         "c.151_*3delCGTACG",
     ),
     // Minus strand, exonic: intervals run 5' to 3' (#2309).
@@ -196,7 +191,7 @@ const ROWS: &[(&str, &str, &str, &str, &str, &str)] = &[
 ];
 
 #[test]
-fn annotate_vcf_coding_consequences_match_main() {
+fn annotate_vcf_coding_consequences_preserve_controls_and_decline_stop_crossings() {
     let dir = tempfile::tempdir().unwrap();
     let gff = dir.path().join("t.gff3");
     std::fs::write(&gff, GFF).unwrap();
