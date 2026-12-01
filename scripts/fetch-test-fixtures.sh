@@ -121,8 +121,24 @@ for i in "${!paths[@]}"; do
     # shellcheck disable=SC2064  # expand ${tmp} now, at trap-installation time
     trap "rm -f '${tmp}'" EXIT
     echo "  fetch    ${rel}"
-    if ! curl --fail --location --show-error --silent \
-        --retry 3 --retry-delay 2 --retry-connrefused \
+    # `--retry` alone retries only timeouts and a fixed set of HTTP statuses
+    # (408, 429, 500, 502, 503, 504). GitHub sometimes answers a release-asset
+    # request with the undocumented status 618. It has been transient (a re-run
+    # passed), but it is not on that list, so it used to fail the job on the
+    # first response (#2319). `--retry-all-errors` (curl 7.71.0 or later)
+    # retries any error, including an HTTP error reported through `--fail`.
+    #
+    # That also retries a permanent failure such as a 404. The retry count
+    # bounds a fast failure (6 attempts, 5 s apart); `--retry-max-time` bounds
+    # slow ones, and `--speed-limit`/`--speed-time` turn a stalled transfer into
+    # a retryable error instead of a hang. A retry rewrites `${tmp}` from the
+    # start, and the file is still checked against the manifest before it is
+    # moved into place, so retrying cannot install a bad file.
+    # `--no-progress-meter` keeps the "Will retry" warnings in the log, so a
+    # recovered failure is visible next to its error line.
+    if ! curl --fail --location --show-error --no-progress-meter \
+        --connect-timeout 10 --speed-limit 1024 --speed-time 30 \
+        --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 90 \
         --output "${tmp}" "${BASE_URL}/${asset}"; then
         echo "error: failed to download ${asset} from ${BASE_URL}" >&2
         rm -f "${tmp}"
