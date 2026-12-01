@@ -330,10 +330,9 @@ impl CoordinateMapper {
             // reads them as an unknown position 5'/3' of `c.N`, unbounded in
             // that direction (recommendations/DNA/deletion.md), so there is no
             // genomic coordinate to compute. Decline before any arithmetic:
-            // the sentinels overflow the offset math below (panicking in debug,
-            // wrapping to a plausible-looking garbage coordinate in release,
-            // which has no overflow checks). This is the chokepoint all three
-            // projector entry points funnel through. `UnsupportedProjection`
+            // even a representable sum would mistake an unknown distance for a
+            // measured one. This is the chokepoint all three projector entry
+            // points funnel through. `UnsupportedProjection`
             // is deliberate — `cli::project::engine_error_is_unavailable`
             // renders only that set as a clean `unavailable` decline at exit 0.
             if cds_pos.has_unknown_offset() {
@@ -364,32 +363,24 @@ impl CoordinateMapper {
                         msg: format!("Cannot map tx position {} to genome", tx_pos),
                     })?;
 
-            // Apply the intronic offset
-            let genome_pos = match tx.strand {
-                Strand::Plus => {
-                    if offset > 0 {
-                        // After exon end
-                        base_genome + offset as u64
-                    } else {
-                        // Before exon start (from the perspective of the intron)
-                        (base_genome as i64 + offset) as u64
-                    }
-                }
-                Strand::Minus => {
-                    if offset > 0 {
-                        // After exon end (minus strand = before in genomic coords)
-                        base_genome - offset as u64
-                    } else {
-                        // Before exon start (minus strand = after in genomic coords)
-                        (base_genome as i64 - offset) as u64
-                    }
-                }
-                Strand::Unknown => {
+            // Offsets are signed distances but genomic positions are unsigned.
+            // Keep the magnitude unsigned so even anchors above i64::MAX remain valid.
+            let distance = offset.unsigned_abs();
+            let genome_pos = match (tx.strand, offset >= 0) {
+                (Strand::Plus, true) | (Strand::Minus, false) => base_genome.checked_add(distance),
+                (Strand::Plus, false) | (Strand::Minus, true) => base_genome.checked_sub(distance),
+                (Strand::Unknown, _) => {
                     return Err(FerroError::ConversionError {
                         msg: "strand unknown for transcript".into(),
                     })
                 }
-            };
+            }
+            .filter(|&position| position > 0)
+            .ok_or_else(|| FerroError::InvalidCoordinates {
+                msg: format!(
+                    "intronic offset {offset} at genomic anchor {base_genome} is out of range for {transcript_id}"
+                ),
+            })?;
 
             info.is_intronic = true;
             info.splice_distance = Some(offset);
@@ -1328,6 +1319,59 @@ mod tests {
                     matches!(err, FerroError::UnsupportedProjection { .. }),
                     "{transcript_id} offset {offset}: expected UnsupportedProjection, got {err:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn cds_to_genome_checks_real_intronic_offset_arithmetic() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            for (anchor, offset, expected) in [
+                (1000, 6, Some(1006)),
+                (1000, -6, Some(994)),
+                (1000, 2000, Some(3000)),
+                (1000, -2000, None),
+                (1000, -1000, None),
+                (u64::MAX - 3, 6, None),
+                (u64::MAX - 3, -6, Some(u64::MAX - 9)),
+            ] {
+                let mut tx = create_test_mapper()
+                    .cdot()
+                    .get_transcript("NM_TEST.1")
+                    .unwrap()
+                    .clone();
+                tx.strand = strand;
+                tx.cds_start = Some(0);
+                tx.cds_end = Some(1);
+                tx.exons = vec![[anchor, anchor + 1, 0, 1]];
+                let mut cdot = CdotMapper::new();
+                cdot.add_transcript("NM_OFFSET.1".to_string(), tx);
+                let mapper = CoordinateMapper::new(cdot);
+                let strand_offset = if strand == Strand::Minus {
+                    -offset
+                } else {
+                    offset
+                };
+                let result = mapper.cds_to_genome(
+                    "NM_OFFSET.1",
+                    &CdsPos {
+                        base: 1,
+                        offset: Some(strand_offset),
+                        utr3: false,
+                        special: None,
+                    },
+                );
+                match expected {
+                    Some(want) => assert_eq!(
+                        result.unwrap().variant.base,
+                        want,
+                        "{strand:?} {strand_offset}"
+                    ),
+                    None => assert!(
+                        matches!(result, Err(FerroError::InvalidCoordinates { .. })),
+                        "{strand:?} {strand_offset}: {result:?}"
+                    ),
+                }
             }
         }
     }

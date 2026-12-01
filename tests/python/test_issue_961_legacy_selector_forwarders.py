@@ -21,6 +21,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 import ferro_hgvs
 
 # Synthetic reference constants. Real accessions/gene, synthetic all-`A` sequence:
@@ -34,9 +36,9 @@ SEQUENCE = "A" * 300  # CDS 1..300 (a multiple of 3); c.92 -> transcript positio
 def _write_single_record_fasta(path: Path, name: str, sequence: str) -> None:
     """Write a one-record FASTA and its `.fai` index (single-line sequence)."""
     header = f">{name}\n"
-    path.write_text(f"{header}{sequence}\n")
+    path.write_bytes(f"{header}{sequence}\n".encode("ascii"))
     # .fai columns: name, length, offset-of-first-base, linebases, linewidth(+newline).
-    offset = len(header.encode())
+    offset = len(header.encode("ascii"))
     path.with_suffix(path.suffix + ".fai").write_text(
         f"{name}\t{len(sequence)}\t{offset}\t{len(sequence)}\t{len(sequence) + 1}\n"
     )
@@ -108,6 +110,48 @@ def _build_reference(root: Path) -> Path:
         )
     )
     return manifest
+
+
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+def test_legacy_reference_fasta_offsets_are_platform_independent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line_ending: str
+) -> None:
+    write_text = Path.write_text
+
+    def platform_write_text(
+        path: Path,
+        data: str,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> int:
+        return write_text(
+            path,
+            data,
+            encoding=encoding,
+            errors=errors,
+            newline=line_ending if newline is None else newline,
+        )
+
+    monkeypatch.setattr(Path, "write_text", platform_write_text)
+    manifest = _build_reference(tmp_path)
+    fasta = tmp_path / "transcripts" / "sdhd.fna"
+    data = fasta.read_bytes()
+    name, length, offset, line_bases, line_width = fasta.with_suffix(".fna.fai").read_text().split()
+    assert name == TRANSCRIPT
+    size, start = int(length), int(offset)
+    # Compare the handmade index with the actual first sequence byte, not a
+    # second copy of the writer's assumed newline width.
+    assert start == data.index(b"\n") + 1
+    assert data[start : start + size] == SEQUENCE.encode("ascii")
+    assert data[:start] == f">{TRANSCRIPT}\n".encode("ascii")
+    assert data[start + size :] == b"\n"
+    assert int(line_bases) == size
+    assert int(line_width) == size + 1
+    norm = ferro_hgvs.Normalizer.from_manifest(str(manifest))
+    for selector in [GENE, None]:
+        input_hgvs = f"{NG_PARENT}({selector}):c.92A>T" if selector else f"{NG_PARENT}:c.92A>T"
+        assert norm.normalize(input_hgvs) == f"{NG_PARENT}({TRANSCRIPT}):c.92A>T"
 
 
 def test_ng_gene_selector_is_forwarded_and_rewritten(tmp_path: Path) -> None:
