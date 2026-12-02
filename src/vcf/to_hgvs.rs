@@ -110,16 +110,52 @@ impl<'a> VcfToHgvsConverter<'a> {
 
     /// Convert a VCF record to HGVS notation
     ///
-    /// Returns an annotation for each alternate allele in the VCF record.
+    /// Returns an annotation for each alternate allele in the VCF record, or the
+    /// first allele's error if **any** alternate allele cannot be converted. A
+    /// caller that must not lose the convertible alleles of a multi-allelic
+    /// record to one unconvertible one (a spanning-deletion `*`, `<NON_REF>`, a
+    /// symbolic `<DEL>`) should use [`convert_each`](Self::convert_each).
     pub fn convert(&self, vcf: &VcfRecord) -> Result<Vec<HgvsAnnotation>, FerroError> {
         let mut annotations = Vec::new();
 
         for alt in &vcf.alternate {
-            let annotation = self.convert_single_allele(vcf, alt)?;
+            let annotation = self.convert_allele(vcf, alt)?;
             annotations.push(annotation);
         }
 
         Ok(annotations)
+    }
+
+    /// Convert each alternate allele of a VCF record independently.
+    ///
+    /// The returned vector is index-aligned with `vcf.alternate`: entry `i` is
+    /// the annotation for ALT `i`, or the reason that allele could not be
+    /// converted. One unconvertible allele never suppresses the others (#2292).
+    /// A reserved ALT value (`*`, `<NON_REF>`, a breakend, …) is not a sequence
+    /// and comes back as an error here; a caller that wants to skip those
+    /// rather than treat them as failures can test
+    /// [`is_reserved_allele`](super::is_reserved_allele) first.
+    pub fn convert_each(&self, vcf: &VcfRecord) -> Vec<Result<HgvsAnnotation, FerroError>> {
+        vcf.alternate
+            .iter()
+            .map(|alt| self.convert_allele(vcf, alt))
+            .collect()
+    }
+
+    /// Convert one alternate allele of `vcf`, declining a non-ASCII REF or ALT
+    /// with a [`FerroError::ConversionError`].
+    ///
+    /// The edit builders compare and slice REF/ALT by byte, so a multi-byte
+    /// character would split mid-character and panic. Now that a failed ALT no
+    /// longer stops its siblings from being converted (#2292), such an allele
+    /// must fail on its own rather than abort the run.
+    pub(crate) fn convert_allele(
+        &self,
+        vcf: &VcfRecord,
+        alt: &str,
+    ) -> Result<HgvsAnnotation, FerroError> {
+        check_ascii_alleles(&vcf.reference, alt)?;
+        self.convert_single_allele(vcf, alt)
     }
 
     /// Convert a single alternate allele to HGVS
@@ -487,6 +523,24 @@ impl<'a> VcfToHgvsConverter<'a> {
     }
 }
 
+/// Decline a non-ASCII REF or ALT with a [`FerroError::ConversionError`].
+///
+/// [`trim_common_bases`] and the edit builders compare and slice REF/ALT by
+/// byte, so a multi-byte character would be split mid-character and panic.
+fn check_ascii_alleles(reference: &str, alt: &str) -> Result<(), FerroError> {
+    if !reference.is_ascii() {
+        return Err(FerroError::ConversionError {
+            msg: format!("Non-ASCII reference allele: {}", reference),
+        });
+    }
+    if !alt.is_ascii() {
+        return Err(FerroError::ConversionError {
+            msg: format!("Non-ASCII alternate allele: {}", alt),
+        });
+    }
+    Ok(())
+}
+
 /// Trim common prefix and suffix from REF and ALT
 ///
 /// Returns (trimmed_ref, trimmed_alt, prefix_len, suffix_len)
@@ -598,6 +652,9 @@ pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVa
             ),
         });
     }
+
+    // A non-ASCII allele would split mid-character in `trim_common_bases`.
+    check_ascii_alleles(&vcf.reference, alt)?;
 
     // VCF bases are case-insensitive. Fold once so the trim and the identity
     // check agree (`trim_common_bases` compares bytes exactly).
@@ -1344,6 +1401,30 @@ mod tests {
         let vcf = VcfRecord::snv("chr1", 12345, 'A', 'G');
         let result = vcf_to_genomic_hgvs(&vcf, 1);
         assert!(result.is_err());
+    }
+
+    /// REF `é` and ALT `è` share their first byte, so trimming byte-wise
+    /// would slice inside a character and panic. Each non-ASCII ALT is
+    /// declined on its own, and an ASCII sibling still converts.
+    #[test]
+    fn test_vcf_to_genomic_hgvs_declines_non_ascii_alleles() {
+        let mut vcf = VcfRecord::snv("chr1", 12345, 'A', 'G');
+        vcf.reference = "\u{e9}".to_string();
+        vcf.alternate = vec!["\u{e8}".to_string()];
+        let err = vcf_to_genomic_hgvs(&vcf, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("Non-ASCII reference allele"),
+            "{err}"
+        );
+
+        let mut vcf = VcfRecord::snv("chr1", 12345, 'A', 'G');
+        vcf.alternate = vec!["\u{e8}".to_string(), "G".to_string()];
+        let err = vcf_to_genomic_hgvs(&vcf, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("Non-ASCII alternate allele"),
+            "{err}"
+        );
+        assert!(vcf_to_genomic_hgvs(&vcf, 1).is_ok());
     }
 
     #[test]

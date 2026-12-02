@@ -94,3 +94,66 @@ fn multi_exon_transcript_equivalent_across_formats() {
     let tx_gtf = db_gtf.get("tx1").expect("GTF transcript loaded");
     assert_transcripts_equivalent(tx_gff, tx_gtf);
 }
+
+/// Per-ALT VCF annotation (#2292) agrees across formats: the same transcript
+/// loaded from GFF3 and from GTF annotates each ALT of a multi-allelic record
+/// independently and identically. A reserved `*` is skipped and a literal that
+/// cannot convert (`X`) is reported alone, so the record carries exactly the
+/// INFO of its convertible ALTs annotated without them.
+#[test]
+fn per_alt_vcf_annotation_equivalent_across_formats() {
+    use ferro_hgvs::vcf::{VcfAnnotator, VcfRecord};
+
+    let gff = write_with_suffix(
+        ".gff3",
+        "##gff-version 3\n\
+         chr1\t.\tgene\t100\t500\t.\t+\t.\tID=g1;Name=GENE1\n\
+         chr1\t.\tmRNA\t100\t500\t.\t+\t.\tID=tx1;Parent=g1;gene=GENE1\n\
+         chr1\t.\texon\t100\t500\t.\t+\t.\tParent=tx1\n\
+         chr1\t.\tCDS\t150\t450\t.\t+\t0\tParent=tx1\n\
+         chr1\t.\tstop_codon\t448\t450\t.\t+\t0\tParent=tx1\n",
+    );
+    let gtf = write_with_suffix(
+        ".gtf",
+        "chr1\tHAVANA\tgene\t100\t500\t.\t+\t.\tgene_id \"g1\"; gene_name \"GENE1\";\n\
+         chr1\tHAVANA\ttranscript\t100\t500\t.\t+\t.\tgene_id \"g1\"; transcript_id \"tx1\"; gene_name \"GENE1\";\n\
+         chr1\tHAVANA\texon\t100\t500\t.\t+\t.\tgene_id \"g1\"; transcript_id \"tx1\";\n\
+         chr1\tHAVANA\tCDS\t150\t450\t.\t+\t0\tgene_id \"g1\"; transcript_id \"tx1\";\n",
+    );
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+
+    let record = |alts: &[&str]| {
+        VcfRecord::new(
+            "chr1".to_string(),
+            200,
+            "A".to_string(),
+            alts.iter().map(|a| a.to_string()).collect(),
+        )
+    };
+
+    let mut per_format = Vec::new();
+    for db in [&db_gff, &db_gtf] {
+        let annotator = VcfAnnotator::new(db);
+
+        let mut valid = record(&["G", "C"]);
+        assert!(annotator
+            .annotate_into_with_failures(&mut valid)
+            .unwrap()
+            .is_empty());
+        let hgvs_c = valid.get_info_str("HGVS_C").expect("HGVS_C written");
+        assert_eq!(hgvs_c.split(',').count(), 2, "one entry per ALT: {hgvs_c}");
+
+        let mut mixed = record(&["G", "*", "X", "C"]);
+        let failures = annotator.annotate_into_with_failures(&mut mixed).unwrap();
+        assert_eq!(mixed.info, valid.info, "only the convertible ALTs annotate");
+        let failed: Vec<(usize, &str, &str)> = failures
+            .iter()
+            .map(|f| (f.alt_index, f.alt.as_str(), f.transcript.as_str()))
+            .collect();
+        assert_eq!(failed, [(2, "X", "tx1")], "only the literal X fails");
+
+        per_format.push(mixed.info);
+    }
+    assert_eq!(per_format[0], per_format[1], "GFF3 and GTF disagree");
+}
