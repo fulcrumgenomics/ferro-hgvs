@@ -305,6 +305,63 @@ fn minus_strand_inversion() {
     assert!(!res.is_frameshift);
 }
 
+/// Minus-strand identity, g. → c.: the REF bases an identity states are
+/// reverse-complemented onto the transcript strand like any other edit's
+/// bases (#2290). g.1005 carries `G`, which is c.4 `C`; g.1003_1005 carries
+/// `GCG`, which is c.4_6 `CGC`. Before the fix the plus-strand bases were
+/// copied through (`c.4G=`, `c.4_6GCG=`), naming a base the transcript does
+/// not have.
+#[test]
+fn minus_strand_identity_genomic_to_coding() {
+    let (projector, provider) = minus_single_exon();
+    let vp = VariantProjector::new(projector, provider);
+    for (g, expected) in [
+        ("chr1:g.1005G=", "chr1(NM_MINUS1.1):c.4C="),
+        ("chr1:g.1003_1005GCG=", "chr1(NM_MINUS1.1):c.4_6CGC="),
+    ] {
+        let res = vp.project(g, "NM_MINUS1.1").unwrap();
+        let c = res.coding.unwrap().to_string();
+        assert_eq!(c, expected, "{g}");
+    }
+}
+
+/// Minus-strand identity, c. → g.: the inverse of
+/// [`minus_strand_identity_genomic_to_coding`]. c.4 `C` is g.1005 `G`.
+#[test]
+fn minus_strand_identity_coding_to_genomic() {
+    let (projector, provider) = minus_single_exon();
+    let vp = VariantProjector::new(projector, provider);
+    for (c, expected) in [
+        ("chr1(NM_MINUS1.1):c.4C=", "chr1:g.1005G="),
+        ("chr1(NM_MINUS1.1):c.4_6CGC=", "chr1:g.1003_1005GCG="),
+    ] {
+        let variant = ferro_hgvs::parse_hgvs(c).unwrap();
+        let g = vp.project_to_genomic(&variant).unwrap().to_string();
+        assert_eq!(g, expected, "{c}");
+    }
+}
+
+/// An RNA identity's stated `u` becomes `T` on the genome on either strand
+/// (#2290): on the plus strand by U→T translation, on the minus strand by
+/// reverse-complementing (`u` pairs with `A`). c.7 is the `T` of the stop
+/// codon `TAA`; it is g.1006 on the plus transcript and g.1002 on the minus
+/// one.
+#[test]
+fn rna_identity_coding_to_genomic_on_both_strands() {
+    let (projector, provider) = plus_single_exon();
+    let plus = VariantProjector::new(projector, provider);
+    let (projector, provider) = minus_single_exon();
+    let minus = VariantProjector::new(projector, provider);
+    for (vp, r, expected) in [
+        (&plus, "chr1(NM_PLUS1.1):r.7u=", "chr1:g.1006T="),
+        (&minus, "chr1(NM_MINUS1.1):r.7u=", "chr1:g.1002A="),
+    ] {
+        let variant = ferro_hgvs::parse_hgvs(r).unwrap();
+        let g = vp.project_to_genomic(&variant).unwrap().to_string();
+        assert_eq!(g, expected, "{r}");
+    }
+}
+
 // ─── multi-exon spans (plus strand) ──────────────────────────────────────────
 
 /// Substitution at the last base of exon 1 on a two-exon plus-strand

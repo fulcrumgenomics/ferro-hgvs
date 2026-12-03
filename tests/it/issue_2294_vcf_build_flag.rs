@@ -23,6 +23,7 @@
 //!
 //! All tests run without a reference, so they need no external data.
 
+use ferro_hgvs::sequence::reverse_complement;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use tempfile::NamedTempFile;
@@ -296,9 +297,18 @@ fn annotate_vcf(input: &str, stdin: Option<&str>, build: &str) -> String {
 
 /// The annotated form of `CHR21_RECORD`: the record's INFO (`.`) replaced by the
 /// transcript-level annotation.
-const CHR21_ANNOTATED: &str = "NC_000021.9\t5016910\tv1\tA\tG\t.\tPASS\t\
-     CONSEQUENCE=non_coding_transcript_variant;HGVS_C=NR_027228.1:n.269A>G;\
-     TRANSCRIPT=NR_027228.1";
+///
+/// `NR_027228.1` is on the minus strand, so the `n.` edit carries the reverse
+/// complement of the record's plus-strand REF and ALT (#2290).
+fn chr21_annotated() -> String {
+    let fields: Vec<&str> = CHR21_RECORD.split('\t').collect();
+    let (reference, alternate) = (reverse_complement(fields[3]), reverse_complement(fields[4]));
+    let leading = fields[..7].join("\t");
+    format!(
+        "{leading}\tCONSEQUENCE=non_coding_transcript_variant;\
+         HGVS_C=NR_027228.1:n.269{reference}>{alternate};TRANSCRIPT=NR_027228.1"
+    )
+}
 
 /// `annotate-vcf --build GRCh37` does not disturb annotation, from stdin or from
 /// a file.
@@ -319,7 +329,7 @@ fn annotate_vcf_build_flag_leaves_annotation_unchanged_on_mismatched_contig() {
     let grch37 = annotate_vcf("-", Some(&stdin), "GRCh37");
     assert_eq!(
         grch37.lines().last(),
-        Some(CHR21_ANNOTATED),
+        Some(chr21_annotated().as_str()),
         "stdin annotation:\n{grch37}"
     );
     assert_eq!(grch37, annotate_vcf("-", Some(&stdin), "GRCh38"));
@@ -329,7 +339,7 @@ fn annotate_vcf_build_flag_leaves_annotation_unchanged_on_mismatched_contig() {
     let grch37 = annotate_vcf(path, None, "GRCh37");
     assert_eq!(
         grch37.lines().last(),
-        Some(CHR21_ANNOTATED),
+        Some(chr21_annotated().as_str()),
         "file annotation:\n{grch37}"
     );
     assert_eq!(grch37, annotate_vcf(path, None, "GRCh38"));
@@ -348,7 +358,7 @@ fn annotate_vcf_stdin_warns_about_a_line_it_passes_through() {
     assert!(out.status.success(), "annotate-vcf failed:\n{stderr}");
     let stdout = String::from_utf8(out.stdout).unwrap();
     let body: Vec<&str> = stdout.lines().filter(|l| !l.starts_with('#')).collect();
-    assert_eq!(body, [CHR21_ANNOTATED, "bad\tline"]);
+    assert_eq!(body, [chr21_annotated().as_str(), "bad\tline"]);
     assert_eq!(
         stderr.lines().collect::<Vec<_>>(),
         [

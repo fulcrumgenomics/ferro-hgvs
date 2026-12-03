@@ -500,11 +500,11 @@ fn extract_hgvs_reads_annotate_vcf_ann_output() {
     assert_eq!(extracted.lines().collect::<Vec<_>>(), ["NM_000001.1:c.2A="]);
 }
 
-/// On a minus-strand transcript, an insertion is refused until edits are
-/// re-oriented to the transcript strand (#2290), in either format, and the
-/// refusal does not take the substitution beside it with it.
+/// On a minus-strand transcript an insertion converts, re-oriented to the
+/// transcript strand like the substitution beside it (#2290; #2305 refused
+/// it), and both ALTs agree across formats.
 #[test]
-fn refused_minus_strand_insertion_keeps_its_sibling_alt() {
+fn minus_strand_insertion_converts_beside_its_sibling_alt() {
     use ferro_hgvs::vcf::{VcfAnnotator, VcfRecord};
 
     let gff = write_with_suffix(
@@ -539,26 +539,14 @@ fn refused_minus_strand_insertion_keeps_its_sibling_alt() {
     for db in [&db_gff, &db_gtf] {
         let annotator = VcfAnnotator::new(db);
 
-        let mut alone = record(&["G"]);
-        assert!(annotator
-            .annotate_into_with_failures(&mut alone)
-            .unwrap()
-            .is_empty());
-        let hgvs_c = alone.get_info_str("HGVS_C").expect("HGVS_C written");
-        // g.300 is c.151 on the minus strand (c.1 is g.450). The stated bases
-        // are not pinned: they are still plus-strand until #2290.
-        assert!(hgvs_c.contains(":c.151"), "{hgvs_c}");
-
+        // g.300 is c.151 on the minus strand (c.1 is g.450), so `A>G` reads
+        // `T>C`, and the `T` inserted after g.300 goes between c.151 and c.150
+        // and reads `A`.
         let mut both = record(&["G", "AT"]);
         let failures = annotator.annotate_into_with_failures(&mut both).unwrap();
-        assert_eq!(both.info, alone.info, "the A>G annotation is kept");
-        assert_eq!(failures.len(), 1, "{failures:?}");
-        assert_eq!((failures[0].alt_index, failures[0].alt.as_str()), (1, "AT"));
-        assert!(
-            failures[0].error.contains("minus-strand transcript tx1"),
-            "{}",
-            failures[0].error
-        );
+        assert!(failures.is_empty(), "{failures:?}");
+        let hgvs_c = both.get_info_str("HGVS_C").expect("HGVS_C written");
+        assert_eq!(hgvs_c, "tx1_(GENE1):c.151T>C,tx1_(GENE1):c.150_151insA");
 
         per_format.push(both.info);
     }
@@ -590,4 +578,126 @@ fn annotate_vcf_keeps_escaped_pipes_in_an_existing_ann_value() {
         .unwrap_or_else(|| panic!("no ANN in {info}"));
     assert_eq!(written, ann);
     assert_eq!(written.split('|').count(), ann.split('|').count());
+}
+
+/// The minus-strand mirror of [`two_exon_coding_transcript_files`]:
+/// `NM_000002.1`, exons g.1500-1800 (exon 1) and g.1100-1300 (exon 2), CDS
+/// g.1650 down to g.1500 and g.1300 down to g.1150. So g.1650 is c.1, g.1651
+/// is c.-1, and g.1641 is c.10.
+fn two_exon_minus_strand_transcript_files() -> (NamedTempFile, NamedTempFile) {
+    let gff = write_with_suffix(
+        ".gff3",
+        "##gff-version 3\n\
+         chr1\t.\tgene\t1100\t1800\t.\t-\t.\tID=g2\n\
+         chr1\t.\tmRNA\t1100\t1800\t.\t-\t.\tID=NM_000002.1;Parent=g2\n\
+         chr1\t.\texon\t1500\t1800\t.\t-\t.\tParent=NM_000002.1\n\
+         chr1\t.\texon\t1100\t1300\t.\t-\t.\tParent=NM_000002.1\n\
+         chr1\t.\tCDS\t1500\t1650\t.\t-\t0\tParent=NM_000002.1\n\
+         chr1\t.\tCDS\t1150\t1300\t.\t-\t0\tParent=NM_000002.1\n\
+         chr1\t.\tstop_codon\t1150\t1152\t.\t-\t0\tParent=NM_000002.1\n",
+    );
+    let gtf = write_with_suffix(
+        ".gtf",
+        "chr1\tHAVANA\ttranscript\t1100\t1800\t.\t-\t.\tgene_id \"g2\"; transcript_id \"NM_000002.1\";\n\
+         chr1\tHAVANA\texon\t1500\t1800\t.\t-\t.\tgene_id \"g2\"; transcript_id \"NM_000002.1\";\n\
+         chr1\tHAVANA\texon\t1100\t1300\t.\t-\t.\tgene_id \"g2\"; transcript_id \"NM_000002.1\";\n\
+         chr1\tHAVANA\tCDS\t1500\t1650\t.\t-\t0\tgene_id \"g2\"; transcript_id \"NM_000002.1\";\n\
+         chr1\tHAVANA\tCDS\t1150\t1300\t.\t-\t0\tgene_id \"g2\"; transcript_id \"NM_000002.1\";\n",
+    );
+    (gff, gtf)
+}
+
+/// On a minus-strand transcript `annotate-vcf` reverse-complements the bases
+/// and writes ranges 5' to 3' along the transcript, identically from GFF3
+/// and GTF (#2290). A deletion that covers c.1 changes a coding base, so it
+/// is not a 5' UTR variant even though its interval starts at c.-1.
+#[test]
+fn annotate_vcf_minus_strand_agrees_across_formats() {
+    use ferro_hgvs::vcf::{
+        percent_decode_info_value, InfoValue, VcfAnnotator, VcfRecord, INFO_CONSEQUENCE,
+        INFO_HGVS_C,
+    };
+
+    let (gff, gtf) = two_exon_minus_strand_transcript_files();
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+
+    // (VCF POS, REF, ALT, HGVS_C, CONSEQUENCE)
+    let cases = [
+        // A substitution at c.1: g.1650 `A>G` reads `T>C`.
+        (1650, "A", "G", "NM_000002.1:c.1T>C", "sequence_variant"),
+        // Deletes g.1641-1642, c.10 and c.9: a frameshift.
+        (
+            1640,
+            "AAC",
+            "A",
+            "NM_000002.1:c.9_10delGT",
+            "frameshift_variant",
+        ),
+        // Deletes g.1652-1653, c.-2 and c.-3: wholly in the 5' UTR.
+        (
+            1651,
+            "ACG",
+            "A",
+            "NM_000002.1:c.-3_-2delCG",
+            "5_prime_UTR_variant",
+        ),
+        // Replaces g.1640-1641, c.11 and c.10; the delins classifier reports
+        // a same-length replacement as in frame.
+        (
+            1640,
+            "AC",
+            "GT",
+            "NM_000002.1:c.10_11delinsAC",
+            "inframe_deletion",
+        ),
+        // Deletes g.1650-1651, c.1 and c.-1. The start codon's first base
+        // goes, so it is not a 5' UTR variant. HGVS has no c.0, so the
+        // interval covers two bases: a frameshift (#2317).
+        (
+            1649,
+            "AAC",
+            "A",
+            "NM_000002.1:c.-1_1delGT",
+            "frameshift_variant",
+        ),
+        // Replaces g.1650-1651, c.1 and c.-1: two bases for two, in frame
+        // like the wholly coding c.10_11 replacement above.
+        (
+            1650,
+            "AC",
+            "GT",
+            "NM_000002.1:c.-1_1delinsAC",
+            "inframe_deletion",
+        ),
+    ];
+    // Annotate one record and return its decoded (HGVS_C, CONSEQUENCE).
+    fn annotate(
+        db: &ferro_hgvs::reference::loader::TranscriptDb,
+        pos: u64,
+        reference: &str,
+        alt: &str,
+    ) -> (String, String) {
+        let record = VcfRecord::new(
+            "chr1".to_string(),
+            pos,
+            reference.to_string(),
+            vec![alt.to_string()],
+        );
+        let annotated = VcfAnnotator::new(db).annotate(&record).unwrap();
+        let get = |key: &str| match annotated.info.get(key) {
+            Some(InfoValue::String(s)) => percent_decode_info_value(s),
+            other => panic!("{pos} {reference}>{alt} {key}: got {other:?}"),
+        };
+        (get(INFO_HGVS_C), get(INFO_CONSEQUENCE))
+    }
+
+    for (format, db) in [("GFF3", &db_gff), ("GTF", &db_gtf)] {
+        for (pos, reference, alt, expected_hgvs_c, expected_consequence) in cases {
+            let label = format!("{format} {pos} {reference}>{alt}");
+            let (hgvs_c, consequence) = annotate(db, pos, reference, alt);
+            assert_eq!(hgvs_c, expected_hgvs_c, "{label}");
+            assert_eq!(consequence, expected_consequence, "{label}");
+        }
+    }
 }
