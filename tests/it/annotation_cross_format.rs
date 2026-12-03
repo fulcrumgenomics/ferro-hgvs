@@ -701,3 +701,74 @@ fn annotate_vcf_minus_strand_agrees_across_formats() {
         }
     }
 }
+
+/// #2296: a record whose REF span has no representable end (a multi-base REF
+/// at POS `u64::MAX`, an empty REF at POS 0) is passed through unannotated with
+/// a warning, while a span ending exactly at `u64::MAX` is representable and
+/// takes the ordinary no-overlap path. Both outcomes are the same whichever
+/// annotation format the database was loaded from.
+#[test]
+fn position_overflow_passes_through_identically_across_formats() {
+    use ferro_hgvs::vcf::{MultiIsoformAnnotator, VcfRecord};
+
+    let gff = write_with_suffix(
+        ".gff3",
+        "##gff-version 3\n\
+         chr1\t.\tgene\t100\t500\t.\t+\t.\tID=g1;Name=GENE1\n\
+         chr1\t.\tmRNA\t100\t500\t.\t+\t.\tID=tx1;Parent=g1;gene=GENE1\n\
+         chr1\t.\texon\t100\t500\t.\t+\t.\tParent=tx1\n\
+         chr1\t.\tCDS\t150\t450\t.\t+\t0\tParent=tx1\n\
+         chr1\t.\tstop_codon\t448\t450\t.\t+\t0\tParent=tx1\n",
+    );
+    let gtf = write_with_suffix(
+        ".gtf",
+        "chr1\tHAVANA\tgene\t100\t500\t.\t+\t.\tgene_id \"g1\"; gene_name \"GENE1\";\n\
+         chr1\tHAVANA\ttranscript\t100\t500\t.\t+\t.\tgene_id \"g1\"; transcript_id \"tx1\"; gene_name \"GENE1\";\n\
+         chr1\tHAVANA\texon\t100\t500\t.\t+\t.\tgene_id \"g1\"; transcript_id \"tx1\";\n\
+         chr1\tHAVANA\tCDS\t150\t450\t.\t+\t0\tgene_id \"g1\"; transcript_id \"tx1\";\n",
+    );
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+
+    // (record, expected warning)
+    let cases = [
+        (
+            VcfRecord::deletion("chr1", u64::MAX, "AT"),
+            format!(
+                "Reference allele at 1:{} has no representable end position",
+                u64::MAX
+            ),
+        ),
+        (
+            VcfRecord::new("chr1".into(), 0, String::new(), vec!["A".into()]),
+            "Reference allele at 1:0 has no representable end position".to_string(),
+        ),
+        (
+            VcfRecord::snv("chr1", u64::MAX, 'A', 'G'),
+            format!("No overlapping transcripts found for 1:{0}-{0}", u64::MAX),
+        ),
+        (
+            VcfRecord::deletion("chr1", u64::MAX - 1, "AT"),
+            format!(
+                "No overlapping transcripts found for 1:{}-{}",
+                u64::MAX - 1,
+                u64::MAX
+            ),
+        ),
+    ];
+
+    for db in [&db_gff, &db_gtf] {
+        // The database does annotate an ordinary record, so an empty result
+        // below is the overflow handling rather than an empty database.
+        let ordinary = MultiIsoformAnnotator::new(db)
+            .annotate(&VcfRecord::snv("chr1", 200, 'A', 'G'))
+            .unwrap();
+        assert_eq!(ordinary.annotation_count(), 1);
+
+        for (vcf, warning) in &cases {
+            let result = MultiIsoformAnnotator::new(db).annotate(vcf).unwrap();
+            assert_eq!(result.annotation_count(), 0, "{vcf:?}");
+            assert_eq!(result.warnings, vec![warning.clone()], "{vcf:?}");
+        }
+    }
+}

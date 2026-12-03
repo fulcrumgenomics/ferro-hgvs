@@ -227,13 +227,37 @@ impl<'a> MultiIsoformAnnotator<'a> {
         // Normalize chromosome name for lookup
         let chrom = vcf.bare_chrom();
 
+        // A REF that runs past `u64::MAX`, or an empty REF at POS 0, has no
+        // representable end, so skip the transcript lookup (#2296). The record
+        // gets no annotations and a warning in the returned
+        // `MultiIsoformAnnotation.warnings`, not an `Err`: `annotate-vcf` aborts
+        // the whole run on an `Err`. `annotate-vcf` does not print these
+        // warnings, so on the command line the record is passed through
+        // unannotated with no message, as a release build already did.
+        let Some(end_pos) = vcf.checked_end_pos() else {
+            warnings.push(format!(
+                "Reference allele at {}:{} has no representable end position",
+                chrom, vcf.pos
+            ));
+            return Ok(DetailedAnnotation {
+                result: MultiIsoformAnnotation {
+                    vcf: vcf.clone(),
+                    annotations_by_gene,
+                    annotations: Vec::new(),
+                    warnings,
+                },
+                alt_indices: Vec::new(),
+                failures,
+            });
+        };
+
         // Find overlapping transcripts
-        let transcripts = self.db.get_by_region(chrom, vcf.pos, vcf.end_pos());
+        let transcripts = self.db.get_by_region(chrom, vcf.pos, end_pos);
 
         // Also try with chr prefix if no matches
         let transcripts = if transcripts.is_empty() {
             self.db
-                .get_by_region(&vcf.normalized_chrom(), vcf.pos, vcf.end_pos())
+                .get_by_region(&vcf.normalized_chrom(), vcf.pos, end_pos)
         } else {
             transcripts
         };
@@ -241,9 +265,7 @@ impl<'a> MultiIsoformAnnotator<'a> {
         if transcripts.is_empty() {
             warnings.push(format!(
                 "No overlapping transcripts found for {}:{}-{}",
-                chrom,
-                vcf.pos,
-                vcf.end_pos()
+                chrom, vcf.pos, end_pos
             ));
         }
 
@@ -473,6 +495,52 @@ mod tests {
         db.add(tx1);
         db.add(tx2);
         db
+    }
+
+    /// #2296: a record with no representable end is reported with a warning
+    /// and no annotations, not a panic and not an `Err` (which would abort an
+    /// `annotate-vcf` run). A span ending exactly at `u64::MAX` (a 1-base REF
+    /// at `u64::MAX`, a 2-base REF at `u64::MAX - 1`) is representable and
+    /// takes the ordinary no-overlap path.
+    #[test]
+    fn test_annotate_out_of_range_position_warns() {
+        let db = create_test_db();
+        let annotator = MultiIsoformAnnotator::new(&db);
+
+        let unrepresentable = [
+            VcfRecord::deletion("chr1", u64::MAX, "AT"),
+            VcfRecord::new("chr1".into(), 0, String::new(), vec!["A".into()]),
+        ];
+        for vcf in &unrepresentable {
+            let result = annotator.annotate(vcf).unwrap();
+            assert_eq!(result.annotation_count(), 0, "{vcf:?}");
+            assert_eq!(
+                result.warnings,
+                vec![format!(
+                    "Reference allele at 1:{} has no representable end position",
+                    vcf.pos
+                )],
+                "{vcf:?}"
+            );
+        }
+
+        let representable = [
+            VcfRecord::snv("chr1", u64::MAX, 'A', 'G'),
+            VcfRecord::deletion("chr1", u64::MAX - 1, "AT"),
+        ];
+        for vcf in &representable {
+            let result = annotator.annotate(vcf).unwrap();
+            assert_eq!(result.annotation_count(), 0, "{vcf:?}");
+            assert_eq!(
+                result.warnings,
+                vec![format!(
+                    "No overlapping transcripts found for 1:{}-{}",
+                    vcf.pos,
+                    u64::MAX
+                )],
+                "{vcf:?}"
+            );
+        }
     }
 
     #[test]
