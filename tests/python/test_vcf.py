@@ -61,6 +61,17 @@ class TestVcfToHgvs:
         variant = ferro_hgvs.vcf_to_genomic_hgvs(record)
         assert "del" in str(variant)
 
+    @pytest.mark.parametrize(
+        ("ref", "alt"),
+        [("AXG", "A"), ("ACGTACGTAXGT", "A"), ("AXG", "TTT"), ("XAC", "X"), ("AU", "A")],
+    )
+    def test_vcf_to_genomic_hgvs_invalid_ref_raises(self, ref: str, alt: str) -> None:
+        # Every REF base is checked, including a delins REF and an anchor base
+        # trimmed away as shared; only A, C, G, T and N are VCF bases.
+        record = ferro_hgvs.VcfRecord("NC_000001.11", 100, ref, alt)
+        with pytest.raises(ferro_hgvs.ProjectionError, match="Invalid sequence"):
+            ferro_hgvs.vcf_to_genomic_hgvs(record)
+
     def test_vcf_to_genomic_hgvs_insertion(self) -> None:
         record = ferro_hgvs.VcfRecord("NC_000001.11", 12345, "A", "ATG")
         variant = ferro_hgvs.vcf_to_genomic_hgvs(record)
@@ -115,6 +126,9 @@ class TestVcfToHgvs:
             pytest.param(0, "AC", "AG", "Position 0", id="pos-0-shared-prefix"),
             # The insertion's right flank would be POS + 1, past u64::MAX.
             pytest.param(2**64 - 1, "A", "AT", "overflow", id="pos-overflow"),
+            pytest.param(12345, "A", "Aé", "Non-ASCII alternate", id="non-ascii-alt"),
+            # An ASCII ALT outside A, C, G, T and N is not a VCF base.
+            pytest.param(12345, "A", "U", "Invalid alternate base: U", id="non-vcf-base-alt"),
         ],
     )
     def test_vcf_to_genomic_hgvs_invalid_record_refused(

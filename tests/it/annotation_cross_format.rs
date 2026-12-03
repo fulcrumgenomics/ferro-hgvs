@@ -34,6 +34,33 @@ fn write_with_suffix(suffix: &str, content: &str) -> NamedTempFile {
     tf
 }
 
+/// A two-exon plus-strand coding transcript, `NM_000001.1`, as GFF3 and GTF.
+/// Exon 1 is g.100-300 and exon 2 g.500-800; the CDS is g.150-300 and
+/// g.500-650, so g.150 is c.1, g.300 is c.151, g.301 is c.151+1, g.650 is the
+/// last coding base (c.302) and g.651 is c.*1.
+fn two_exon_coding_transcript_files() -> (NamedTempFile, NamedTempFile) {
+    let gff = write_with_suffix(
+        ".gff3",
+        "##gff-version 3\n\
+         chr1\t.\tgene\t100\t800\t.\t+\t.\tID=g1\n\
+         chr1\t.\tmRNA\t100\t800\t.\t+\t.\tID=NM_000001.1;Parent=g1\n\
+         chr1\t.\texon\t100\t300\t.\t+\t.\tParent=NM_000001.1\n\
+         chr1\t.\texon\t500\t800\t.\t+\t.\tParent=NM_000001.1\n\
+         chr1\t.\tCDS\t150\t300\t.\t+\t0\tParent=NM_000001.1\n\
+         chr1\t.\tCDS\t500\t650\t.\t+\t0\tParent=NM_000001.1\n\
+         chr1\t.\tstop_codon\t648\t650\t.\t+\t0\tParent=NM_000001.1\n",
+    );
+    let gtf = write_with_suffix(
+        ".gtf",
+        "chr1\tHAVANA\ttranscript\t100\t800\t.\t+\t.\tgene_id \"g1\"; transcript_id \"NM_000001.1\";\n\
+         chr1\tHAVANA\texon\t100\t300\t.\t+\t.\tgene_id \"g1\"; transcript_id \"NM_000001.1\";\n\
+         chr1\tHAVANA\texon\t500\t800\t.\t+\t.\tgene_id \"g1\"; transcript_id \"NM_000001.1\";\n\
+         chr1\tHAVANA\tCDS\t150\t300\t.\t+\t0\tgene_id \"g1\"; transcript_id \"NM_000001.1\";\n\
+         chr1\tHAVANA\tCDS\t500\t650\t.\t+\t0\tgene_id \"g1\"; transcript_id \"NM_000001.1\";\n",
+    );
+    (gff, gtf)
+}
+
 #[test]
 fn single_exon_transcript_equivalent_across_formats() {
     let gff = write_with_suffix(
@@ -156,4 +183,411 @@ fn per_alt_vcf_annotation_equivalent_across_formats() {
         per_format.push(mixed.info);
     }
     assert_eq!(per_format[0], per_format[1], "GFF3 and GTF disagree");
+}
+
+/// An ALT refused by the converter does not take its siblings with it, in
+/// either format. At g.100, the transcript's first base, the insertion
+/// `A>TA` would need g.99 as its 5' flank, which lies outside the transcript,
+/// so it is refused; the `A>G` beside it is still written, exactly as it is
+/// with no sibling.
+#[test]
+fn refused_insertion_at_the_transcript_edge_keeps_its_sibling_alt() {
+    use ferro_hgvs::vcf::{VcfAnnotator, VcfRecord};
+
+    let gff = write_with_suffix(
+        ".gff3",
+        "##gff-version 3\n\
+         chr1\t.\tgene\t100\t500\t.\t+\t.\tID=g1;Name=GENE1\n\
+         chr1\t.\tmRNA\t100\t500\t.\t+\t.\tID=tx1;Parent=g1;gene=GENE1\n\
+         chr1\t.\texon\t100\t500\t.\t+\t.\tParent=tx1\n\
+         chr1\t.\tCDS\t150\t450\t.\t+\t0\tParent=tx1\n\
+         chr1\t.\tstop_codon\t448\t450\t.\t+\t0\tParent=tx1\n",
+    );
+    let gtf = write_with_suffix(
+        ".gtf",
+        "chr1\tHAVANA\tgene\t100\t500\t.\t+\t.\tgene_id \"g1\"; gene_name \"GENE1\";\n\
+         chr1\tHAVANA\ttranscript\t100\t500\t.\t+\t.\tgene_id \"g1\"; transcript_id \"tx1\"; gene_name \"GENE1\";\n\
+         chr1\tHAVANA\texon\t100\t500\t.\t+\t.\tgene_id \"g1\"; transcript_id \"tx1\";\n\
+         chr1\tHAVANA\tCDS\t150\t450\t.\t+\t0\tgene_id \"g1\"; transcript_id \"tx1\";\n",
+    );
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+
+    let record = |alts: &[&str]| {
+        VcfRecord::new(
+            "chr1".to_string(),
+            100,
+            "A".to_string(),
+            alts.iter().map(|a| a.to_string()).collect(),
+        )
+    };
+
+    let mut per_format = Vec::new();
+    for db in [&db_gff, &db_gtf] {
+        let annotator = VcfAnnotator::new(db);
+
+        let mut alone = record(&["G"]);
+        assert!(annotator
+            .annotate_into_with_failures(&mut alone)
+            .unwrap()
+            .is_empty());
+        let hgvs_c = alone.get_info_str("HGVS_C").expect("HGVS_C written");
+        assert!(hgvs_c.ends_with(":c.-50A>G"), "{hgvs_c}");
+
+        let mut both = record(&["G", "TA"]);
+        let failures = annotator.annotate_into_with_failures(&mut both).unwrap();
+        assert_eq!(both.info, alone.info, "the A>G annotation is kept");
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!((failures[0].alt_index, failures[0].alt.as_str()), (1, "TA"));
+        assert!(
+            failures[0]
+                .error
+                .contains("both flanking positions of the insertion"),
+            "{}",
+            failures[0].error
+        );
+
+        per_format.push(both.info);
+    }
+    assert_eq!(per_format[0], per_format[1], "GFF3 and GTF disagree");
+}
+
+/// `annotate-vcf` reads the same `HGVS_C` and `CONSEQUENCE` for a VCF record
+/// whichever format the annotation came from, and an intronic insertion's
+/// consequence follows the bases it falls between, not the offsets its
+/// two-flank interval names (#2289).
+#[test]
+fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
+    use ferro_hgvs::vcf::{
+        percent_decode_info_value, InfoValue, VcfAnnotator, VcfRecord, INFO_CONSEQUENCE,
+        INFO_HGVS_C,
+    };
+
+    // The two-exon transcript above, under a versioned accession: exon 1
+    // ends at g.300, which is c.151, so g.301 is c.151+1.
+    let (gff, gtf) = two_exon_coding_transcript_files();
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+
+    let info = |record: &VcfRecord, key: &str| -> Vec<String> {
+        [&db_gff, &db_gtf]
+            .into_iter()
+            .map(|db| {
+                let annotated = VcfAnnotator::new(db).annotate(record).unwrap();
+                match annotated.info.get(key) {
+                    // Written percent-encoded (VCF 4.3); compare decoded.
+                    Some(InfoValue::String(s)) => percent_decode_info_value(s),
+                    other => panic!("{key}: expected a string, got {other:?}"),
+                }
+            })
+            .collect()
+    };
+
+    let cases = [
+        // Between the exon's last base and +1: the dinucleotide is intact, but
+        // the insertion is in the splice region.
+        (
+            300,
+            "A",
+            "AT",
+            "NM_000001.1:c.151_151+1insT",
+            "splice_region_variant",
+        ),
+        // Between +1 and +2: inside the donor dinucleotide.
+        (
+            301,
+            "A",
+            "AT",
+            "NM_000001.1:c.151+1_151+2insT",
+            "splice_region_variant",
+        ),
+        // Between +2 and +3: the dinucleotide is intact.
+        (
+            302,
+            "A",
+            "AT",
+            "NM_000001.1:c.151+2_151+3insT",
+            "intron_variant",
+        ),
+        // Between +7 and +8: both flanks are intronic, so the converter's
+        // distance-only splice-region result does not make it a splice site.
+        (
+            307,
+            "A",
+            "AT",
+            "NM_000001.1:c.151+7_151+8insT",
+            "intron_variant",
+        ),
+        // The acceptor side: -14/-13 (the acceptor's splice region) is
+        // intronic, -1 and the exon's first base is at the exon edge.
+        (
+            486,
+            "A",
+            "AT",
+            "NM_000001.1:c.152-14_152-13insT",
+            "intron_variant",
+        ),
+        (
+            499,
+            "A",
+            "AT",
+            "NM_000001.1:c.152-1_152insT",
+            "splice_region_variant",
+        ),
+        // After the stop codon's last base (c.302) and before c.*1: the coding
+        // sequence is intact, so 3' UTR rather than a frameshift.
+        (
+            650,
+            "A",
+            "AT",
+            "NM_000001.1:c.302_*1insT",
+            "3_prime_UTR_variant",
+        ),
+        // One base earlier the insertion is inside the CDS and the frame check
+        // still applies.
+        (
+            649,
+            "A",
+            "AT",
+            "NM_000001.1:c.301_302insT",
+            "frameshift_variant",
+        ),
+    ];
+    for (pos, reference, alt, hgvs_c, consequence) in cases {
+        let record = VcfRecord::new(
+            "chr1".to_string(),
+            pos,
+            reference.to_string(),
+            vec![alt.to_string()],
+        );
+        for got in info(&record, INFO_HGVS_C) {
+            assert_eq!(got, hgvs_c, "{pos} {reference}>{alt}: HGVS_C");
+        }
+        for got in info(&record, INFO_CONSEQUENCE) {
+            assert_eq!(got, consequence, "{pos} {reference}>{alt}: CONSEQUENCE");
+        }
+    }
+}
+
+/// Run `ferro annotate-vcf` on `vcf`, reading it from a file or from stdin.
+fn run_annotate_vcf(gff: &std::path::Path, vcf: &str, from_stdin: bool, ann: bool) -> String {
+    use std::process::{Command, Stdio};
+
+    let file = write_with_suffix(".vcf", vcf);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferro"));
+    cmd.arg("annotate-vcf")
+        .arg("-i")
+        .arg(if from_stdin {
+            std::path::Path::new("-")
+        } else {
+            file.path()
+        })
+        .arg("--gff")
+        .arg(gff)
+        .args(["-o", "-"])
+        .stdin(if from_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if ann {
+        cmd.arg("--ann-format");
+    }
+    let mut child = cmd.spawn().expect("run ferro annotate-vcf");
+    if from_stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(vcf.as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "annotate-vcf failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `annotate-vcf` declares VCF 4.3 once, as its first line, and
+/// percent-encodes `%`, `;`, `=`, `,`, CR, LF and TAB inside the INFO values
+/// it writes, so an HGVS identity's `=` becomes `%3D`. The accession's `:`
+/// and the `,` and `|` separators between values stay literal. Both the file
+/// and the stdin input paths, and both the separate-field and ANN layouts
+/// (#2305).
+#[test]
+fn annotate_vcf_writes_vcf_4_3_with_percent_encoded_info_values() {
+    let (gff, gtf) = two_exon_coding_transcript_files();
+    // g.151 is c.2; REF == ALT is the identity `c.2A=`. The input declares
+    // VCF 4.2, which the stdin path must replace rather than repeat.
+    let vcf = "##fileformat=VCFv4.2\n\
+               #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+               chr1\t151\t.\tA\tA\t.\tPASS\t.\n";
+    for annotation in [gff.path(), gtf.path()] {
+        for from_stdin in [false, true] {
+            for ann in [false, true] {
+                let label = format!("{} stdin={from_stdin} ann={ann}", annotation.display());
+                let out = run_annotate_vcf(annotation, vcf, from_stdin, ann);
+                let fileformat: Vec<&str> = out
+                    .lines()
+                    .filter(|l| l.starts_with("##fileformat="))
+                    .collect();
+                assert_eq!(fileformat, ["##fileformat=VCFv4.3"], "{label}");
+                assert_eq!(
+                    out.lines().next(),
+                    Some("##fileformat=VCFv4.3"),
+                    "{label}: fileformat must be the first line"
+                );
+                let record = out
+                    .lines()
+                    .find(|l| !l.starts_with('#'))
+                    .unwrap_or_else(|| panic!("{label}: no record in {out}"));
+                let info = record.split('\t').nth(7).unwrap();
+                let encoded = "NM_000001.1:c.2A%3D";
+                if ann {
+                    // The gene field differs by format (GTF names `g1`), so
+                    // check the HGVS field and that `|` stays literal.
+                    let entry = info
+                        .split(';')
+                        .find_map(|f| f.strip_prefix("ANN="))
+                        .unwrap_or_else(|| panic!("{label}: no ANN in {info}"));
+                    let fields: Vec<&str> = entry.split('|').collect();
+                    assert_eq!(fields.len(), 10, "{label}: {entry}");
+                    assert_eq!(fields[8], encoded, "{label}: {entry}");
+                } else {
+                    let expected = format!("HGVS_C={encoded}");
+                    assert!(
+                        info.split(';').any(|f| f == expected),
+                        "{label}: expected {expected} in {info}"
+                    );
+                }
+                assert!(!info.contains("c.2A="), "{label}: literal `=` in {info}");
+            }
+        }
+    }
+}
+
+/// `extract-hgvs` reads back what `annotate-vcf --ann-format` writes: the
+/// literal `:` and the decoded `=` of an identity (#2305).
+#[test]
+fn extract_hgvs_reads_annotate_vcf_ann_output() {
+    use std::process::Command;
+
+    let (gff, _gtf) = two_exon_coding_transcript_files();
+    let vcf = "##fileformat=VCFv4.2\n\
+               #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+               chr1\t151\t.\tA\tA\t.\tPASS\t.\n";
+    let annotated = write_with_suffix(".vcf", &run_annotate_vcf(gff.path(), vcf, false, true));
+    let patterns = tempfile::Builder::new().suffix(".txt").tempfile().unwrap();
+    // ANN's HGVS field is index 8 (see `build_ann_value`); 9 is empty.
+    let out = Command::new(env!("CARGO_BIN_EXE_ferro"))
+        .arg("extract-hgvs")
+        .arg(annotated.path())
+        .arg(patterns.path())
+        .args(["--field", "ANN", "--hgvsc-idx", "8", "--hgvsp-idx", "9"])
+        .output()
+        .expect("run ferro extract-hgvs");
+    assert!(
+        out.status.success(),
+        "extract-hgvs failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let extracted = std::fs::read_to_string(patterns.path()).unwrap();
+    assert_eq!(extracted.lines().collect::<Vec<_>>(), ["NM_000001.1:c.2A="]);
+}
+
+/// On a minus-strand transcript, an insertion is refused until edits are
+/// re-oriented to the transcript strand (#2290), in either format, and the
+/// refusal does not take the substitution beside it with it.
+#[test]
+fn refused_minus_strand_insertion_keeps_its_sibling_alt() {
+    use ferro_hgvs::vcf::{VcfAnnotator, VcfRecord};
+
+    let gff = write_with_suffix(
+        ".gff3",
+        "##gff-version 3\n\
+         chr1\t.\tgene\t100\t500\t.\t-\t.\tID=g1;Name=GENE1\n\
+         chr1\t.\tmRNA\t100\t500\t.\t-\t.\tID=tx1;Parent=g1;gene=GENE1\n\
+         chr1\t.\texon\t100\t500\t.\t-\t.\tParent=tx1\n\
+         chr1\t.\tCDS\t150\t450\t.\t-\t0\tParent=tx1\n\
+         chr1\t.\tstop_codon\t150\t152\t.\t-\t0\tParent=tx1\n",
+    );
+    let gtf = write_with_suffix(
+        ".gtf",
+        "chr1\tHAVANA\tgene\t100\t500\t.\t-\t.\tgene_id \"g1\"; gene_name \"GENE1\";\n\
+         chr1\tHAVANA\ttranscript\t100\t500\t.\t-\t.\tgene_id \"g1\"; transcript_id \"tx1\"; gene_name \"GENE1\";\n\
+         chr1\tHAVANA\texon\t100\t500\t.\t-\t.\tgene_id \"g1\"; transcript_id \"tx1\";\n\
+         chr1\tHAVANA\tCDS\t150\t450\t.\t-\t0\tgene_id \"g1\"; transcript_id \"tx1\";\n",
+    );
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+
+    let record = |alts: &[&str]| {
+        VcfRecord::new(
+            "chr1".to_string(),
+            300,
+            "A".to_string(),
+            alts.iter().map(|a| a.to_string()).collect(),
+        )
+    };
+
+    let mut per_format = Vec::new();
+    for db in [&db_gff, &db_gtf] {
+        let annotator = VcfAnnotator::new(db);
+
+        let mut alone = record(&["G"]);
+        assert!(annotator
+            .annotate_into_with_failures(&mut alone)
+            .unwrap()
+            .is_empty());
+        let hgvs_c = alone.get_info_str("HGVS_C").expect("HGVS_C written");
+        // g.300 is c.151 on the minus strand (c.1 is g.450). The stated bases
+        // are not pinned: they are still plus-strand until #2290.
+        assert!(hgvs_c.contains(":c.151"), "{hgvs_c}");
+
+        let mut both = record(&["G", "AT"]);
+        let failures = annotator.annotate_into_with_failures(&mut both).unwrap();
+        assert_eq!(both.info, alone.info, "the A>G annotation is kept");
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!((failures[0].alt_index, failures[0].alt.as_str()), (1, "AT"));
+        assert!(
+            failures[0].error.contains("minus-strand transcript tx1"),
+            "{}",
+            failures[0].error
+        );
+
+        per_format.push(both.info);
+    }
+    assert_eq!(per_format[0], per_format[1], "GFF3 and GTF disagree");
+}
+
+/// Re-annotating a file keeps an existing ANN value as written: a `%7C`
+/// inside one ANN subfield stays escaped, so it does not become a `|` that
+/// shifts the subfields after it.
+#[test]
+fn annotate_vcf_keeps_escaped_pipes_in_an_existing_ann_value() {
+    let (gff, _gtf) = two_exon_coding_transcript_files();
+    let ann = "G|missense_variant|MODERATE|A%7CB|||||c.1A>G|";
+    let vcf = format!(
+        "##fileformat=VCFv4.3\n\
+         ##INFO=<ID=ANN,Number=.,Type=String,Description=\"a\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+         chr1\t151\t.\tA\tG\t.\tPASS\tANN={ann}\n"
+    );
+    let out = run_annotate_vcf(gff.path(), &vcf, false, false);
+    let record = out
+        .lines()
+        .find(|l| !l.starts_with('#'))
+        .unwrap_or_else(|| panic!("no record in {out}"));
+    let info = record.split('\t').nth(7).unwrap();
+    let written = info
+        .split(';')
+        .find_map(|f| f.strip_prefix("ANN="))
+        .unwrap_or_else(|| panic!("no ANN in {info}"));
+    assert_eq!(written, ann);
+    assert_eq!(written.split('|').count(), ann.split('|').count());
 }

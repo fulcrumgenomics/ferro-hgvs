@@ -19,8 +19,8 @@ use ferro_hgvs::error_handling::{
 use ferro_hgvs::reference::transcript::GenomeBuild;
 use ferro_hgvs::reference::TranscriptDb;
 use ferro_hgvs::vcf::{
-    generate_info_header_lines, is_reserved_allele, open_vcf, AlleleFailure, VcfAnnotator,
-    VcfRecord,
+    generate_info_header_lines, is_annotation_info_header_line, is_reserved_allele, open_vcf,
+    percent_decode_info_value, AlleleFailure, VcfAnnotator, VcfRecord, VCF_FILEFORMAT_LINE,
 };
 use ferro_hgvs::{parse_hgvs, FerroError, NormalizeConfig, Normalizer};
 use flate2::read::MultiGzDecoder;
@@ -1155,7 +1155,12 @@ fn run_annotate_vcf(
         let stdin = io::stdin();
         let mut in_header = true;
 
-        // Write header additions
+        // The output declares VCF 4.3 because the INFO values the annotator
+        // writes are percent-encoded. Write that line first, as VCF requires,
+        // then the INFO definitions; the input's own `##fileformat=` line, and
+        // any input definition of those INFO fields, is replaced rather than
+        // repeated.
+        writeln!(writer, "{}", VCF_FILEFORMAT_LINE)?;
         for line in generate_info_header_lines() {
             writeln!(writer, "{}", line)?;
         }
@@ -1163,7 +1168,10 @@ fn run_annotate_vcf(
         for (line_num, line) in stdin.lock().lines().enumerate() {
             let line = line?;
             if line.starts_with('#') {
-                if in_header {
+                if in_header
+                    && !line.starts_with("##fileformat=")
+                    && !is_annotation_info_header_line(&line)
+                {
                     // Pass through header lines
                     writeln!(writer, "{}", line)?;
                 }
@@ -1201,8 +1209,9 @@ fn run_annotate_vcf(
         // Read from file using noodles
         let reader = open_vcf(input)?.with_genome_build(genome_build);
 
-        // Write new header with INFO fields
-        writeln!(writer, "##fileformat=VCFv4.2")?;
+        // Write new header with INFO fields. VCF 4.3, because the INFO values
+        // the annotator writes are percent-encoded.
+        writeln!(writer, "{}", VCF_FILEFORMAT_LINE)?;
         for line in generate_info_header_lines() {
             writeln!(writer, "{}", line)?;
         }
@@ -3615,7 +3624,10 @@ fn run_extract_hgvs(
 
                     // Extract HGVSc
                     if values.len() > hgvsc_idx {
-                        let hgvsc = values[hgvsc_idx];
+                        // Decode before the `:` check: a VCF 4.3 writer may encode
+                        // it as `%3A` (ferro leaves it literal).
+                        let hgvsc_decoded = percent_decode_info_value(values[hgvsc_idx]);
+                        let hgvsc = hgvsc_decoded.as_str();
                         if !hgvsc.is_empty() && hgvsc.contains(':') {
                             // Strip VEP's appended protein consequence (p.=), (p.?)
                             let clean = if let Some(pos) = hgvsc.find("(p.") {
@@ -3638,11 +3650,10 @@ fn run_extract_hgvs(
 
                     // Extract HGVSp
                     if values.len() > hgvsp_idx {
-                        let hgvsp_raw = values[hgvsp_idx];
-                        if !hgvsp_raw.is_empty() && hgvsp_raw.contains(':') {
-                            // URL decode %3D -> = and %3E -> >
-                            let hgvsp_decoded = hgvsp_raw.replace("%3D", "=").replace("%3E", ">");
-
+                        // Decode every `%XX` escape (VEP's `%3D` and `%3E`, and
+                        // the VCF 4.3 reserved set), before the `:` check.
+                        let hgvsp_decoded = percent_decode_info_value(values[hgvsp_idx]);
+                        if !hgvsp_decoded.is_empty() && hgvsp_decoded.contains(':') {
                             // Strip VEP's appended protein consequence (p.=), (p.?)
                             let hgvsp = if let Some(pos) = hgvsp_decoded.find("(p.") {
                                 &hgvsp_decoded[..pos]
