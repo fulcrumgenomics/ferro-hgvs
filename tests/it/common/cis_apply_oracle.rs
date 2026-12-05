@@ -330,7 +330,14 @@ pub fn apply_parsed_reason<P: ReferenceProvider + ?Sized>(
     };
     let mut triples = Vec::with_capacity(members.len());
     for member in members {
-        triples.push(hgvs_to_spdi(member, provider).map_err(|_| ApplyFailure::Unconvertible)?);
+        let triple = hgvs_to_spdi(member, provider).map_err(|_| ApplyFailure::Unconvertible)?;
+        // This oracle splices `deletion`'s bases, which SPDI's length form
+        // (#2307) does not carry; the provider-backed conversion always writes
+        // them, so refuse rather than read an empty `deletion` as none.
+        if triple.deletion_is_length() {
+            return Err(ApplyFailure::Unconvertible);
+        }
+        triples.push(triple);
     }
     // 3'→5' so an applied splice never shifts a later one's coordinates.
     //

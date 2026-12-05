@@ -105,8 +105,9 @@ use crate::spdi::{canonical_spdi, SpdiVariant};
 /// exists so the key can index a `BTreeMap` and so a report can be printed
 /// deterministically. It sorts positionally within one accession, which is
 /// convenient, but nothing about the key's meaning depends on the order. It is
-/// delegated to [`SpdiVariant`]'s derived `Ord`, whose declaration order *is*
-/// that tuple, so a field added there joins the comparison rather than being
+/// delegated to [`SpdiVariant`]'s `Ord`, which compares that tuple for every
+/// sequence-form triple (the only form [`spdi_key`] emits) and destructures
+/// every field, so a field added there joins the comparison rather than being
 /// silently dropped from it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SpdiKey {
@@ -566,10 +567,9 @@ mod tests {
     /// The delegated `Ord` really is the documented tuple order, and it really
     /// does agree with `Eq`.
     ///
-    /// `Ord` is delegated to [`SpdiVariant`]'s derive so a future field cannot
-    /// fall out of the comparison. That trades a hand-written `cmp` for a
-    /// declaration order, so the thing to pin is that the declaration order is
-    /// the documented one: each field is varied in isolation, from the least
+    /// `Ord` is delegated to [`SpdiVariant`]'s, whose key destructures every
+    /// field so a future field cannot fall out of the comparison. The thing to
+    /// pin is that the key's order is the documented one: each field is varied in isolation, from the least
     /// significant up, and each must dominate every field below it. Ordering
     /// consistency with `Eq` is asserted alongside, because an `Ord` returning
     /// `Equal` for unequal keys would merge two variants into one `BTreeMap`

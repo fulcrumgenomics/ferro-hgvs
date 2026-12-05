@@ -295,12 +295,12 @@ pub fn canonical_spdi<P: ReferenceProvider + ?Sized>(
             // Folded through `apply_alphabet`, not emitted raw: see
             // `key_alphabet` for why a raw window makes the key depend on the
             // provider's case convention rather than on the bases.
-            return Ok(SpdiVariant {
-                sequence: applied.accession,
-                position: applied.start + offset as u64,
-                deletion: apply_alphabet(&String::from_utf8_lossy(deletion), alphabet),
-                insertion: apply_alphabet(&String::from_utf8_lossy(insertion), alphabet),
-            });
+            return Ok(SpdiVariant::new(
+                applied.accession,
+                applied.start + offset as u64,
+                apply_alphabet(&String::from_utf8_lossy(deletion), alphabet),
+                apply_alphabet(&String::from_utf8_lossy(insertion), alphabet),
+            ));
         }
 
         // Decline rather than answer over a truncated window. Returning the
@@ -526,8 +526,9 @@ pub(crate) enum ApplyDecline {
     MembersOverlap,
     /// A precondition of [`apply_triples_classified`] was broken by its caller:
     /// a triple lies outside `[win_start, win_start + reference.len())`, its
-    /// coordinate arithmetic overflows, or the splice produced bytes that are
-    /// not UTF-8.
+    /// coordinate arithmetic overflows, the splice produced bytes that are
+    /// not UTF-8, or a triple is in SPDI's length form (#2307) and so carries
+    /// no deleted bases to validate.
     ///
     /// **Never a fact about the description, and so never a decided negative.**
     /// Both callers build the window as the union of the very triples they then
@@ -603,6 +604,15 @@ pub(crate) fn apply_triples_classified(
     win_start: u64,
     triples: &[SpdiVariant],
 ) -> Result<String, ApplyDecline> {
+    // Every triple is applied by reading `deletion`'s bases, which a
+    // length-form triple (#2307) does not carry: its empty `deletion` would
+    // validate as a zero-width insertion and splice the wrong edit. Neither
+    // caller hands one over, since both build triples with a provider, so this
+    // is the caller's contract — checked here, at the one place every triple
+    // set passes through, rather than at each triple builder.
+    if triples.iter().any(SpdiVariant::deletion_is_length) {
+        return Err(ApplyDecline::ContractViolated);
+    }
     let ref_bytes = reference.as_bytes();
     let mut bytes = ref_bytes.to_vec();
     let mut ordered: Vec<&SpdiVariant> = triples.iter().collect();
@@ -745,7 +755,9 @@ fn triples_are_disjoint(ordered: &[&SpdiVariant]) -> bool {
 ///   `position + 1 ..= position + deletion.len()`, and its bases survive only
 ///   if it puts something back.
 fn triple_footprint(triple: &SpdiVariant) -> WriteFootprint<u64> {
-    let length = triple.deletion.len() as u64;
+    // `deleted_len`, not `deletion.len()`: a length-form triple's empty
+    // `deletion` still claims its span (#2307).
+    let length = triple.deleted_len();
     if length == 0 {
         return WriteFootprint::at_junction(triple.position);
     }
@@ -828,6 +840,14 @@ pub(crate) fn variant_edit_triples_reason<P: ReferenceProvider + ?Sized>(
     for member in members {
         let spdi =
             crate::spdi::hgvs_to_spdi(member, provider).map_err(|_| NoTriples::Untransliterable)?;
+        // Every triple below is applied by reading `deletion`'s bases, which a
+        // length-form triple (#2307) does not carry. The provider-backed
+        // conversion always fills them, so this never fires today; it is here so
+        // a future change to that cannot hand the applier an empty `deletion`
+        // that silently means "nothing deleted".
+        if spdi.deletion_is_length() {
+            return Err(NoTriples::Untransliterable);
+        }
         match &accession {
             None => accession = Some(spdi.sequence.clone()),
             Some(acc) if *acc != spdi.sequence => return Err(NoTriples::Untransliterable),
@@ -1886,12 +1906,28 @@ mod tests {
     // --- #1749: one overlap definition, on write footprints -----------------
 
     fn triple(position: u64, deletion: &str, insertion: &str) -> SpdiVariant {
-        SpdiVariant {
-            sequence: "NC_TEST.1".to_string(),
-            position,
-            deletion: deletion.to_string(),
-            insertion: insertion.to_string(),
-        }
+        SpdiVariant::new("NC_TEST.1", position, deletion, insertion)
+    }
+
+    /// A length-form triple (#2307) carries no bases to validate, so the
+    /// applier refuses it as a broken precondition rather than splice its
+    /// empty `deletion` as a zero-width insertion — and its footprint still
+    /// claims the span.
+    #[test]
+    fn the_applier_refuses_a_length_form_triple() {
+        let length = SpdiVariant::with_deletion_length("NC_TEST.1", 2, 2, "T");
+        assert_eq!(
+            apply_triples_classified("AAGGCC", 0, std::slice::from_ref(&length)),
+            Err(ApplyDecline::ContractViolated)
+        );
+        assert_eq!(
+            apply_triples_classified("AAGGCC", 0, &[triple(2, "GG", "T")]),
+            Ok("AATCC".to_string())
+        );
+        assert_eq!(
+            triple_footprint(&length),
+            triple_footprint(&triple(2, "GG", "T"))
+        );
     }
 
     /// `apply_triples` sorts by descending position with a **stable** sort, so a
