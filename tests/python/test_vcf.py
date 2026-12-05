@@ -59,7 +59,9 @@ class TestVcfToHgvs:
     def test_vcf_to_genomic_hgvs_deletion(self) -> None:
         record = ferro_hgvs.VcfRecord("NC_000001.11", 12345, "ATG", "A")
         variant = ferro_hgvs.vcf_to_genomic_hgvs(record)
-        assert "del" in str(variant)
+        # The interval alone describes a deletion; the deleted bases are not
+        # appended (`delTG` is refused by the strict parser).
+        assert str(variant) == "NC_000001.11:g.12346_12347del"
 
     @pytest.mark.parametrize(
         ("ref", "alt"),
@@ -129,6 +131,8 @@ class TestVcfToHgvs:
             pytest.param(12345, "A", "Aé", "Non-ASCII alternate", id="non-ascii-alt"),
             # An ASCII ALT outside A, C, G, T and N is not a VCF base.
             pytest.param(12345, "A", "U", "Invalid alternate base: U", id="non-vcf-base-alt"),
+            # The whole REF span must exist, even if trimming leaves one base.
+            pytest.param(2**64 - 1, "AC", "GC", "overflow", id="ref-span-overflow"),
         ],
     )
     def test_vcf_to_genomic_hgvs_invalid_record_refused(

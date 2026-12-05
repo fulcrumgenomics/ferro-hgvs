@@ -761,10 +761,12 @@ impl<'a> CoordinateMapper<'a> {
         if tx.base >= 0 {
             let tx_base = tx.base as u64;
             // A genuine intron encloses the offset → leave it to the intronic path.
-            if self
-                .transcript
-                .find_intron_at_tx_boundary(tx_base, offset)
-                .is_some()
+            if Transcript::find_intron_at_tx_boundary_in(
+                &self.transcript.current_introns(),
+                tx_base,
+                offset,
+            )
+            .is_some()
             {
                 return None;
             }

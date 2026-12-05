@@ -469,7 +469,8 @@ fn annotate_vcf_does_not_count_an_allele_annotated_on_another_transcript() {
         stderr.lines().collect::<Vec<_>>(),
         [
             "WARNING: NC_000021.9:5016940 ALT 1 ('A') not annotated on NR_999998.1: \
-          Coordinate conversion error: Cannot map position to transcript coordinates"
+          Coordinate conversion error: Cannot map position g.5016941_5017019 to transcript \
+          coordinates of transcript NR_999998.1: the range spans the whole transcript"
         ]
     );
 }
