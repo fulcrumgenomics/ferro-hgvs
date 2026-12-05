@@ -831,30 +831,10 @@ impl CoordinateMapper {
                         }
                         CdsPosition::ThreePrimeUtr(utr_offset) => {
                             info.in_3utr = true;
-                            // Both bounds are necessarily `Some` here — `tx_to_cds`
-                            // returns `None` unless both are set, and that `None`
-                            // became the `InvalidCoordinates` above — so the
-                            // fallbacks are unreachable rather than load-bearing.
-                            let cds_end = tx.cds_end.unwrap_or(0);
-                            let cds_start = tx.cds_start.unwrap_or(0);
-                            // `cds_end >= cds_start` here: an inverted record is
-                            // refused up front by `reject_inverted_cds` (#1894),
-                            // which runs before any arm — so this subtraction, once
-                            // a bare `u64` underflow that wrapped into a negative
-                            // `base` flagged `utr3` (#1877), can no longer
-                            // underflow. The guard lives at the top rather than in
-                            // this one arm so every arm and both directions decline
-                            // an inverted record identically, instead of this being
-                            // the single place that happened to notice it.
-                            debug_assert!(
-                                cds_end >= cds_start,
-                                "reject_inverted_cds must run before this arm",
-                            );
-                            let last_cds_pos = (cds_end - cds_start) as i64;
                             Ok((
                                 CdsPos {
-                                    base: last_cds_pos,
-                                    offset: Some(utr_offset + offset),
+                                    base: utr_offset,
+                                    offset: Some(offset),
                                     utr3: true,
                                     special: None,
                                 },
@@ -1010,6 +990,30 @@ mod tests {
         assert_eq!(result.variant.base, 1);
         assert!(result.variant.offset.is_none());
         assert!(result.info.in_cds);
+    }
+
+    #[test]
+    fn test_genome_to_cds_intronic_3utr_round_trip() {
+        let mut mapper = create_test_mapper();
+        for (id, cds_end, genome, base, offset) in [
+            ("NM_TEST.1", 80, 1100, 20, 1),
+            ("NM_TEST.1", 80, 1999, 21, -1),
+            ("NM_MINUS.1", 140, 2999, 10, 1),
+        ] {
+            let mut tx = mapper.cdot.get_transcript(id).unwrap().clone();
+            tx.cds_end = Some(cds_end);
+            mapper.cdot.add_transcript(id.to_string(), tx);
+            let expected = GenomePos::new(genome);
+            let mapped = mapper.genome_to_cds(id, &expected).unwrap();
+            assert!(mapped.info.is_intronic && mapped.info.in_3utr);
+            let mut expected_cds = CdsPos::utr3(base);
+            expected_cds.offset = Some(offset);
+            assert_eq!(mapped.variant, expected_cds);
+            assert_eq!(
+                mapper.cds_to_genome(id, &mapped.variant).unwrap().variant,
+                expected
+            );
+        }
     }
 
     #[test]
