@@ -998,7 +998,9 @@ mod tests {
         for (id, cds_end, genome, base, offset) in [
             ("NM_TEST.1", 80, 1100, 20, 1),
             ("NM_TEST.1", 80, 1999, 21, -1),
+            ("NM_TEST.1", 100, 1999, 1, -1),
             ("NM_MINUS.1", 140, 2999, 10, 1),
+            ("NM_MINUS.1", 140, 2200, 11, -1),
         ] {
             let mut tx = mapper.cdot.get_transcript(id).unwrap().clone();
             tx.cds_end = Some(cds_end);
