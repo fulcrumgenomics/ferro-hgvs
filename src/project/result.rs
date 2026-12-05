@@ -84,6 +84,25 @@ pub struct VariantProjection {
     pub rna: Option<HgvsVariant>,
     pub transcript_id: String,
     pub gene_symbol: Option<String>,
+    /// Whether the variant is a frameshift.
+    ///
+    /// For a single variant with a predicted protein consequence, this is
+    /// `true` iff that consequence is a frameshift form (`p.…fs…`). With no
+    /// protein, it is `true` iff the net nucleotide length is known, non-zero
+    /// and not a multiple of three, read from the `c.`/`n.` form, or from the
+    /// variant's `g.` form whenever the `c.` length is unknown (in practice an
+    /// offset across two bases such as `c.9_10+3del`, or a `c.16_*1` range;
+    /// #2317). The `g.` length is read even when the projection exposes no `g.`
+    /// axis (a bare `NM_` input). That fallback counts nucleotides and does not
+    /// model splicing or the CDS reading frame. Exceptions: direct `n.`/`r.`
+    /// projection on a non-coding transcript, poly-A fallback projections and
+    /// whole-arm terminus projections always return `false` without evaluating
+    /// the length.
+    ///
+    /// For an allele: a cis allele reads the flag off its combined protein
+    /// consequence where one is built, else uses the members' net CDS-frame
+    /// length, else the OR of the members' own flags (so a `p.?` allele can be
+    /// `true` or `false`); a trans allele is the OR of its members' flags.
     pub is_frameshift: bool,
     pub is_intronic: bool,
     pub is_utr: bool,
