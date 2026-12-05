@@ -1483,6 +1483,14 @@ fn run_vcf_to_hgvs(
     }
 }
 
+/// `s` as a JSON string literal, quotes included. The `vcf-to-hgvs` JSON lines
+/// keep their hand-written layout so ordinary output is unchanged, but every
+/// string value goes through here: a `"` or `\` from the VCF or the annotation
+/// file used to produce a line that was not JSON (#2321).
+fn json_string(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+
 fn output_vcf_hgvs(
     record: &VcfRecord,
     db: &TranscriptDb,
@@ -1507,8 +1515,12 @@ fn output_vcf_hgvs(
                     "json" => {
                         writeln!(
                             handle,
-                            r#"{{"chrom": "{}", "pos": {}, "ref": "{}", "alt": "{}", "hgvs": "{}"}}"#,
-                            record.chrom, record.pos, record.reference, alt, hgvs
+                            r#"{{"chrom": {}, "pos": {}, "ref": {}, "alt": {}, "hgvs": {}}}"#,
+                            json_string(&record.chrom),
+                            record.pos,
+                            json_string(&record.reference),
+                            json_string(alt),
+                            json_string(&hgvs)
                         )?;
                     }
                     _ => {
@@ -1543,10 +1555,10 @@ fn output_vcf_hgvs(
                     "json" => {
                         writeln!(
                             handle,
-                            r#"{{"transcript": "{}", "gene": "{}", "hgvs": "{}"}}"#,
-                            ann.transcript_accession.as_deref().unwrap_or(""),
-                            ann.gene_symbol.as_deref().unwrap_or(""),
-                            hgvs
+                            r#"{{"transcript": {}, "gene": {}, "hgvs": {}}}"#,
+                            json_string(ann.transcript_accession.as_deref().unwrap_or("")),
+                            json_string(ann.gene_symbol.as_deref().unwrap_or("")),
+                            json_string(&hgvs)
                         )?;
                     }
                     _ => {
@@ -4401,6 +4413,24 @@ fn run_build_transcript(
 
 #[cfg(test)]
 mod tests {
+    /// `json_string` escapes every character JSON requires and leaves the rest
+    /// alone (#2321). This covers all the `vcf-to-hgvs` JSON fields at once;
+    /// the CLI tests in `tests/it/issue_2321_vcf_json_escape.rs` can reach
+    /// only the transcript line's fields with a hostile value, because CHROM,
+    /// REF and ALT are validated before the genomic line is written.
+    #[test]
+    fn json_string_escapes_what_json_requires() {
+        assert_eq!(super::json_string(""), r#""""#);
+        assert_eq!(
+            super::json_string("NM_000088.3:c.1A>G"),
+            r#""NM_000088.3:c.1A>G""#
+        );
+        assert_eq!(super::json_string(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert_eq!(super::json_string("a\tb\nc"), r#""a\tb\nc""#);
+        assert_eq!(super::json_string("\u{1}"), r#""\u0001""#);
+        assert_eq!(super::json_string("é"), "\"é\"");
+    }
+
     /// `normalize --help` must name every `FERRO_PARTITION` value the parser
     /// accepts.
     ///
