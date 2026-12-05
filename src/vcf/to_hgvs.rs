@@ -2,7 +2,9 @@
 //!
 //! This module provides functionality to convert VCF records to HGVS notation.
 
+use std::borrow::Cow;
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use crate::convert::mapper::CoordinateMapper;
 use crate::convert::noncoding::IntronicConsequence;
@@ -14,7 +16,10 @@ use crate::hgvs::variant::{Accession, CdsVariant, GenomeVariant, HgvsVariant, Lo
 use crate::liftover::aliases::default_human_aliases;
 use crate::project::accession::parse_accession;
 use crate::project::edit::transform_edit_for_strand;
-use crate::reference::transcript::{GenomeBuild, IntronPosition, ManeStatus, Strand, Transcript};
+use crate::reference::transcript::{
+    GenomeBuild, Intron, IntronPosition, ManeStatus, Strand, Transcript,
+    CANONICAL_SPLICE_SITE_WIDTH,
+};
 
 use super::record::VcfRecord;
 
@@ -29,15 +34,30 @@ pub struct HgvsAnnotation {
     pub transcript_accession: Option<String>,
     /// Whether this is from a coding transcript
     pub is_coding: bool,
-    /// Whether this variant is intronic
+    /// Whether this variant is intronic: true when an end of its interval is
+    /// intronic. A range deleting a whole intron between two exonic ends
+    /// (`c.51_52del`) reports false; see `intronic_consequence`.
     pub is_intronic: bool,
     /// MANE (Matched Annotation from NCBI and EBI) status
     pub mane_status: ManeStatus,
     /// Intron number if the variant is intronic (1-based)
     pub intron_number: Option<u32>,
-    /// Intronic position details if applicable
+    /// Intronic position details if applicable: the first intronic end of
+    /// the interval in genomic order, or, for a range covering a canonical
+    /// splice site, its covered base nearest the exon (`c.51_52-400del`
+    /// reports `+1`, the donor base it deletes, not `-400`).
     pub intron_position: Option<IntronPosition>,
-    /// Predicted intronic consequence if applicable
+    /// Predicted intronic consequence if applicable.
+    ///
+    /// A range covering a canonical splice-site base is a canonical
+    /// splice-site variant even when both its ends are exonic (a deletion of a
+    /// whole intron with its flanking bases, `c.51_52del`), so this can be set
+    /// while `is_intronic` is false and `intron_position` is `None`.
+    ///
+    /// `annotate-vcf`'s `CONSEQUENCE` and `ANN` INFO fields read this field
+    /// for a canonical donor or acceptor call on a coding transcript and for
+    /// an intronic insertion; other intronic calls still go through the
+    /// HGVS-string match (#2304).
     pub intronic_consequence: Option<IntronicConsequence>,
 }
 
@@ -100,13 +120,35 @@ impl HgvsAnnotation {
 pub struct VcfToHgvsConverter<'a> {
     transcript: &'a Transcript,
     mapper: CoordinateMapper<'a>,
+    /// Current intron geometry, validated once for this immutable borrow.
+    /// Unchanged transcripts borrow their warm cache across records; an exon
+    /// edit instead gives this converter its own freshly derived introns.
+    introns: OnceLock<Cow<'a, [Intron]>>,
 }
 
 impl<'a> VcfToHgvsConverter<'a> {
     /// Create a new converter for a specific transcript
     pub fn new(transcript: &'a Transcript) -> Self {
         let mapper = CoordinateMapper::new(transcript);
-        Self { transcript, mapper }
+        Self {
+            transcript,
+            mapper,
+            introns: OnceLock::new(),
+        }
+    }
+
+    /// The transcript's introns, from its current exons.
+    fn introns(&self) -> &[Intron] {
+        self.introns
+            .get_or_init(|| self.transcript.current_introns())
+    }
+
+    /// The intron position of `pos`, from the current exons; see
+    /// [`Self::introns`].
+    fn intron_position(&self, pos: u64) -> Option<IntronPosition> {
+        self.transcript
+            .find_intron_at_genomic_in(self.introns(), pos)
+            .map(|(_, position)| position)
     }
 
     /// Convert a VCF record to HGVS notation
@@ -125,19 +167,19 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// An allele fails with `ConversionError` when it cannot be described: an
     /// empty REF, POS 0, a position that would overflow, an insertion before
     /// the first base of the contig, non-ASCII bases or a base other than `A`,
-    /// `C`, `G`, `T` or `N` (any case) anywhere in REF or ALT, or an
-    /// insertion or identity whose interval maps onto the transcript at one end
-    /// only.
+    /// `C`, `G`, `T` or `N` (any case) anywhere in REF or ALT, a position
+    /// outside the transcript, or a range whose interval maps onto the
+    /// transcript at one end only (a deletion running past the transcript's
+    /// 3' end is refused, not collapsed onto its one mapped end, #2291).
     ///
     /// A c./n. annotation is in the transcript's orientation: on a minus-strand
     /// transcript the bases are reverse-complemented and a two-position
     /// interval runs 5' to 3' along the transcript (`c.-1_1insCA` for
-    /// `chr1:3050 A>ATG` when c.1 is at g.3050), as #2290 requires. The
-    /// exception is a deletion or delins that runs from an exon into an
-    /// intron with its exonic end first in genomic order (on a minus-strand
-    /// transcript, the acceptor side): only that end is mapped, and the
-    /// interval is collapsed onto it on either strand, until #2291. A g.
-    /// fallback (no genomic coordinates) stays on the genomic plus strand.
+    /// `chr1:3050 A>ATG` when c.1 is at g.3050), as #2290 requires. Both ends
+    /// of a range are mapped, so a deletion or delins running from an exon
+    /// into an intron names its exonic and its intronic end on either strand
+    /// (`c.50_51+2delAAAA`, #2291). A g. fallback (no genomic coordinates)
+    /// stays on the genomic plus strand.
     pub fn convert(&self, vcf: &VcfRecord) -> Result<Vec<HgvsAnnotation>, FerroError> {
         let mut annotations = Vec::new();
 
@@ -189,7 +231,7 @@ impl<'a> VcfToHgvsConverter<'a> {
 
         // Try to map to transcript coordinates
         if self.transcript.has_genomic_coords() {
-            let edit = self.drop_identity_bases_over_an_intron(edit, genomic_start, genomic_end);
+            let edit = self.drop_stated_bases_over_an_intron(edit, genomic_start, genomic_end);
             self.convert_with_transcript(genomic_start, genomic_end, edit)
         } else {
             // Fall back to genomic-only representation
@@ -197,33 +239,52 @@ impl<'a> VcfToHgvsConverter<'a> {
         }
     }
 
-    /// `edit` without its stated bases if it is an identity whose genomic
-    /// interval `start..=end` contains a whole intron, and `edit` unchanged
-    /// otherwise.
+    /// `edit` without its stated bases if it is an identity or a deletion
+    /// whose genomic interval `start..=end` contains a whole intron, and `edit`
+    /// unchanged otherwise.
     ///
-    /// Such an identity maps to a transcript interval with both ends outside
-    /// that intron (`c.51_52` for g.1099-1104 when the intron is g.1100-1103),
-    /// which does not contain the intronic bases. Stating the genomic REF
-    /// (`c.51_52AGTAGC=`) would name more bases than the interval holds, so the
-    /// bases are dropped (`c.51_52=`). An identity that ends inside an intron
-    /// names that end with an offset, and its bases match its interval.
-    fn drop_identity_bases_over_an_intron(&self, edit: NaEdit, start: u64, end: u64) -> NaEdit {
-        let NaEdit::Identity { whole_entity, .. } = edit else {
+    /// Such an edit maps to a transcript interval with both ends outside that
+    /// intron (`c.51_52` for g.1099-1104 when the intron is g.1100-1103), which
+    /// does not contain the intronic bases. Stating the genomic REF
+    /// (`c.51_52AGTAGC=`, `c.51_52delAAAA`) would name more bases than the
+    /// interval holds, so the bases are dropped (`c.51_52=`, `c.51_52del`). An
+    /// edit that ends inside an intron names that end with an offset, and its
+    /// bases match its interval. The genomic description keeps them.
+    fn drop_stated_bases_over_an_intron(&self, edit: NaEdit, start: u64, end: u64) -> NaEdit {
+        if !matches!(
+            edit,
+            NaEdit::Identity {
+                sequence: Some(_),
+                ..
+            } | NaEdit::Deletion {
+                sequence: Some(_),
+                ..
+            }
+        ) {
             return edit;
-        };
-        let contains_an_intron = self.transcript.introns().iter().any(|intron| {
+        }
+        if self.within_one_exon(start, end) {
+            return edit;
+        }
+        let contains_an_intron = self.introns().iter().any(|intron| {
             matches!(
                 (intron.genomic_start, intron.genomic_end),
                 (Some(g_start), Some(g_end)) if start < g_start && g_end < end
             )
         });
-        if contains_an_intron {
-            NaEdit::Identity {
+        if !contains_an_intron {
+            return edit;
+        }
+        match edit {
+            NaEdit::Identity { whole_entity, .. } => NaEdit::Identity {
                 sequence: None,
                 whole_entity,
-            }
-        } else {
-            edit
+            },
+            NaEdit::Deletion { length, .. } => NaEdit::Deletion {
+                sequence: None,
+                length,
+            },
+            other => other,
         }
     }
 
@@ -241,36 +302,7 @@ impl<'a> VcfToHgvsConverter<'a> {
         // `transcript_order`. Positions and intronic offsets need nothing: the
         // mapper already returns them in transcript orientation.
         let edit = orient_edit_to_transcript(edit, self.transcript.strand);
-
-        // Map to transcript coordinates (with intronic offset support)
-        let tx_start_opt = self.mapper.genomic_to_tx(genomic_start)?;
-        let tx_end_opt = if genomic_start == genomic_end {
-            tx_start_opt
-        } else {
-            self.mapper.genomic_to_tx(genomic_end)?
-        };
-
-        // Check if the variant is intronic
-        let is_intronic = tx_start_opt.is_none() || tx_end_opt.is_none();
-
-        // Get intronic position info if applicable. An edit that must map both
-        // ends (an insertion or an identity) can straddle an exon/intron edge
-        // with the exonic end first: an insertion after the last base of an
-        // exon (`c.51_51+1insT`), or an identity running from an exon into the
-        // intron (`c.50_51+1ACG=`). Look at the second end too, so the
-        // intron-aware mapping below maps both ends instead of collapsing them
-        // to the exonic one. Other range edits are left to #2291.
-        let intron_position = if is_intronic {
-            self.mapper.get_intron_position(genomic_start).or_else(|| {
-                if must_map_both_ends(&edit) {
-                    self.mapper.get_intron_position(genomic_end)
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
+        let placement = self.place(genomic_start, genomic_end, &edit);
 
         // If we have a coding transcript, use CDS coordinates — UNLESS its CDS
         // start is incomplete (`cds_start_NF`). Coding `c.` numbering is
@@ -281,58 +313,109 @@ impl<'a> VcfToHgvsConverter<'a> {
         // always well-defined, rather than emitting a c./p. under a
         // non-recommended reference (background/refseq.md §RefSeq).
         if self.transcript.is_coding() && !self.transcript.cds_start_incomplete {
-            self.create_cds_annotation(
-                genomic_start,
-                genomic_end,
-                edit,
-                is_intronic,
-                intron_position,
-            )
+            self.create_cds_annotation(placement, edit)
         } else {
-            self.create_tx_annotation_with_intron(
-                genomic_start,
-                genomic_end,
-                edit,
-                is_intronic,
-                intron_position,
-            )
+            self.create_tx_annotation_with_intron(placement, edit)
+        }
+    }
+
+    /// Work out where the genomic interval `start..=end` of `edit` sits on the
+    /// transcript: the intron position of each end, the canonical splice-site
+    /// call, and the intron position to report.
+    fn place(&self, start: u64, end: u64, edit: &NaEdit) -> Placement {
+        // Each end of the interval is looked up on its own, so a range crossing
+        // an exon/intron edge in either direction gets an intronic position from
+        // whichever end is intronic (#2291). Before #2291 only the genomic start
+        // was looked up for most edits, so a deletion from an exon into the
+        // intron mapped its intronic end with the exon-only mapper, lost it, and
+        // collapsed onto the exonic one (`c.50delAAAA` for `c.50_51+2del`).
+        // An exonic end has no intron position. It is tested against the exon
+        // table first, as `map_end_to_tx` maps it, and an intronic end's offset
+        // comes from introns derived from the same exons (`Self::introns`), so
+        // an end's intron fields always agree with the position it is given,
+        // even if the transcript's own intron cache predates an edit to its
+        // exons.
+        let intron_of = |pos: u64| {
+            if self.within_one_exon(pos, pos) {
+                None
+            } else {
+                self.intron_position(pos)
+            }
+        };
+        let intron_start = intron_of(start);
+        let intron_end = if start == end {
+            intron_start
+        } else {
+            intron_of(end)
+        };
+        let has_intronic_end = intron_start.is_some() || intron_end.is_some();
+
+        // The canonical tier (`edit_intronic_consequence`) is consulted only for
+        // a multi-base edit that changes bases: a single base keeps the
+        // per-position ladder, and an insertion or identity covers no base it
+        // changes. A range with both ends in one exon cannot reach an intron,
+        // so the scan is skipped for it.
+        let canonical = if start == end
+            || matches!(edit, NaEdit::Insertion { .. } | NaEdit::Identity { .. })
+            || (!has_intronic_end && self.within_one_exon(start, end))
+        {
+            None
+        } else {
+            self.canonical_splice_site_covered(start, end)
+        };
+
+        // When the canonical tier fires, the intron fields describe the site it
+        // matched, so `intron_number` and `intronic_consequence` name the same
+        // intron, and `distance_from_exon` / `is_deep_intronic` describe the
+        // deleted bases nearest that site rather than a far end
+        // (`c.51_52-400del` deletes +1, not just -400). A range whose ends are
+        // both exonic (a whole intron with its flanking bases) keeps no intron
+        // position: no end of it is intronic.
+        let intron_position = match &canonical {
+            Some(site) if has_intronic_end => Some(site.position),
+            _ => intron_start.or(intron_end),
+        };
+
+        Placement {
+            genomic_start: start,
+            genomic_end: end,
+            intron_start,
+            intron_end,
+            canonical: canonical.map(|site| site.consequence),
+            intron_position,
         }
     }
 
     /// Create a CDS annotation (c. notation)
     fn create_cds_annotation(
         &self,
-        genomic_start: u64,
-        genomic_end: u64,
+        placement: Placement,
         edit: NaEdit,
-        is_intronic: bool,
-        intron_position: Option<IntronPosition>,
     ) -> Result<HgvsAnnotation, FerroError> {
-        // Map to CDS coordinates (with intronic offset support for intronic positions)
-        let (cds_start, cds_end) = if is_intronic && intron_position.is_some() {
-            // Use intronic mapping to get CDS position with offset
-            let start = self.mapper.genomic_to_cds_with_intron(genomic_start)?;
-            let end = if genomic_start == genomic_end {
-                start
-            } else {
-                self.mapper.genomic_to_cds_with_intron(genomic_end)?
-            };
-            (Some(start), Some(end))
+        let Placement {
+            genomic_start,
+            genomic_end,
+            intron_start,
+            intron_end,
+            canonical,
+            intron_position,
+        } = placement;
+        // Each end is mapped on its own with the intron-aware mapper, so an
+        // exonic and an intronic end are both kept (#2291). An end outside the
+        // transcript maps to `None`.
+        let cds_start = self.map_end_to_cds(genomic_start, intron_start)?;
+        let cds_end = if genomic_start == genomic_end {
+            cds_start
         } else {
-            // Standard mapping for exonic positions
-            let start = self.mapper.genomic_to_cds(genomic_start)?;
-            let end = if genomic_start == genomic_end {
-                start
-            } else {
-                self.mapper.genomic_to_cds(genomic_end)?
-            };
-            (start, end)
+            self.map_end_to_cds(genomic_end, intron_end)?
         };
 
         // `edit_intronic_consequence` reads the endpoints in genomic order, so
-        // it runs before `transcript_order`.
+        // it runs before `transcript_order`; a range covering a canonical
+        // splice-site base is called canonical from its genomic interval
+        // (#2291).
         let intronic_consequence =
-            edit_intronic_consequence(&edit, cds_start.as_ref(), cds_end.as_ref());
+            edit_intronic_consequence(&edit, cds_start.as_ref(), cds_end.as_ref(), canonical);
         let (cds_start, cds_end) = transcript_order(self.transcript.strand, cds_start, cds_end);
 
         // Create interval based on whether positions are available
@@ -344,7 +427,11 @@ impl<'a> VcfToHgvsConverter<'a> {
                     CdsInterval::new(*start, *end)
                 }
             }
-            (Some(_), None) | (None, Some(_)) if must_map_both_ends(&edit) => {
+            // One end lies outside the transcript. A transcript reference
+            // cannot describe bases beyond its boundaries
+            // (`background/numbering.md:44`), and collapsing the range onto its
+            // mapped end would name a shorter, different variant (#2291).
+            (Some(_), None) | (None, Some(_)) => {
                 return Err(unmapped_end(
                     &edit,
                     &self.transcript.id,
@@ -352,12 +439,10 @@ impl<'a> VcfToHgvsConverter<'a> {
                     genomic_end,
                 ));
             }
-            (Some(start), None) | (None, Some(start)) => CdsInterval::point(*start),
+            // Neither end lies on the transcript: a position outside it, or a
+            // range spanning the whole transcript.
             (None, None) => {
-                // Should not happen with intronic support, but handle gracefully
-                return Err(FerroError::ConversionError {
-                    msg: "Cannot map position to CDS coordinates".to_string(),
-                });
+                return Err(self.unmapped_interval("CDS", genomic_start, genomic_end));
             }
         };
 
@@ -373,7 +458,7 @@ impl<'a> VcfToHgvsConverter<'a> {
             gene_symbol: self.transcript.gene_symbol.clone(),
             transcript_accession: Some(self.transcript.id.clone()),
             is_coding: true,
-            is_intronic,
+            is_intronic: intron_position.is_some(),
             mane_status: self.transcript.mane_status,
             intron_number: intron_position.as_ref().map(|p| p.intron_number),
             intron_position,
@@ -384,36 +469,28 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// Create a non-coding transcript annotation with intronic support (n. notation)
     fn create_tx_annotation_with_intron(
         &self,
-        genomic_start: u64,
-        genomic_end: u64,
+        placement: Placement,
         edit: NaEdit,
-        is_intronic: bool,
-        intron_position: Option<IntronPosition>,
     ) -> Result<HgvsAnnotation, FerroError> {
-        // Map to transcript coordinates (with intronic offset support for intronic positions)
-        let (tx_start, tx_end) = if is_intronic && intron_position.is_some() {
-            // Use intronic mapping to get transcript position with offset
-            let start = self.mapper.genomic_to_tx_with_intron(genomic_start)?;
-            let end = if genomic_start == genomic_end {
-                start
-            } else {
-                self.mapper.genomic_to_tx_with_intron(genomic_end)?
-            };
-            (Some(start), Some(end))
+        let Placement {
+            genomic_start,
+            genomic_end,
+            intron_start,
+            intron_end,
+            canonical,
+            intron_position,
+        } = placement;
+        // Each end mapped on its own; see `create_cds_annotation`.
+        let tx_start = self.map_end_to_tx(genomic_start, intron_start)?;
+        let tx_end = if genomic_start == genomic_end {
+            tx_start
         } else {
-            // Standard mapping for exonic positions
-            let start = self.mapper.genomic_to_tx(genomic_start)?;
-            let end = if genomic_start == genomic_end {
-                start
-            } else {
-                self.mapper.genomic_to_tx(genomic_end)?
-            };
-            (start, end)
+            self.map_end_to_tx(genomic_end, intron_end)?
         };
 
         // Consequence in genomic order, then orient, as in `create_cds_annotation`.
         let intronic_consequence =
-            edit_intronic_consequence(&edit, tx_start.as_ref(), tx_end.as_ref());
+            edit_intronic_consequence(&edit, tx_start.as_ref(), tx_end.as_ref(), canonical);
         let (tx_start, tx_end) = transcript_order(self.transcript.strand, tx_start, tx_end);
 
         let interval = match (&tx_start, &tx_end) {
@@ -424,7 +501,8 @@ impl<'a> VcfToHgvsConverter<'a> {
                     TxInterval::new(*start, *end)
                 }
             }
-            (Some(_), None) | (None, Some(_)) if must_map_both_ends(&edit) => {
+            // One end outside the transcript; see `create_cds_annotation`.
+            (Some(_), None) | (None, Some(_)) => {
                 return Err(unmapped_end(
                     &edit,
                     &self.transcript.id,
@@ -432,11 +510,9 @@ impl<'a> VcfToHgvsConverter<'a> {
                     genomic_end,
                 ));
             }
-            (Some(start), None) | (None, Some(start)) => TxInterval::point(*start),
+            // Neither end lies on the transcript; see `create_cds_annotation`.
             (None, None) => {
-                return Err(FerroError::ConversionError {
-                    msg: "Cannot map position to transcript coordinates".to_string(),
-                });
+                return Err(self.unmapped_interval("transcript", genomic_start, genomic_end));
             }
         };
 
@@ -452,7 +528,7 @@ impl<'a> VcfToHgvsConverter<'a> {
             gene_symbol: self.transcript.gene_symbol.clone(),
             transcript_accession: Some(self.transcript.id.clone()),
             is_coding: false,
-            is_intronic,
+            is_intronic: intron_position.is_some(),
             mane_status: self.transcript.mane_status,
             intron_number: intron_position.as_ref().map(|p| p.intron_number),
             intron_position,
@@ -493,6 +569,141 @@ impl<'a> VcfToHgvsConverter<'a> {
         })
     }
 
+    /// Map one end of a genomic interval to an `n.` position: exonic, or
+    /// intronic with an offset taken from `intron`, the end's intron position
+    /// already looked up by [`Self::place`]. `None` when it lies outside the
+    /// transcript.
+    fn map_end_to_tx(
+        &self,
+        genomic_pos: u64,
+        intron: Option<IntronPosition>,
+    ) -> Result<Option<TxPos>, FerroError> {
+        // Exonic first, as `CoordinateMapper::genomic_to_tx_with_intron` does.
+        Ok(self
+            .mapper
+            .genomic_to_tx(genomic_pos)?
+            .or_else(|| intron.map(|p| TxPos::with_offset(p.tx_boundary_pos as i64, p.offset))))
+    }
+
+    /// Map one end of a genomic interval to a `c.` position; see
+    /// [`Self::map_end_to_tx`].
+    fn map_end_to_cds(
+        &self,
+        genomic_pos: u64,
+        intron: Option<IntronPosition>,
+    ) -> Result<Option<CdsPos>, FerroError> {
+        self.map_end_to_tx(genomic_pos, intron)?
+            .map(|pos| self.mapper.tx_to_cds(&pos))
+            .transpose()
+    }
+
+    /// Whether the genomic interval `start..=end` lies inside one exon, so it
+    /// cannot cover an intronic base.
+    fn within_one_exon(&self, start: u64, end: u64) -> bool {
+        self.transcript.exons.iter().any(|exon| {
+            matches!(
+                (exon.genomic_start, exon.genomic_end),
+                (Some(s), Some(e)) if s <= start && end <= e
+            )
+        })
+    }
+
+    /// The refusal for a genomic interval `start..=end` neither end of which
+    /// maps onto the transcript: a position outside it, or a range spanning
+    /// the whole transcript. `coordinates` names the axis (`CDS`,
+    /// `transcript`).
+    fn unmapped_interval(&self, coordinates: &str, start: u64, end: u64) -> FerroError {
+        let id = &self.transcript.id;
+        let msg = if start == end {
+            format!(
+                "Cannot map position g.{start} to {coordinates} coordinates of transcript {id}: \
+                 it lies outside the transcript"
+            )
+        } else {
+            let spans = matches!(
+                (self.transcript.genomic_start, self.transcript.genomic_end),
+                (Some(tx_start), Some(tx_end)) if start < tx_start && end > tx_end
+            );
+            let why = if spans {
+                "the range spans the whole transcript"
+            } else {
+                "neither end maps onto it"
+            };
+            format!(
+                "Cannot map position g.{start}_{end} to {coordinates} coordinates of transcript \
+                 {id}: {why}"
+            )
+        };
+        FerroError::ConversionError { msg }
+    }
+
+    /// The canonical splice site covered by the genomic interval `start..=end`
+    /// (the first [`CANONICAL_SPLICE_SITE_WIDTH`] or last bases of an intron),
+    /// or `None`.
+    ///
+    /// The introns are walked 5' to 3' along the transcript and the donor site
+    /// is tested before the acceptor, so an interval covering several sites
+    /// takes the 5'-most one on either strand. Working on the genome rather
+    /// than on the two mapped endpoints is what lets a range whose ends are
+    /// both exonic (a deletion of a whole intron with its flanking bases) or on
+    /// either side of a dinucleotide be seen covering it.
+    ///
+    /// Each intronic base belongs to the site of its nearer boundary, ties
+    /// going to the donor, as in [`Transcript::find_intron_at_genomic`], so in
+    /// an intron of three bases or fewer the two sites never share a base: in
+    /// a 2-bp intron the 3' base is `-1`, an acceptor base, and a 1-bp intron
+    /// has only a donor base.
+    fn canonical_splice_site_covered(&self, start: u64, end: u64) -> Option<CanonicalSite> {
+        let strand = self.transcript.strand;
+        if strand == Strand::Unknown {
+            return None;
+        }
+        for intron in self.introns() {
+            let (Some(g_start), Some(g_end)) = (intron.genomic_start, intron.genomic_end) else {
+                continue;
+            };
+            if end < g_start || start > g_end {
+                continue;
+            }
+            let length = (g_end - g_start).saturating_add(1);
+            let donor_width = CANONICAL_SPLICE_SITE_WIDTH.min(length.div_ceil(2));
+            let acceptor_width = CANONICAL_SPLICE_SITE_WIDTH.min(length / 2);
+            // A site of `width` bases at the genomic-low or genomic-high end of
+            // the intron, as `(first, last, at_low_end)`.
+            let low = |width: u64| (width > 0).then(|| (g_start, g_start + (width - 1), true));
+            let high = |width: u64| (width > 0).then(|| (g_end - (width - 1), g_end, false));
+            let (donor, acceptor) = if strand == Strand::Plus {
+                (low(donor_width), high(acceptor_width))
+            } else {
+                (high(donor_width), low(acceptor_width))
+            };
+            for (site, consequence) in [
+                (donor, IntronicConsequence::SpliceDonorVariant),
+                (acceptor, IntronicConsequence::SpliceAcceptorVariant),
+            ] {
+                let Some((first, last, at_low_end)) = site else {
+                    continue;
+                };
+                if start <= last && end >= first {
+                    // The covered base of the site nearest the exon it borders.
+                    let nearest = if at_low_end {
+                        start.max(first)
+                    } else {
+                        end.min(last)
+                    };
+                    let Some(position) = self.intron_position(nearest) else {
+                        continue;
+                    };
+                    return Some(CanonicalSite {
+                        consequence,
+                        position,
+                    });
+                }
+            }
+        }
+        None
+    }
+
     /// Build an accession from the transcript ID
     fn build_accession(&self) -> Accession {
         // Parse transcript ID to extract prefix, number, and version
@@ -529,9 +740,32 @@ fn all_vcf_bases(allele: &str) -> bool {
         .all(|b| matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N'))
 }
 
-/// Whether `edit` is an insertion, whose interval names two flanking positions.
-fn is_insertion(edit: &NaEdit) -> bool {
-    matches!(edit, NaEdit::Insertion { .. })
+/// Where an edit's genomic interval sits on a transcript, worked out once by
+/// `VcfToHgvsConverter::place` and shared by the `c.` and `n.` builders.
+struct Placement {
+    /// 1-based first genomic position of the interval.
+    genomic_start: u64,
+    /// 1-based last genomic position of the interval (inclusive).
+    genomic_end: u64,
+    /// The intron position of `genomic_start`; `None` for an exonic end or
+    /// one outside the transcript.
+    intron_start: Option<IntronPosition>,
+    /// The intron position of `genomic_end`, likewise.
+    intron_end: Option<IntronPosition>,
+    /// The canonical splice-site consequence of the interval, when the
+    /// canonical tier is consulted and fires.
+    canonical: Option<IntronicConsequence>,
+    /// The `HgvsAnnotation::intron_position` to report.
+    intron_position: Option<IntronPosition>,
+}
+
+/// A canonical splice site covered by an edit's genomic interval.
+struct CanonicalSite {
+    /// `SpliceDonorVariant` or `SpliceAcceptorVariant`.
+    consequence: IntronicConsequence,
+    /// The intron position of the covered base of the site nearest the exon
+    /// it borders.
+    position: IntronPosition,
 }
 
 /// Re-express `edit`, built on the genomic plus strand by
@@ -567,35 +801,46 @@ fn transcript_order<P>(strand: Strand, start: P, end: P) -> (P, P) {
     }
 }
 
-/// Whether `edit` must be refused, rather than collapsed onto its one mapped
-/// end, when only one end of its genomic interval maps onto the transcript.
+/// The refusal for an edit whose genomic interval `start..=end` maps onto
+/// `transcript_id` at one end only: the other end lies outside the transcript.
 ///
-/// - An insertion: the insertion point is at the transcript's 5' or 3' edge and
-///   the other flank lies outside the reference, so there is no two-position
-///   interval for it (`background/numbering.md`), and a single-position `ins`
-///   is not HGVS.
-/// - An identity: it states its REF bases, so a multi-base identity collapsed
-///   onto one position (`c.50ACG=`) would contradict its own interval.
-///
-/// Deletions, substitutions and `delins` still collapse; that is #2291, which
-/// replaces these arms for every edit kind.
-fn must_map_both_ends(edit: &NaEdit) -> bool {
-    matches!(edit, NaEdit::Insertion { .. } | NaEdit::Identity { .. })
-}
-
-/// The refusal for an edit that [`must_map_both_ends`] but maps onto
-/// `transcript_id` at one end only of its genomic interval `start..=end`.
+/// Every edit is refused rather than collapsed onto its mapped end (#2291). A
+/// transcript reference cannot describe bases beyond its boundaries
+/// (`background/numbering.md:44`), as an SNV there is already refused; an
+/// insertion there has no second flank, and a single-position `ins` is not
+/// HGVS; and a deletion, `delins` or identity collapsed onto one position would
+/// name a shorter variant than the record's (`c.*47delAAAAAAAAA` for a deletion
+/// running past the transcript's 3' end).
 fn unmapped_end(edit: &NaEdit, transcript_id: &str, start: u64, end: u64) -> FerroError {
-    let what = if is_insertion(edit) {
-        "both flanking positions of the insertion"
-    } else {
-        "both ends of the identity"
+    let what = match edit {
+        NaEdit::Insertion { .. } => "both flanking positions of the insertion".to_string(),
+        other => format!("both ends of the {}", edit_kind(other)),
     };
     FerroError::ConversionError {
         msg: format!(
             "Cannot map {what} at g.{start}_{end} onto transcript {transcript_id}: \
              one end lies outside it"
         ),
+    }
+}
+
+/// A short name for the kind of `edit`, for error messages: the HGVS edit
+/// name for the kinds the converter builds, otherwise the variant's name.
+fn edit_kind(edit: &NaEdit) -> String {
+    match edit {
+        NaEdit::Identity { .. } => "identity".to_string(),
+        NaEdit::Deletion { .. } => "deletion".to_string(),
+        NaEdit::Delins { .. } => "delins".to_string(),
+        NaEdit::Substitution { .. } => "substitution".to_string(),
+        NaEdit::Insertion { .. } => "insertion".to_string(),
+        other => {
+            let debug = format!("{other:?}");
+            debug
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or("edit")
+                .to_string()
+        }
     }
 }
 
@@ -626,7 +871,11 @@ impl IntronicFlank for TxPos {
 }
 
 /// The intronic splice consequence of `edit`, whose interval maps to `start`
-/// and `end` on the transcript.
+/// and `end` on the transcript. `canonical` is the canonical splice-site
+/// consequence of the edit's genomic interval, if it covers a canonical base
+/// (`VcfToHgvsConverter::canonical_splice_site_covered`). `place` computes it
+/// only for a multi-base edit that is neither an identity nor an insertion,
+/// so a single base keeps the per-position ladder below.
 ///
 /// - An identity changes nothing, so it has no consequence.
 /// - An insertion adds bases *between* its two flanks, so it disrupts a site
@@ -642,27 +891,40 @@ impl IntronicFlank for TxPos {
 ///   `SpliceRegionVariant`. This is VEP's insertion convention: its
 ///   splice-site test is an overlap of the inserted interval with the two
 ///   intronic bases, which a boundary insertion does not overlap. The rule
-///   does not depend on which flank comes first in genomic order.
-/// - Any other edit takes the consequence of its first intronic end in
-///   genomic order: the callers pass `start` and `end` before
-///   [`transcript_order`] puts them 5' to 3' for a minus-strand transcript.
-///   One end stands in for the whole span, so a range covering a canonical
-///   dinucleotide can be under-called; that is a known limitation, fixed by
-///   #2291.
+///   does not depend on which flank comes first in genomic order. `canonical`
+///   is not consulted: an insertion's interval names its flanks, which are not
+///   the bases it changes.
+/// - Any other multi-base edit that covers a canonical splice-site base is a
+///   canonical splice-site variant (`canonical`), whichever of its bases that
+///   is (#2291). That includes a range running from an exon into the intron
+///   (`c.50_51+2del`), one whose two ends sit either side of a dinucleotide
+///   (`c.52-3_52-2del` covers -2), and one whose ends are both exonic but which
+///   deletes a whole intron (`c.51_52del`). Reading one end only, as before
+///   #2291, under-called all three.
+/// - Otherwise an edit with no intronic end has no consequence, and one with
+///   an intronic end lies inside one intron without touching a canonical base
+///   and takes the consequence of its first intronic end in genomic order:
+///   the callers pass `start` and `end` before [`transcript_order`] puts them
+///   5' to 3' for a minus-strand transcript. One end stands in for the whole
+///   span, so a range can still be under-called between the non-canonical
+///   tiers (`c.51+6_51+8del` on the minus strand takes `+8`).
 ///
-/// `HgvsAnnotation::intron_position` describes the first intronic end in
-/// genomic order, so for an insertion it may be the flank nearer to or
-/// farther from the exon, depending on the strand and on whether the
-/// insertion is on the donor or the acceptor side. It can therefore differ
-/// from the flank the consequence is taken from. On a minus-strand
-/// transcript, `c.51+1_51+2insA` (donor side) has offset 2, the farther flank
-/// and the one its `SpliceDonorVariant` comes from, while `c.52-2_52-1insA`
-/// (acceptor side) has offset -1, the nearer flank, although its
-/// `SpliceAcceptorVariant` comes from -2.
+/// When the canonical tier fires on an edit with an intronic end,
+/// `HgvsAnnotation::intron_position` is the covered base of the matched site
+/// nearest its exon, so it names the same intron as the consequence. Otherwise
+/// it describes the first intronic end in genomic order, so for an insertion
+/// it may be the flank nearer to or farther from the exon, depending on the
+/// strand and on whether the insertion is on the donor or the acceptor side.
+/// It can therefore differ from the flank the consequence is taken from. On a
+/// minus-strand transcript, `c.51+1_51+2insA` (donor side) has offset 2, the
+/// farther flank and the one its `SpliceDonorVariant` comes from, while
+/// `c.52-2_52-1insA` (acceptor side) has offset -1, the nearer flank, although
+/// its `SpliceAcceptorVariant` comes from -2.
 fn edit_intronic_consequence<P: IntronicFlank>(
     edit: &NaEdit,
     start: Option<&P>,
     end: Option<&P>,
+    canonical: Option<IntronicConsequence>,
 ) -> Option<IntronicConsequence> {
     match edit {
         NaEdit::Identity { .. } => None,
@@ -701,11 +963,13 @@ fn edit_intronic_consequence<P: IntronicFlank>(
                 (None, None) => None,
             }
         }
-        _ => [start, end]
-            .into_iter()
-            .flatten()
-            .find(|p| p.intronic_offset().is_some())
-            .and_then(IntronicFlank::consequence),
+        _ => canonical.or_else(|| {
+            [start, end]
+                .into_iter()
+                .flatten()
+                .find(|p| p.intronic_offset().is_some())
+                .and_then(IntronicFlank::consequence)
+        }),
     }
 }
 
@@ -1671,6 +1935,8 @@ mod tests {
                 &ins,
                 Some(&CdsPos::with_offset(s.0, s.1)),
                 Some(&CdsPos::with_offset(e.0, e.1)),
+                // An insertion never consults the canonical-coverage tier.
+                None,
             )
         };
         // A four-base intron: +1 +2 -2 -1. Between +2 and -2 the insertion is
@@ -1918,6 +2184,62 @@ mod tests {
         assert_converter_refuses(&tx, u64::MAX, "A", "G", "Cannot map position");
         let nc = create_noncoding_test_transcript();
         assert_converter_refuses(&nc, u64::MAX, "A", "A", "Cannot map position");
+    }
+
+    /// An end's intron fields follow the exon table, not the transcript's
+    /// intron cache: after the cache is filled, extending exon 1 over g.1100
+    /// makes an SNV there exonic, with no intron position, and a range into
+    /// the intron takes its offset and canonical site from the edited
+    /// geometry (g.1101 is now +1, and g.1100 is no longer a donor base).
+    #[test]
+    fn test_converter_exonic_end_ignores_a_stale_intron_cache() {
+        let mut tx = create_test_transcript();
+        // Fill the transcript cache while g.1100 is intronic (c.51+1).
+        assert_eq!(tx.introns()[0].genomic_start, Some(1100));
+        assert_converted(&tx, 1100, "A", "G", "NM_000088.3:c.51+1A>G");
+        tx.exons[0] = Exon::with_genomic(1, 1, 101, 1000, 1100);
+        tx.exons[1] = Exon::with_genomic(2, 102, 201, 2000, 2099);
+        tx.exons[2] = Exon::with_genomic(3, 202, 301, 3000, 3099);
+        assert_eq!(
+            tx.introns()[0].genomic_start,
+            Some(1100),
+            "the original geometry is still cached"
+        );
+        let ann = convert_one(&tx, 1100, "A", "G");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.52A>G");
+        assert!(!ann.is_intronic);
+        assert_eq!(ann.intron_number, None);
+        assert_eq!(ann.intron_position, None);
+
+        // Deletes g.1099-1101: c.51, c.52 and c.52+1 under the edited exons
+        // (the stale cache read g.1101 as c.51+2).
+        let ann = convert_one(&tx, 1098, "AAAA", "A");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52+1delAAA");
+        assert_eq!(
+            ann.intronic_consequence,
+            Some(IntronicConsequence::SpliceDonorVariant)
+        );
+        let position = ann.intron_position.expect("the range covers +1");
+        assert_eq!(position.offset, 1);
+        assert_eq!(position.tx_boundary_pos, 101);
+        let ann = convert_one(&tx, 1101, "A", "G");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.52+1A>G");
+        let HgvsVariant::Cds(v) = ann.variant else {
+            panic!("expected coding annotation")
+        };
+        let mapper = CoordinateMapper::new(&tx);
+        assert_eq!(
+            mapper
+                .cds_to_genomic_with_intron(v.loc_edit.location.start.inner().unwrap())
+                .unwrap(),
+            1101
+        );
+        // g.1100 alone is now exonic, so a deletion of it and g.1099 covers
+        // no canonical site.
+        let ann = convert_one(&tx, 1098, "AAA", "A");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52delAA");
+        assert_eq!(ann.intronic_consequence, None);
+        assert!(!ann.is_intronic);
     }
 
     // ----- #2290: minus-strand transcripts -----
@@ -2635,5 +2957,518 @@ mod tests {
         let alt = "A"; // 16 bp deletion
         let ge = genomic_edit_from_alleles("chr1", 100, reference, alt).unwrap();
         assert!(matches!(ge.edit, NaEdit::Deletion { sequence: None, .. }));
+    }
+
+    // ----- #2291: a range is mapped at both ends, never collapsed -----
+
+    #[test]
+    fn test_converter_range_from_exon_into_intron() {
+        // Issue #2291's reproducers. Before, the intronic end was dropped and
+        // the range collapsed onto its exonic end (`c.50delAAAA`,
+        // `c.51delinsGT`), which parses as a shorter variant.
+        let tx = create_test_transcript();
+        // g.1098-1101: c.50, c.51, c.51+1, c.51+2.
+        assert_converted_short_deletion(&tx, 1097, "AAAAA", "A", "NM_000088.3:c.50_51+2delAAAA");
+        // g.1099-1100: c.51, c.51+1.
+        assert_converted(&tx, 1099, "AA", "GT", "NM_000088.3:c.51_51+1delinsGT");
+        // Over ten bases (no sequence, so the strict parser checks it): g.1090-1100.
+        assert_converted(&tx, 1089, "AAAAAAAAAAAA", "A", "NM_000088.3:c.42_51+1del");
+
+        let nc = create_noncoding_test_transcript();
+        assert_converted_short_deletion(&nc, 1097, "AAAAA", "A", "NM_000088.3:n.99_100+2delAAAA");
+        assert_converted(&nc, 1099, "AA", "GT", "NM_000088.3:n.100_100+1delinsGT");
+    }
+
+    #[test]
+    fn test_converter_range_from_intron_into_exon() {
+        // The direction that already worked before #2291 keeps working.
+        let tx = create_test_transcript();
+        // g.1996-2002: c.52-4 .. c.54.
+        assert_converted_short_deletion(
+            &tx,
+            1995,
+            "AAAAAAAA",
+            "A",
+            "NM_000088.3:c.52-4_54delAAAAAAA",
+        );
+        assert_converted(&tx, 1998, "AAA", "GT", "NM_000088.3:c.52-2_52delinsGT");
+
+        let nc = create_noncoding_test_transcript();
+        assert_converted_short_deletion(
+            &nc,
+            1995,
+            "AAAAAAAA",
+            "A",
+            "NM_000088.3:n.101-4_103delAAAAAAA",
+        );
+    }
+
+    #[test]
+    fn test_converter_minus_strand_range_across_exon_intron_edge() {
+        // The mirror image: on the minus strand the genomic start of a range
+        // entering exon 2 from the low side is exonic and its end intronic.
+        let tx = create_minus_strand_test_transcript();
+        // g.2098-2101 are c.53, c.52, c.52-1, c.52-2.
+        assert_converted_short_deletion(&tx, 2097, "AAAAA", "A", "NM_000099.1:c.52-2_53delTTTT");
+        // g.2099-2100 are c.52, c.52-1; `GT` reads `AC` on the transcript.
+        assert_converted(&tx, 2099, "AA", "GT", "NM_000099.1:c.52-1_52delinsAC");
+        // g.2999-3000 are c.51+1, c.51 (exon 1 into intron 1, genomic start intronic).
+        assert_converted(&tx, 2999, "AA", "GT", "NM_000099.1:c.51_51+1delinsAC");
+
+        let nc = create_minus_strand_noncoding_test_transcript();
+        assert_converted_short_deletion(&nc, 2097, "AAAAA", "A", "NM_000099.1:n.101-2_102delTTTT");
+        assert_converted(&nc, 2099, "AA", "GT", "NM_000099.1:n.101-1_101delinsAC");
+    }
+
+    #[test]
+    fn test_converter_range_across_utr_exon_edge() {
+        // 5'UTR and 3'UTR exon edges: the UTR prefixes are kept on both ends.
+        let mut tx = create_test_transcript();
+        // Move the CDS so that exon 1 is all 5'UTR and exon 3 all 3'UTR.
+        tx.cds_start = Some(101);
+        tx.cds_end = Some(200);
+        // g.1098-1101: c.-2, c.-1 (n.99, n.100), then c.-1+1, c.-1+2.
+        assert_converted_short_deletion(&tx, 1097, "AAAAA", "A", "NM_000088.3:c.-2_-1+2delAAAA");
+        // g.2098-2101: c.99, c.100, c.100+1, c.100+2.
+        assert_converted_short_deletion(&tx, 2097, "AAAAA", "A", "NM_000088.3:c.99_100+2delAAAA");
+        // g.2998-3001: c.*1-2, c.*1-1, c.*1, c.*2 (intron 2 counts back from c.*1).
+        assert_converted_short_deletion(&tx, 2997, "AAAAA", "A", "NM_000088.3:c.*1-2_*2delAAAA");
+    }
+
+    #[test]
+    fn test_converter_range_across_transcript_edge_refused() {
+        // A transcript reference cannot describe bases beyond its boundaries
+        // (`background/numbering.md:44`), as an SNV there is refused. Before
+        // #2291 these collapsed onto their one mapped end (`c.*47del…`,
+        // `c.-45del…`).
+        for transcript in [create_test_transcript(), create_noncoding_test_transcript()] {
+            // g.3096-3104 runs past the 3' end (g.3099).
+            assert_converter_refuses(
+                &transcript,
+                3095,
+                "AAAAAAAAAA",
+                "A",
+                "both ends of the deletion",
+            );
+            // g.996-1004 starts before the 5' end (g.1000).
+            assert_converter_refuses(
+                &transcript,
+                995,
+                "AAAAAAAAAA",
+                "A",
+                "both ends of the deletion",
+            );
+            // Delins at either edge.
+            assert_converter_refuses(&transcript, 999, "AA", "GT", "both ends of the delins");
+            assert_converter_refuses(&transcript, 3099, "AA", "GT", "both ends of the delins");
+            // The SNV just outside is refused too.
+            assert_converter_refuses(&transcript, 999, "A", "G", "Cannot map position");
+        }
+        for transcript in [
+            create_minus_strand_test_transcript(),
+            create_minus_strand_noncoding_test_transcript(),
+        ] {
+            assert_converter_refuses(
+                &transcript,
+                3095,
+                "AAAAAAAAAA",
+                "A",
+                "both ends of the deletion",
+            );
+            assert_converter_refuses(
+                &transcript,
+                995,
+                "AAAAAAAAAA",
+                "A",
+                "both ends of the deletion",
+            );
+            assert_converter_refuses(&transcript, 3099, "AA", "GT", "both ends of the delins");
+        }
+        // The refusal names the transcript and the genomic interval.
+        assert_converter_refuses(
+            &create_test_transcript(),
+            3095,
+            "AAAAAAAAAA",
+            "A",
+            "deletion at g.3096_3104 onto transcript NM_000088.3",
+        );
+        // A range lying wholly inside the transcript up to its last base converts.
+        assert_converted_short_deletion(
+            &create_test_transcript(),
+            3095,
+            "AAAAA",
+            "A",
+            "NM_000088.3:c.*47_*50delAAAA",
+        );
+    }
+
+    #[test]
+    fn test_converter_whole_intron_deletion() {
+        use IntronicConsequence::*;
+
+        let tx = create_test_transcript();
+        // Exactly intron 1 (g.1100-1999): both ends intronic.
+        let intron = "A".repeat(901);
+        assert_converted(&tx, 1099, &intron, "A", "NM_000088.3:c.51+1_52-1del");
+        // Intron 1 with its flanking exonic bases (g.1099-2000): both ends are
+        // exonic, and the only names those two bases have are c.51 and c.52
+        // (`background/numbering.md`: an exonic base carries no offset).
+        let with_flanks = "A".repeat(903);
+        assert_converted(&tx, 1098, &with_flanks, "A", "NM_000088.3:c.51_52del");
+        // Both delete both canonical dinucleotides; the 5'-most, the donor, is
+        // reported.
+        for (pos, reference) in [(1099, &intron), (1098, &with_flanks)] {
+            let ann = convert_one(&tx, pos, reference, "A");
+            assert_eq!(
+                ann.intronic_consequence,
+                Some(SpliceDonorVariant),
+                "{}",
+                ann.hgvs_string()
+            );
+        }
+        let ann = convert_one(&tx, 1098, &with_flanks, "A");
+        assert!(!ann.is_intronic);
+        assert!(ann.affects_splice_site());
+
+        let minus = create_minus_strand_test_transcript();
+        // Intron 1 is g.2100-2999 on the minus strand.
+        assert_converted(&minus, 2099, &intron, "A", "NM_000099.1:c.51+1_52-1del");
+        assert_converted(&minus, 2098, &with_flanks, "A", "NM_000099.1:c.51_52del");
+        let ann = convert_one(&minus, 2098, &with_flanks, "A");
+        assert_eq!(ann.intronic_consequence, Some(SpliceDonorVariant));
+    }
+
+    #[test]
+    fn test_converter_range_splice_consequence() {
+        use IntronicConsequence::*;
+
+        // (VCF POS, REF, ALT, expected string suffix, expected consequence).
+        // A range covering any canonical splice-site base (+1, +2, -2, -1) is
+        // a canonical splice-site variant, whichever of its ends is reported.
+        let plus = [
+            // Exon into intron: covers +1, +2.
+            (1097, "AAAAA", "A", "c.50_51+2delAAAA", SpliceDonorVariant),
+            (1099, "AA", "GT", "c.51_51+1delinsGT", SpliceDonorVariant),
+            // Intron into exon: covers -2, -1.
+            (
+                1995,
+                "AAAAAAAA",
+                "A",
+                "c.52-4_54delAAAAAAA",
+                SpliceAcceptorVariant,
+            ),
+            // Inside the intron across -3/-2: the first end (-3) alone said
+            // region; -2 is covered.
+            (1996, "AAA", "A", "c.52-3_52-2delAA", SpliceAcceptorVariant),
+            // Across +2/+3: the first end (+2) was already canonical.
+            (1100, "AAA", "A", "c.51+2_51+3delAA", SpliceDonorVariant),
+            // Not covering the dinucleotide: unchanged.
+            (
+                1101,
+                "AAAA",
+                "A",
+                "c.51+3_51+5delAAA",
+                SpliceDonorRegionVariant,
+            ),
+            (
+                1993,
+                "AAAA",
+                "A",
+                "c.52-6_52-4delAAA",
+                SpliceAcceptorRegionVariant,
+            ),
+            // Single bases: unchanged.
+            (1100, "A", "G", "c.51+1A>G", SpliceDonorVariant),
+            (1997, "A", "G", "c.52-3A>G", SpliceAcceptorRegionVariant),
+        ];
+        let tx = create_test_transcript();
+        for (pos, reference, alt, suffix, expected) in plus {
+            let ann = convert_one(&tx, pos, reference, alt);
+            assert_eq!(ann.hgvs_string(), format!("NM_000088.3:{suffix}"));
+            assert!(ann.is_intronic, "{suffix}");
+            assert_eq!(ann.intron_number, Some(1), "{suffix}");
+            assert_eq!(ann.intronic_consequence, Some(expected), "{suffix}");
+        }
+
+        // The minus strand. Its genomic-first end is the transcript's 3' one,
+        // which the one-end rule read: across +2/+3 it took +3 (region).
+        let minus = [
+            // g.2997-2998 are c.51+3, c.51+2.
+            (2996, "AAA", "A", "c.51+2_51+3delTT", SpliceDonorVariant),
+            // g.2098-2101: c.53 .. c.52-2.
+            (
+                2097,
+                "AAAAA",
+                "A",
+                "c.52-2_53delTTTT",
+                SpliceAcceptorVariant,
+            ),
+            // g.2999-3000: c.51+1, c.51.
+            (2999, "AA", "GT", "c.51_51+1delinsAC", SpliceDonorVariant),
+            // g.2101-2103 are c.52-4 .. c.52-2.
+            (
+                2100,
+                "AAAA",
+                "A",
+                "c.52-4_52-2delTTT",
+                SpliceAcceptorVariant,
+            ),
+            // Not covering the dinucleotide: g.2994-2996 are c.51+6 .. c.51+4.
+            (
+                2993,
+                "AAAA",
+                "A",
+                "c.51+4_51+6delTTT",
+                SpliceDonorRegionVariant,
+            ),
+        ];
+        let tx = create_minus_strand_test_transcript();
+        for (pos, reference, alt, suffix, expected) in minus {
+            let ann = convert_one(&tx, pos, reference, alt);
+            assert_eq!(ann.hgvs_string(), format!("NM_000099.1:{suffix}"));
+            assert_eq!(ann.intronic_consequence, Some(expected), "{suffix}");
+        }
+
+        // The n. path applies the same rule.
+        let nc = create_noncoding_test_transcript();
+        let ann = convert_one(&nc, 1996, "AAA", "A");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:n.101-3_101-2delAA");
+        assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
+    }
+
+    #[test]
+    fn test_converter_range_across_an_exon_takes_the_5prime_site() {
+        use IntronicConsequence::*;
+
+        // g.1998-2101 covers intron 1's acceptor (-2, -1), all of exon 2 and
+        // intron 2's donor (+1, +2). The 5'-most site, intron 1's acceptor, is
+        // reported, and the intron fields name the same intron.
+        let reference = "A".repeat(105);
+        let plus = create_test_transcript();
+        assert_converted(&plus, 1997, &reference, "A", "NM_000088.3:c.52-2_151+2del");
+        let ann = convert_one(&plus, 1997, &reference, "A");
+        assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
+        assert_eq!(ann.intron_number, Some(1));
+        assert_eq!(ann.intron_position.map(|p| p.offset), Some(-1));
+
+        // Minus strand: g.1998-1999 are intron 2's donor (c.151+2, c.151+1)
+        // and g.2100-2101 intron 1's acceptor (c.52-1, c.52-2). Intron 1 is
+        // still the 5'-most, although the genomic-first end lies in intron 2.
+        let minus = create_minus_strand_test_transcript();
+        assert_converted(&minus, 1997, &reference, "A", "NM_000099.1:c.52-2_151+2del");
+        let ann = convert_one(&minus, 1997, &reference, "A");
+        assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
+        assert_eq!(ann.intron_number, Some(1));
+        assert_eq!(ann.intron_position.map(|p| p.offset), Some(-1));
+        assert!(ann.is_intronic);
+
+        // The n. path agrees.
+        let ann = convert_one(
+            &create_minus_strand_noncoding_test_transcript(),
+            1997,
+            &reference,
+            "A",
+        );
+        assert_eq!(ann.hgvs_string(), "NM_000099.1:n.101-2_200+2del");
+        assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
+        assert_eq!(ann.intron_number, Some(1));
+    }
+
+    #[test]
+    fn test_converter_canonical_range_reports_the_site_nearest_the_exon() {
+        use IntronicConsequence::*;
+
+        // g.1099-1600: c.51 and 501 bases of intron 1, whose far end is nearer
+        // exon 2 (c.52-400). The range deletes the donor, so its intron
+        // position is the deleted donor base nearest exon 1 (+1), not -400.
+        let tx = create_test_transcript();
+        let reference = "A".repeat(503);
+        let ann = convert_one(&tx, 1098, &reference, "A");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52-400del");
+        assert_eq!(ann.intronic_consequence, Some(SpliceDonorVariant));
+        assert!(ann.affects_splice_site());
+        assert!(ann.is_intronic);
+        assert_eq!(ann.intron_number, Some(1));
+        assert_eq!(ann.intron_position.map(|p| p.offset), Some(1));
+        assert_eq!(ann.distance_from_exon(), Some(1));
+        assert!(!ann.is_deep_intronic());
+
+        // A range that covers no canonical base keeps its first intronic end.
+        let ann = convert_one(&tx, 1101, "AAAA", "A");
+        assert_eq!(ann.intron_position.map(|p| p.offset), Some(3));
+    }
+
+    /// A two-exon test transcript on `strand` with a 2-bp intron
+    /// (g.1100-1101): on the plus strand exon 1 is g.1000-1099 and exon 2
+    /// g.1102-1201; on the minus strand exon 1 is g.1102-1201 and exon 2
+    /// g.1000-1099.
+    fn create_short_intron_test_transcript(strand: Strand) -> Transcript {
+        let mut transcript = create_test_transcript();
+        transcript.strand = strand;
+        transcript.exons = match strand {
+            Strand::Minus => vec![
+                Exon::with_genomic(1, 1, 100, 1102, 1201),
+                Exon::with_genomic(2, 101, 200, 1000, 1099),
+            ],
+            _ => vec![
+                Exon::with_genomic(1, 1, 100, 1000, 1099),
+                Exon::with_genomic(2, 101, 200, 1102, 1201),
+            ],
+        };
+        transcript.cds_end = Some(150);
+        transcript.genomic_end = Some(1201);
+        transcript
+    }
+
+    #[test]
+    fn test_converter_short_intron_donor_and_acceptor() {
+        use IntronicConsequence::*;
+
+        // A base belongs to the site of its nearer boundary, as in
+        // `find_intron_at_genomic`: in a 2-bp intron the 5' base is +1 (donor)
+        // and the 3' base -1 (acceptor), for a single base and for a range.
+        let tx = create_short_intron_test_transcript(Strand::Plus);
+        for (pos, reference, alt, expected, consequence) in [
+            (1100, "A", "G", "NM_000088.3:c.51+1A>G", SpliceDonorVariant),
+            (
+                1101,
+                "A",
+                "G",
+                "NM_000088.3:c.52-1A>G",
+                SpliceAcceptorVariant,
+            ),
+            // -1 and the first base of exon 2: only the acceptor is covered.
+            (
+                1100,
+                "AAA",
+                "A",
+                "NM_000088.3:c.52-1_52delAA",
+                SpliceAcceptorVariant,
+            ),
+            // c.51 and +1: only the donor.
+            (
+                1098,
+                "AAA",
+                "A",
+                "NM_000088.3:c.51_51+1delAA",
+                SpliceDonorVariant,
+            ),
+            // The whole intron: both sites, the 5'-most (donor) is reported.
+            (
+                1099,
+                "AAA",
+                "A",
+                "NM_000088.3:c.51+1_52-1delAA",
+                SpliceDonorVariant,
+            ),
+        ] {
+            let ann = convert_one(&tx, pos, reference, alt);
+            assert_eq!(ann.hgvs_string(), expected);
+            assert_eq!(ann.intronic_consequence, Some(consequence), "{expected}");
+        }
+
+        // c.51 through c.52 deletes the whole intron. The transcript interval
+        // holds two bases, not the four deleted, so the c. description
+        // states none; the genomic one keeps them.
+        let ann = convert_one(&tx, 1098, "CAAAA", "C");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52del");
+        let genomic = vcf_to_genomic_hgvs(
+            &VcfRecord::new(
+                "NC_000001.11".to_string(),
+                1098,
+                "CAAAA".to_string(),
+                vec!["C".to_string()],
+            ),
+            0,
+        )
+        .unwrap();
+        assert_eq!(genomic.to_string(), "NC_000001.11:g.1099_1102delAAAA");
+
+        // Minus strand: g.1101 is +1 and g.1100 is -1.
+        let minus = create_short_intron_test_transcript(Strand::Minus);
+        let ann = convert_one(&minus, 1100, "A", "G");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.52-1T>C");
+        assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
+        let ann = convert_one(&minus, 1101, "A", "G");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51+1T>C");
+        assert_eq!(ann.intronic_consequence, Some(SpliceDonorVariant));
+    }
+
+    #[test]
+    fn test_converter_range_spanning_the_whole_transcript_refused() {
+        // g.999-3100 covers the whole plus-strand transcript (g.1000-3099), so
+        // neither end maps onto it.
+        let reference = "A".repeat(2103);
+        for transcript in [create_test_transcript(), create_noncoding_test_transcript()] {
+            assert_converter_refuses(
+                &transcript,
+                998,
+                &reference,
+                "A",
+                "Cannot map position g.999_3100",
+            );
+            assert_converter_refuses(
+                &transcript,
+                998,
+                &reference,
+                "A",
+                "transcript NM_000088.3: the range spans the whole transcript",
+            );
+        }
+        // A position outside the transcript names itself and the transcript.
+        assert_converter_refuses(
+            &create_test_transcript(),
+            999,
+            "A",
+            "G",
+            "Cannot map position g.999 to CDS coordinates of transcript NM_000088.3",
+        );
+    }
+
+    #[test]
+    fn test_converter_multi_allele_with_one_refused_allele() {
+        // g.3096-3104 runs past the transcript's 3' end and is refused; its
+        // sibling ALT, `A>G` at g.3095 once the shared bases are trimmed, is a
+        // valid c.*46 substitution. `convert` fails the whole record on the
+        // first refused allele, while `convert_each` (#2292) still converts
+        // the sibling.
+        let tx = create_test_transcript();
+        let converter = VcfToHgvsConverter::new(&tx);
+        let mut vcf = chr1_record(3095, "AAAAAAAAAA", "A");
+        vcf.alternate = vec!["A".to_string(), "GAAAAAAAAA".to_string()];
+        match converter.convert(&vcf) {
+            Err(FerroError::ConversionError { msg }) => {
+                assert!(msg.contains("both ends of the deletion"), "{msg}")
+            }
+            other => panic!("expected the record to be refused, got {other:?}"),
+        }
+        let each = converter.convert_each(&vcf);
+        assert!(each[0].is_err());
+        let sibling = each[1]
+            .as_ref()
+            .expect("the sibling ALT converts on its own");
+        assert_eq!(sibling.hgvs_string(), "NM_000088.3:c.*46A>G");
+    }
+
+    #[test]
+    fn test_unmapped_end_names_the_edit_kind() {
+        let msg = |edit: &NaEdit| match unmapped_end(edit, "NM_1.1", 1, 2) {
+            FerroError::ConversionError { msg } => msg,
+            other => panic!("{other:?}"),
+        };
+        let deletion = NaEdit::Deletion {
+            sequence: None,
+            length: None,
+        };
+        assert!(msg(&deletion).contains("both ends of the deletion"));
+        let inversion = NaEdit::Inversion {
+            sequence: None,
+            length: None,
+        };
+        assert!(
+            msg(&inversion).contains("both ends of the Inversion"),
+            "{}",
+            msg(&inversion)
+        );
     }
 }
