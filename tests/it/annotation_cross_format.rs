@@ -701,3 +701,90 @@ fn annotate_vcf_minus_strand_agrees_across_formats() {
         }
     }
 }
+
+/// #2301: `BatchProcessor` reads records with the database's genome build
+/// rather than a fixed GRCh38. The annotation it writes must not depend on
+/// that build, from either annotation format: a GRCh37 and an `Unknown`
+/// database (where a genomic-accession lookup fails) annotate exactly as a
+/// GRCh38 one does, and as the record parsed with the database's build and
+/// annotated directly. The tag itself is not visible through the public API
+/// (the annotator only maps through transcript coordinates); the unit tests
+/// in `src/vcf/batch.rs` pin it.
+#[test]
+fn batch_annotation_is_identical_for_every_database_build_across_formats() {
+    use ferro_hgvs::reference::transcript::GenomeBuild;
+    use ferro_hgvs::vcf::{
+        generate_info_header_lines, parse_vcf_line_with_build, BatchProcessor, VcfAnnotator,
+        VCF_FILEFORMAT_LINE,
+    };
+
+    let gff = write_with_suffix(
+        ".gff3",
+        "##gff-version 3\n\
+         chr1\t.\tgene\t100\t500\t.\t+\t.\tID=g1;Name=GENE1\n\
+         chr1\t.\tmRNA\t100\t500\t.\t+\t.\tID=tx1;Parent=g1;gene=GENE1\n\
+         chr1\t.\texon\t100\t500\t.\t+\t.\tParent=tx1\n\
+         chr1\t.\tCDS\t150\t450\t.\t+\t0\tParent=tx1\n\
+         chr1\t.\tstop_codon\t448\t450\t.\t+\t0\tParent=tx1\n",
+    );
+    let gtf = write_with_suffix(
+        ".gtf",
+        "chr1\tHAVANA\tgene\t100\t500\t.\t+\t.\tgene_id \"g1\"; gene_name \"GENE1\";\n\
+         chr1\tHAVANA\ttranscript\t100\t500\t.\t+\t.\tgene_id \"g1\"; transcript_id \"tx1\"; gene_name \"GENE1\";\n\
+         chr1\tHAVANA\texon\t100\t500\t.\t+\t.\tgene_id \"g1\"; transcript_id \"tx1\";\n\
+         chr1\tHAVANA\tCDS\t150\t450\t.\t+\t0\tgene_id \"g1\"; transcript_id \"tx1\";\n",
+    );
+    let line = "chr1\t200\t.\tA\tG\t.\t.\t.";
+
+    let mut outputs = Vec::new();
+    for path in [gff.path(), gtf.path()] {
+        for build in [
+            GenomeBuild::GRCh38,
+            GenomeBuild::GRCh37,
+            GenomeBuild::Unknown,
+        ] {
+            let (db, _) =
+                load_annotations(path, &LoaderConfig::new().with_genome_build(build)).unwrap();
+            assert_eq!(db.genome_build, build);
+
+            let mut out = Vec::new();
+            let stats = BatchProcessor::new(&db)
+                .process_stream(format!("{line}\n").as_bytes(), &mut out)
+                .unwrap();
+            assert_eq!((stats.total, stats.annotated, stats.failed), (1, 1, 0));
+            let out = String::from_utf8(out).unwrap();
+
+            let mut direct = parse_vcf_line_with_build(line, db.genome_build).unwrap();
+            assert_eq!(direct.genome_build, build);
+            VcfAnnotator::new(&db).annotate_into(&mut direct).unwrap();
+            // The stream output is the VCF 4.3 header and annotation INFO
+            // definitions `process_stream` always writes, then the record.
+            let mut expected = format!("{VCF_FILEFORMAT_LINE}\n");
+            for header in generate_info_header_lines() {
+                expected.push_str(&header);
+                expected.push('\n');
+            }
+            expected.push_str(&format!("{direct}\n"));
+            assert_eq!(out, expected, "{path:?} {build:?}");
+            // c.51: POS 200 is the 51st base of the CDS starting at 150.
+            let hgvs_c = out
+                .lines()
+                .last()
+                .unwrap_or_default()
+                .split('\t')
+                .nth(7)
+                .and_then(|info| info.split(';').find_map(|kv| kv.strip_prefix("HGVS_C=")))
+                .unwrap_or_else(|| panic!("{path:?} {build:?}: no HGVS_C in {out}"));
+            assert!(
+                hgvs_c.starts_with("tx1") && hgvs_c.ends_with(":c.51A>G"),
+                "{path:?} {build:?}: {hgvs_c}"
+            );
+
+            outputs.push(out);
+        }
+    }
+    assert!(
+        outputs.windows(2).all(|w| w[0] == w[1]),
+        "batch output differs across formats or builds: {outputs:?}"
+    );
+}
