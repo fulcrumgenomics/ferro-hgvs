@@ -623,7 +623,12 @@ class HgvsVariant:
         - Delins: inserted_length - deleted_span
         - Duplication: positive (span of duplicated region)
 
-        Returns None if the length cannot be determined.
+        Returns None if the length cannot be determined, including a
+        ``c.``/``n.``/``r.`` range whose span needs the transcript's structure
+        (``c.100+1_101-1``, ``c.4398_*2``). There is no position 0, so
+        ``c.-1_1`` spans 2 bases, and intronic offsets count:
+        ``c.100+5_100+7`` spans 3. Deterministic net lengths outside the
+        signed 64-bit range also return None.
         """
         ...
 
@@ -640,7 +645,14 @@ class HgvsVariant:
         ...
 
     def is_frameshift(self) -> bool:
-        """Check if this variant causes a frameshift (indel_length % 3 != 0)."""
+        """Check if this variant causes a frameshift.
+
+        True if ``indel_length`` is known, non-zero and not a multiple of 3.
+        False for substitutions, inversions and identity edits, and when
+        ``indel_length`` is None, including a ``c.``/``n.``/``r.`` range whose
+        span needs the transcript's structure (``c.100+1_101-1``,
+        ``c.4398_*2``).
+        """
         ...
 
     def normalize(self) -> HgvsVariant:
@@ -2936,7 +2948,22 @@ class VariantProjection:
 
     @property
     def is_frameshift(self) -> bool:
-        """True if the variant causes a frameshift."""
+        """True if the variant is a frameshift.
+
+        For a single variant with a predicted protein this is whether that
+        protein is a frameshift form (``p.(...fs...)``). Without one it is
+        whether the net nucleotide length is known, non-zero and not a multiple
+        of 3, read from the ``c.``/``n.`` form, or from the variant's ``g.``
+        form whenever the ``c.`` length is unknown (``c.9_10+3del`` ->
+        ``g.1008_1012del``, 5 bases), even when no ``g.`` axis is exposed. That
+        count does not model splicing or the CDS reading frame, and
+        ``HgvsVariant.indel_length`` itself stays None for such a span. Direct
+        ``n.``/``r.`` projections on non-coding transcripts, poly-A fallback
+        projections and whole-arm terminus projections always return False
+        without evaluating the length. For an allele the flag comes from the
+        combined consequence or net CDS-frame length where one is known, else
+        the OR of the members' flags.
+        """
         ...
 
     @property

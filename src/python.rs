@@ -1144,7 +1144,11 @@ impl PyHgvsVariant {
     /// - Duplication: positive (span of duplicated region)
     ///
     /// Returns None if the length cannot be determined (e.g., uncertain
-    /// inserted sequence, protein variants).
+    /// inserted sequence, protein variants, or a `c.`/`n.`/`r.` range whose
+    /// span needs the transcript's structure, such as `c.100+1_101-1` or
+    /// `c.4398_*2`). There is no position 0, so `c.-1_1` spans 2 bases, and
+    /// intronic offsets count: `c.100+5_100+7` spans 3. Deterministic net
+    /// lengths outside the signed 64-bit range also return None.
     #[getter]
     fn indel_length(&self) -> Option<i64> {
         get_indel_length(&self.inner)
@@ -1159,9 +1163,10 @@ impl PyHgvsVariant {
 
     /// Check if this variant causes a frameshift.
     ///
-    /// Returns true if indel_length % 3 != 0.
-    /// Returns false for substitutions, inversions, identity edits,
-    /// and cases where indel length cannot be determined.
+    /// Returns true if `indel_length` is known, non-zero and not a multiple
+    /// of 3. Returns false for substitutions, inversions, identity edits, and
+    /// when `indel_length` is None, including a `c.`/`n.`/`r.` range whose
+    /// span needs the transcript's structure (`c.100+1_101-1`, `c.4398_*2`).
     fn is_frameshift(&self) -> bool {
         is_frameshift(&self.inner)
     }
@@ -2712,6 +2717,19 @@ impl PyVariantProjection {
         self.inner.gene_symbol.clone()
     }
 
+    /// True if the variant is a frameshift.
+    ///
+    /// For a single variant with a predicted protein this is whether that
+    /// protein is a frameshift form (`p.(...fs...)`). Without one it is whether
+    /// the net nucleotide length is known, non-zero and not a multiple of 3,
+    /// read from the `c.`/`n.` form, or from the variant's `g.` form whenever
+    /// the `c.` length is unknown (`c.9_10+3del` -> `g.1008_1012del`, 5 bases),
+    /// even when no `g.` axis is exposed. That count does not model splicing
+    /// or the CDS reading frame. Direct `n.`/`r.` projections on non-coding
+    /// transcripts, poly-A fallback projections and whole-arm terminus
+    /// projections always return false without evaluating the length. For an
+    /// allele the flag comes from the combined consequence or net CDS-frame
+    /// length where one is known, else the OR of the members' flags.
     #[getter]
     fn is_frameshift(&self) -> bool {
         self.inner.is_frameshift
