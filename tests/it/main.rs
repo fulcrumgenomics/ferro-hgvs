@@ -67,6 +67,7 @@ mod issue_2175_dup_abutting_change;
 mod issue_2193_dup_anchored_outside_changed_span;
 mod issue_2201_rederive_roundtrip_collision;
 mod issue_2277_predicted_codon_delins_wrapper;
+mod issue_2281_insertion_inside_identity;
 mod issue_2292_annotate_vcf_per_alt;
 mod issue_2294_vcf_build_flag;
 mod issue_2321_vcf_json_escape;
