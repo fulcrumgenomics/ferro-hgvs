@@ -33,7 +33,8 @@ const ACCEPTED: &[(u64, &str, &str, &str)] = &[
     (12345, "a", "A", "NC_000001.11:g.12345A="),
     // Unchanged edit kinds.
     (12345, "A", "G", "NC_000001.11:g.12345A>G"),
-    (12345, "ATG", "A", "NC_000001.11:g.12346_12347delTG"),
+    // A deletion names no bases (#2293).
+    (12345, "ATG", "A", "NC_000001.11:g.12346_12347del"),
 ];
 
 /// `(POS, REF, ALT, error substring)` for records the conversion refuses.

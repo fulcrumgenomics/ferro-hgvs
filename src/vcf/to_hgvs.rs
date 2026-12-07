@@ -178,7 +178,7 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// `chr1:3050 A>ATG` when c.1 is at g.3050), as #2290 requires. Both ends
     /// of a range are mapped, so a deletion or delins running from an exon
     /// into an intron names its exonic and its intronic end on either strand
-    /// (`c.50_51+2delAAAA`, #2291). A g. fallback (no genomic coordinates)
+    /// (`c.50_51+2del`, #2291). A g. fallback (no genomic coordinates)
     /// stays on the genomic plus strand.
     pub fn convert(&self, vcf: &VcfRecord) -> Result<Vec<HgvsAnnotation>, FerroError> {
         let mut annotations = Vec::new();
@@ -249,7 +249,12 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// (`c.51_52AGTAGC=`, `c.51_52delAAAA`) would name more bases than the
     /// interval holds, so the bases are dropped (`c.51_52=`, `c.51_52del`). An
     /// edit that ends inside an intron names that end with an offset, and its
-    /// bases match its interval. The genomic description keeps them.
+    /// bases match its interval. An identity's genomic description keeps them.
+    ///
+    /// `genomic_edit_from_alleles` builds every deletion without its bases
+    /// (#2293), on g. as on c./n., so only an identity is changed here today;
+    /// the deletion arm keeps the rule whole for a deletion that does state its
+    /// bases.
     fn drop_stated_bases_over_an_intron(&self, edit: NaEdit, start: u64, end: u64) -> NaEdit {
         if !matches!(
             edit,
@@ -733,7 +738,8 @@ impl<'a> VcfToHgvsConverter<'a> {
 /// Whether every character of `allele` is a VCF base. VCF 4.3 (section
 /// 1.6.1) allows only `A`, `C`, `G`, `T` and `N` in REF and in a base-string
 /// ALT, case-insensitively. `Base::from_char` is wider (it also takes `U` and
-/// the IUPAC ambiguity codes), so it is not used here.
+/// the IUPAC ambiguity codes), so it is not used here: a `U` in a deleted
+/// REF would otherwise vanish into a bare `del`.
 fn all_vcf_bases(allele: &str) -> bool {
     allele
         .bytes()
@@ -1072,8 +1078,8 @@ struct GenomicEdit {
 /// - nothing left on either side: `NaEdit::Identity` over the whole REF
 ///   (`g.12345A=`), rather than an empty `delins`;
 /// - one base each: a substitution;
-/// - REF only: a deletion, carrying the deleted bases when there are at most
-///   ten of them;
+/// - REF only: a deletion over the trimmed REF, without the deleted bases
+///   (`g.101_103del`, never `g.101_103delCGT`; #2293);
 /// - ALT only: an insertion between the two flanking positions;
 /// - otherwise a `delins`.
 ///
@@ -1131,9 +1137,10 @@ fn genomic_edit_from_alleles(
     let is_identity = ref_len == 0 && alt_len == 0;
 
     // Every base of the full REF and ALT must be a nucleotide, including the
-    // anchor bases trimmed above and a delins REF, which no edit below
-    // checks. The message names the trimmed allele when the bad base is in
-    // it, as the edit arms below always did, and the whole allele otherwise.
+    // anchor bases trimmed above, a delins REF and the deleted bases, which
+    // no edit below carries. The message names the trimmed allele when the
+    // bad base is in it, as the edit arms below always did, and the whole
+    // allele otherwise.
     let is_substitution = ref_len == 1 && alt_len == 1;
     for (full, trimmed, base_kind) in [
         (&reference, ref_trimmed, "reference"),
@@ -1161,6 +1168,13 @@ fn genomic_edit_from_alleles(
         ),
     };
 
+    // The whole REF names positions POS..=POS+len-1, even when trimming
+    // leaves an edit on its first base only (`u64::MAX AC>GC`), so that span
+    // must exist. REF is non-empty here, so `len - 1` cannot underflow.
+    let ref_end = pos
+        .checked_add(reference.len() as u64 - 1)
+        .ok_or_else(position_overflow)?;
+
     let edit = if is_identity {
         let seq = Sequence::from_str(&reference).map_err(|_| FerroError::ConversionError {
             msg: format!("Invalid sequence: {reference}"),
@@ -1185,17 +1199,15 @@ fn genomic_edit_from_alleles(
             alternative: alt_base,
         }
     } else if ref_len > 0 && alt_len == 0 {
-        let seq = if ref_len <= 10 {
-            Some(
-                Sequence::from_str(ref_trimmed).map_err(|_| FerroError::ConversionError {
-                    msg: format!("Invalid sequence: {ref_trimmed}"),
-                })?,
-            )
-        } else {
-            None
-        };
+        // A deletion is described by its interval alone (`g.101_103del`), at
+        // any length: the spec marks the deleted bases as redundant and the
+        // form that carries them invalid (`recommendations/DNA/deletion.md`,
+        // the one- and several-nucleotide examples), and `ferro parse` refuses
+        // it in strict mode. The bases were validated above. A consumer that
+        // needs them must fetch them from a reference: `hgvs_to_spdi_simple`
+        // refuses this edit, while `hgvs_to_spdi` with a provider fills them.
         NaEdit::Deletion {
-            sequence: seq,
+            sequence: None,
             length: None,
         }
     } else if ref_len == 0 && alt_len > 0 {
@@ -1218,12 +1230,9 @@ fn genomic_edit_from_alleles(
     };
 
     let (start_pos, end_pos) = if is_identity {
-        // REF is non-empty here, so `len - 1` cannot underflow. The identity
-        // spans the untrimmed REF from POS, so no prefix offset is applied.
-        let end = pos
-            .checked_add(reference.len() as u64 - 1)
-            .ok_or_else(position_overflow)?;
-        (pos, end)
+        // The identity spans the untrimmed REF from POS, so no prefix offset
+        // is applied.
+        (pos, ref_end)
     } else {
         let pos_after_prefix = pos
             .checked_add(prefix_len as u64)
@@ -1378,13 +1387,35 @@ mod tests {
     #[test]
     fn test_vcf_to_genomic_deletion() {
         let vcf = VcfRecord::deletion("chr1", 12345, "ATG");
-        let variant = vcf_to_genomic_hgvs(&vcf, 0).unwrap();
-        assert_eq!(variant.to_string(), "NC_000001.11:g.12346_12347delTG");
+        assert_genomic(&vcf, 0, "NC_000001.11:g.12346_12347del");
+    }
+
+    #[test]
+    fn test_vcf_to_genomic_deletion_without_sequence_at_any_length() {
+        // A deletion is described by its interval alone, whatever its length
+        // (`recommendations/DNA/deletion.md`); `g.101_103delCGT` is refused by
+        // the strict parser.
+        let cases = [
+            // The issue's reproducer.
+            (100, "ACGT", "A", "NC_000001.11:g.101_103del"),
+            // One base.
+            (100, "AC", "A", "NC_000001.11:g.101del"),
+            // Ten bases and eleven.
+            (100, "ACGTACGTACG", "A", "NC_000001.11:g.101_110del"),
+            (100, "ACGTACGTACGT", "A", "NC_000001.11:g.101_111del"),
+            // Right-anchored, trimmed on the shared suffix.
+            (100, "CGTA", "A", "NC_000001.11:g.100_102del"),
+            // Lower-case REF.
+            (100, "acgt", "a", "NC_000001.11:g.101_103del"),
+        ];
+        for (pos, reference, alt, expected) in cases {
+            assert_genomic(&chr1_record(pos, reference, alt), 0, expected);
+        }
     }
 
     /// Records whose REF holds a non-nucleotide base that no emitted edit
-    /// would carry: a base of a delins REF, or a shared anchor base trimmed
-    /// away. Each is refused rather than described by position.
+    /// would carry: a deleted base, a base of a delins REF, or a shared anchor
+    /// base trimmed away. Each is refused rather than described by position.
     const INVALID_REF_CASES: [(u64, &str, &str); 7] = [
         (100, "AXG", "A"),
         (100, "ACGTACGTAXGT", "A"),
@@ -1409,7 +1440,20 @@ mod tests {
             0,
             "NC_000001.11:g.100_101insN",
         );
-        assert_genomic(&chr1_record(100, "an", "a"), 0, "NC_000001.11:g.101delN");
+        assert_genomic(&chr1_record(100, "an", "a"), 0, "NC_000001.11:g.101del");
+    }
+
+    #[test]
+    fn test_vcf_to_genomic_whole_ref_span_must_exist() {
+        // Trimming leaves a substitution at u64::MAX, but REF also names
+        // u64::MAX + 1.
+        assert_conversion_error(&chr1_record(u64::MAX, "AC", "GC"), 0, "overflow");
+        // A one-base REF at u64::MAX is fine.
+        assert_genomic(
+            &chr1_record(u64::MAX, "A", "G"),
+            0,
+            &format!("NC_000001.11:g.{}A>G", u64::MAX),
+        );
     }
 
     #[test]
@@ -1458,15 +1502,24 @@ mod tests {
     }
 
     /// Convert, assert the exact HGVS string, and round-trip it through the
-    /// crate's parser so an unparseable emission cannot regress silently.
+    /// strict parser (`ferro parse`'s default) with no warnings, so an emission
+    /// ferro's own parser refuses cannot regress silently (#2293).
     fn assert_genomic(vcf: &VcfRecord, alt_index: usize, expected: &str) {
-        use crate::hgvs::parser::parse_hgvs;
+        use crate::error_handling::ErrorConfig;
+        use crate::hgvs::parser::parse_hgvs_with_config;
 
         let emitted = vcf_to_genomic_hgvs(vcf, alt_index).unwrap().to_string();
         assert_eq!(emitted, expected);
-        let reparsed = parse_hgvs(&emitted)
-            .unwrap_or_else(|e| panic!("emitted {emitted:?} does not parse: {e}"));
-        assert_eq!(reparsed.to_string(), emitted);
+        let reparsed =
+            parse_hgvs_with_config(&emitted, ErrorConfig::strict()).unwrap_or_else(|e| {
+                panic!("emitted {emitted:?} is rejected by the strict parser: {e}")
+            });
+        assert!(
+            reparsed.warnings.is_empty(),
+            "emitted {emitted:?} parsed with warnings: {:?}",
+            reparsed.warnings
+        );
+        assert_eq!(reparsed.result.to_string(), emitted);
     }
 
     /// Assert a `ConversionError` whose message contains `needle`.
@@ -1709,15 +1762,31 @@ mod tests {
 
     #[test]
     fn test_genomic_edit_deletion() {
-        let ge = genomic_edit_from_alleles("chr1", 100, "ATG", "A").unwrap();
-        assert_eq!(
-            ge.edit,
-            NaEdit::Deletion {
-                sequence: Some(seq("TG")),
-                length: None,
-            }
-        );
-        assert_eq!((ge.start, ge.end), (101, 102));
+        // A deletion carries neither its bases nor a length at any size; the
+        // interval alone describes it. (POS, REF, ALT, start, end).
+        let long_ref = format!("A{}", "CGT".repeat(400));
+        let cases = [
+            (100, "ATG".to_string(), "A", 101, 102),
+            (100, "AC".to_string(), "A", 101, 101),
+            (100, "ACGTACGTACG".to_string(), "A", 101, 110),
+            (100, "ACGTACGTACGT".to_string(), "A", 101, 111),
+            // Right-anchored: the shared suffix is trimmed.
+            (100, "CGTA".to_string(), "A", 100, 102),
+            // 1200 deleted bases.
+            (100, long_ref, "A", 101, 1300),
+        ];
+        for (pos, reference, alt, start, end) in cases {
+            let ge = genomic_edit_from_alleles("chr1", pos, &reference, alt).unwrap();
+            assert_eq!(
+                ge.edit,
+                NaEdit::Deletion {
+                    sequence: None,
+                    length: None,
+                },
+                "{reference}>{alt}"
+            );
+            assert_eq!((ge.start, ge.end), (start, end), "{reference}>{alt}");
+        }
     }
 
     #[test]
@@ -2146,10 +2215,25 @@ mod tests {
         let tx = create_test_transcript();
         assert_converted(&tx, 1050, "A", "G", "NM_000088.3:c.2A>G");
         assert_converted(&tx, 1050, "ACG", "TTT", "NM_000088.3:c.2_4delinsTTT");
-        // A deletion over ten bases carries no sequence. Ten or fewer still
-        // carry it, which the strict parser rejects; that is #2293.
-        assert_converted(&tx, 1050, "ACGTACGTACGT", "A", "NM_000088.3:c.3_13del");
         assert_converted(&tx, 1500, "A", "G", "NM_000088.3:c.51+401A>G");
+    }
+
+    #[test]
+    fn test_converter_deletion_without_sequence_at_any_length() {
+        // A deletion carries no sequence at any length, on c. and n. alike;
+        // `c.3_4delCG` is refused by the strict parser.
+        let tx = create_test_transcript();
+        assert_converted(&tx, 1050, "AC", "A", "NM_000088.3:c.3del");
+        assert_converted(&tx, 1050, "ACG", "A", "NM_000088.3:c.3_4del");
+        // Ten bases and eleven.
+        assert_converted(&tx, 1050, "ACGTACGTACG", "A", "NM_000088.3:c.3_12del");
+        assert_converted(&tx, 1050, "ACGTACGTACGT", "A", "NM_000088.3:c.3_13del");
+        // Intronic.
+        assert_converted(&tx, 1500, "ACG", "A", "NM_000088.3:c.51+402_51+403del");
+
+        let nc = create_noncoding_test_transcript();
+        assert_converted(&nc, 1050, "ACG", "A", "NM_000088.3:n.52_53del");
+        assert_converted(&nc, 1050, "ACGTACGTACGT", "A", "NM_000088.3:n.52_62del");
     }
 
     #[test]
@@ -2214,7 +2298,7 @@ mod tests {
         // Deletes g.1099-1101: c.51, c.52 and c.52+1 under the edited exons
         // (the stale cache read g.1101 as c.51+2).
         let ann = convert_one(&tx, 1098, "AAAA", "A");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52+1delAAA");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52+1del");
         assert_eq!(
             ann.intronic_consequence,
             Some(IntronicConsequence::SpliceDonorVariant)
@@ -2237,7 +2321,7 @@ mod tests {
         // g.1100 alone is now exonic, so a deletion of it and g.1099 covers
         // no canonical site.
         let ann = convert_one(&tx, 1098, "AAA", "A");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52delAA");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52del");
         assert_eq!(ann.intronic_consequence, None);
         assert!(!ann.is_intronic);
     }
@@ -2270,27 +2354,6 @@ mod tests {
         transcript
     }
 
-    /// Like [`assert_converted`], for a deletion of ten or fewer bases, which
-    /// still carries its deleted bases (`delCG`) and so is rejected by the
-    /// strict parser (#2293). Its exact string is asserted and it round-trips
-    /// through the default parser.
-    fn assert_converted_short_deletion(
-        transcript: &Transcript,
-        pos: u64,
-        reference: &str,
-        alt: &str,
-        expected: &str,
-    ) {
-        use crate::hgvs::parser::parse_hgvs;
-
-        let ann = convert_one(transcript, pos, reference, alt);
-        let emitted = ann.hgvs_string();
-        assert_eq!(emitted, expected, "{pos} {reference}>{alt}");
-        let reparsed = parse_hgvs(&emitted)
-            .unwrap_or_else(|e| panic!("emitted {emitted:?} does not parse: {e}"));
-        assert_eq!(reparsed.to_string(), emitted);
-    }
-
     #[test]
     fn test_converter_minus_strand_substitution() {
         // Issue #2290's dangerous row: `c.1A>G` parses and names a different
@@ -2311,32 +2374,17 @@ mod tests {
     fn test_converter_minus_strand_deletion() {
         let tx = create_minus_strand_test_transcript();
         // Deletes g.3051-3052 (c.-1, c.-2); listed 5' to 3' on the transcript.
-        assert_converted_short_deletion(&tx, 3050, "ACG", "A", "NM_000099.1:c.-2_-1delCG");
-        // Not self-complementary: g.3051-3052 `AC` reads `GT` on the transcript.
-        assert_converted_short_deletion(&tx, 3050, "AAC", "A", "NM_000099.1:c.-2_-1delGT");
+        assert_converted(&tx, 3050, "ACG", "A", "NM_000099.1:c.-2_-1del");
         // Intronic: g.2501-2502 are c.52-402 and c.52-403.
-        assert_converted_short_deletion(&tx, 2500, "AAA", "A", "NM_000099.1:c.52-403_52-402delTT");
+        assert_converted(&tx, 2500, "AAA", "A", "NM_000099.1:c.52-403_52-402del");
         // From exon 1 into intron 1: g.2996-3002 are c.51+4 .. c.49.
-        assert_converted_short_deletion(
-            &tx,
-            2995,
-            "AAAAAAAC",
-            "A",
-            "NM_000099.1:c.49_51+4delGTTTTTT",
-        );
-        // Over ten bases carries no sequence, so the strict parser accepts it:
+        assert_converted(&tx, 2995, "AAAAAAAC", "A", "NM_000099.1:c.49_51+4del");
         // g.3040-3050 are c.1 .. c.11.
         assert_converted(&tx, 3039, "AACGTACGTACG", "A", "NM_000099.1:c.1_11del");
 
         let nc = create_minus_strand_noncoding_test_transcript();
-        assert_converted_short_deletion(&nc, 3050, "ACG", "A", "NM_000099.1:n.48_49delCG");
-        assert_converted_short_deletion(
-            &nc,
-            2500,
-            "AAA",
-            "A",
-            "NM_000099.1:n.101-403_101-402delTT",
-        );
+        assert_converted(&nc, 3050, "ACG", "A", "NM_000099.1:n.48_49del");
+        assert_converted(&nc, 2500, "AAA", "A", "NM_000099.1:n.101-403_101-402del");
         assert_converted(&nc, 3039, "AACGTACGTACG", "A", "NM_000099.1:n.50_60del");
     }
 
@@ -2950,15 +2998,6 @@ mod tests {
         assert_eq!(annotations.len(), 3);
     }
 
-    #[test]
-    fn test_genomic_edit_long_deletion() {
-        // Long deletion (>10bp) should not include sequence
-        let reference = "AATGCATGCATGCATGC"; // 17 bp
-        let alt = "A"; // 16 bp deletion
-        let ge = genomic_edit_from_alleles("chr1", 100, reference, alt).unwrap();
-        assert!(matches!(ge.edit, NaEdit::Deletion { sequence: None, .. }));
-    }
-
     // ----- #2291: a range is mapped at both ends, never collapsed -----
 
     #[test]
@@ -2968,14 +3007,14 @@ mod tests {
         // `c.51delinsGT`), which parses as a shorter variant.
         let tx = create_test_transcript();
         // g.1098-1101: c.50, c.51, c.51+1, c.51+2.
-        assert_converted_short_deletion(&tx, 1097, "AAAAA", "A", "NM_000088.3:c.50_51+2delAAAA");
+        assert_converted(&tx, 1097, "AAAAA", "A", "NM_000088.3:c.50_51+2del");
         // g.1099-1100: c.51, c.51+1.
         assert_converted(&tx, 1099, "AA", "GT", "NM_000088.3:c.51_51+1delinsGT");
-        // Over ten bases (no sequence, so the strict parser checks it): g.1090-1100.
+        // g.1090-1100.
         assert_converted(&tx, 1089, "AAAAAAAAAAAA", "A", "NM_000088.3:c.42_51+1del");
 
         let nc = create_noncoding_test_transcript();
-        assert_converted_short_deletion(&nc, 1097, "AAAAA", "A", "NM_000088.3:n.99_100+2delAAAA");
+        assert_converted(&nc, 1097, "AAAAA", "A", "NM_000088.3:n.99_100+2del");
         assert_converted(&nc, 1099, "AA", "GT", "NM_000088.3:n.100_100+1delinsGT");
     }
 
@@ -2984,23 +3023,11 @@ mod tests {
         // The direction that already worked before #2291 keeps working.
         let tx = create_test_transcript();
         // g.1996-2002: c.52-4 .. c.54.
-        assert_converted_short_deletion(
-            &tx,
-            1995,
-            "AAAAAAAA",
-            "A",
-            "NM_000088.3:c.52-4_54delAAAAAAA",
-        );
+        assert_converted(&tx, 1995, "AAAAAAAA", "A", "NM_000088.3:c.52-4_54del");
         assert_converted(&tx, 1998, "AAA", "GT", "NM_000088.3:c.52-2_52delinsGT");
 
         let nc = create_noncoding_test_transcript();
-        assert_converted_short_deletion(
-            &nc,
-            1995,
-            "AAAAAAAA",
-            "A",
-            "NM_000088.3:n.101-4_103delAAAAAAA",
-        );
+        assert_converted(&nc, 1995, "AAAAAAAA", "A", "NM_000088.3:n.101-4_103del");
     }
 
     #[test]
@@ -3009,14 +3036,14 @@ mod tests {
         // entering exon 2 from the low side is exonic and its end intronic.
         let tx = create_minus_strand_test_transcript();
         // g.2098-2101 are c.53, c.52, c.52-1, c.52-2.
-        assert_converted_short_deletion(&tx, 2097, "AAAAA", "A", "NM_000099.1:c.52-2_53delTTTT");
+        assert_converted(&tx, 2097, "AAAAA", "A", "NM_000099.1:c.52-2_53del");
         // g.2099-2100 are c.52, c.52-1; `GT` reads `AC` on the transcript.
         assert_converted(&tx, 2099, "AA", "GT", "NM_000099.1:c.52-1_52delinsAC");
         // g.2999-3000 are c.51+1, c.51 (exon 1 into intron 1, genomic start intronic).
         assert_converted(&tx, 2999, "AA", "GT", "NM_000099.1:c.51_51+1delinsAC");
 
         let nc = create_minus_strand_noncoding_test_transcript();
-        assert_converted_short_deletion(&nc, 2097, "AAAAA", "A", "NM_000099.1:n.101-2_102delTTTT");
+        assert_converted(&nc, 2097, "AAAAA", "A", "NM_000099.1:n.101-2_102del");
         assert_converted(&nc, 2099, "AA", "GT", "NM_000099.1:n.101-1_101delinsAC");
     }
 
@@ -3028,11 +3055,11 @@ mod tests {
         tx.cds_start = Some(101);
         tx.cds_end = Some(200);
         // g.1098-1101: c.-2, c.-1 (n.99, n.100), then c.-1+1, c.-1+2.
-        assert_converted_short_deletion(&tx, 1097, "AAAAA", "A", "NM_000088.3:c.-2_-1+2delAAAA");
+        assert_converted(&tx, 1097, "AAAAA", "A", "NM_000088.3:c.-2_-1+2del");
         // g.2098-2101: c.99, c.100, c.100+1, c.100+2.
-        assert_converted_short_deletion(&tx, 2097, "AAAAA", "A", "NM_000088.3:c.99_100+2delAAAA");
+        assert_converted(&tx, 2097, "AAAAA", "A", "NM_000088.3:c.99_100+2del");
         // g.2998-3001: c.*1-2, c.*1-1, c.*1, c.*2 (intron 2 counts back from c.*1).
-        assert_converted_short_deletion(&tx, 2997, "AAAAA", "A", "NM_000088.3:c.*1-2_*2delAAAA");
+        assert_converted(&tx, 2997, "AAAAA", "A", "NM_000088.3:c.*1-2_*2del");
     }
 
     #[test]
@@ -3058,6 +3085,10 @@ mod tests {
                 "A",
                 "both ends of the deletion",
             );
+            // Two bases straddling either edge (g.3099-3100, g.999-1000):
+            // refused, not collapsed onto the one mapped base (`c.*47del`).
+            assert_converter_refuses(&transcript, 3098, "AAA", "A", "both ends of the deletion");
+            assert_converter_refuses(&transcript, 998, "AAA", "A", "both ends of the deletion");
             // Delins at either edge.
             assert_converter_refuses(&transcript, 999, "AA", "GT", "both ends of the delins");
             assert_converter_refuses(&transcript, 3099, "AA", "GT", "both ends of the delins");
@@ -3093,12 +3124,12 @@ mod tests {
             "deletion at g.3096_3104 onto transcript NM_000088.3",
         );
         // A range lying wholly inside the transcript up to its last base converts.
-        assert_converted_short_deletion(
+        assert_converted(
             &create_test_transcript(),
             3095,
             "AAAAA",
             "A",
-            "NM_000088.3:c.*47_*50delAAAA",
+            "NM_000088.3:c.*47_*50del",
         );
     }
 
@@ -3147,34 +3178,28 @@ mod tests {
         // a canonical splice-site variant, whichever of its ends is reported.
         let plus = [
             // Exon into intron: covers +1, +2.
-            (1097, "AAAAA", "A", "c.50_51+2delAAAA", SpliceDonorVariant),
+            (1097, "AAAAA", "A", "c.50_51+2del", SpliceDonorVariant),
             (1099, "AA", "GT", "c.51_51+1delinsGT", SpliceDonorVariant),
             // Intron into exon: covers -2, -1.
-            (
-                1995,
-                "AAAAAAAA",
-                "A",
-                "c.52-4_54delAAAAAAA",
-                SpliceAcceptorVariant,
-            ),
+            (1995, "AAAAAAAA", "A", "c.52-4_54del", SpliceAcceptorVariant),
             // Inside the intron across -3/-2: the first end (-3) alone said
             // region; -2 is covered.
-            (1996, "AAA", "A", "c.52-3_52-2delAA", SpliceAcceptorVariant),
+            (1996, "AAA", "A", "c.52-3_52-2del", SpliceAcceptorVariant),
             // Across +2/+3: the first end (+2) was already canonical.
-            (1100, "AAA", "A", "c.51+2_51+3delAA", SpliceDonorVariant),
+            (1100, "AAA", "A", "c.51+2_51+3del", SpliceDonorVariant),
             // Not covering the dinucleotide: unchanged.
             (
                 1101,
                 "AAAA",
                 "A",
-                "c.51+3_51+5delAAA",
+                "c.51+3_51+5del",
                 SpliceDonorRegionVariant,
             ),
             (
                 1993,
                 "AAAA",
                 "A",
-                "c.52-6_52-4delAAA",
+                "c.52-6_52-4del",
                 SpliceAcceptorRegionVariant,
             ),
             // Single bases: unchanged.
@@ -3194,31 +3219,19 @@ mod tests {
         // which the one-end rule read: across +2/+3 it took +3 (region).
         let minus = [
             // g.2997-2998 are c.51+3, c.51+2.
-            (2996, "AAA", "A", "c.51+2_51+3delTT", SpliceDonorVariant),
+            (2996, "AAA", "A", "c.51+2_51+3del", SpliceDonorVariant),
             // g.2098-2101: c.53 .. c.52-2.
-            (
-                2097,
-                "AAAAA",
-                "A",
-                "c.52-2_53delTTTT",
-                SpliceAcceptorVariant,
-            ),
+            (2097, "AAAAA", "A", "c.52-2_53del", SpliceAcceptorVariant),
             // g.2999-3000: c.51+1, c.51.
             (2999, "AA", "GT", "c.51_51+1delinsAC", SpliceDonorVariant),
             // g.2101-2103 are c.52-4 .. c.52-2.
-            (
-                2100,
-                "AAAA",
-                "A",
-                "c.52-4_52-2delTTT",
-                SpliceAcceptorVariant,
-            ),
+            (2100, "AAAA", "A", "c.52-4_52-2del", SpliceAcceptorVariant),
             // Not covering the dinucleotide: g.2994-2996 are c.51+6 .. c.51+4.
             (
                 2993,
                 "AAAA",
                 "A",
-                "c.51+4_51+6delTTT",
+                "c.51+4_51+6del",
                 SpliceDonorRegionVariant,
             ),
         ];
@@ -3232,7 +3245,7 @@ mod tests {
         // The n. path applies the same rule.
         let nc = create_noncoding_test_transcript();
         let ann = convert_one(&nc, 1996, "AAA", "A");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:n.101-3_101-2delAA");
+        assert_eq!(ann.hgvs_string(), "NM_000088.3:n.101-3_101-2del");
         assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
     }
 
@@ -3342,7 +3355,7 @@ mod tests {
                 1100,
                 "AAA",
                 "A",
-                "NM_000088.3:c.52-1_52delAA",
+                "NM_000088.3:c.52-1_52del",
                 SpliceAcceptorVariant,
             ),
             // c.51 and +1: only the donor.
@@ -3350,7 +3363,7 @@ mod tests {
                 1098,
                 "AAA",
                 "A",
-                "NM_000088.3:c.51_51+1delAA",
+                "NM_000088.3:c.51_51+1del",
                 SpliceDonorVariant,
             ),
             // The whole intron: both sites, the 5'-most (donor) is reported.
@@ -3358,7 +3371,7 @@ mod tests {
                 1099,
                 "AAA",
                 "A",
-                "NM_000088.3:c.51+1_52-1delAA",
+                "NM_000088.3:c.51+1_52-1del",
                 SpliceDonorVariant,
             ),
         ] {
@@ -3367,9 +3380,8 @@ mod tests {
             assert_eq!(ann.intronic_consequence, Some(consequence), "{expected}");
         }
 
-        // c.51 through c.52 deletes the whole intron. The transcript interval
-        // holds two bases, not the four deleted, so the c. description
-        // states none; the genomic one keeps them.
+        // c.51 through c.52 deletes the whole intron. Like every deletion
+        // (#2293), neither description states the deleted bases.
         let ann = convert_one(&tx, 1098, "CAAAA", "C");
         assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52del");
         let genomic = vcf_to_genomic_hgvs(
@@ -3382,7 +3394,7 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(genomic.to_string(), "NC_000001.11:g.1099_1102delAAAA");
+        assert_eq!(genomic.to_string(), "NC_000001.11:g.1099_1102del");
 
         // Minus strand: g.1101 is +1 and g.1100 is -1.
         let minus = create_short_intron_test_transcript(Strand::Minus);
