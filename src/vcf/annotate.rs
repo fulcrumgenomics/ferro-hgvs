@@ -197,17 +197,46 @@ fn get_hgvs_g(ann: &HgvsAnnotation) -> Option<String> {
 /// transcript such an interval is what a replacement over the start codon
 /// renders now that ranges run 5' to 3'.
 ///
-/// Where that length is `None` because the span needs the transcript's
-/// structure (a CDS-to-3'UTR range such as `c.152_*2delCGTA`; an intronic
-/// endpoint never reaches this test) the classifier falls back to the pre-#2317 arithmetic
-/// [`get_indel_length_base_arithmetic`](crate::python_helpers::get_indel_length_base_arithmetic),
-/// so those rows keep the consequence they had. That fallback is not a
-/// correct count; giving those spans a consequence that does not depend on it
-/// is a separate change.
+/// If that length is `None`, the helper retains the pre-#2317 arithmetic
+/// fallback for compatibility. This is not a correct count for spans that
+/// need transcript structure. The caller rejects exact CDS-to-3'UTR crossings
+/// before consulting this helper, so those edits receive no frame call.
 fn annotate_is_frameshift(variant: &HgvsVariant) -> bool {
     let len = crate::python_helpers::get_indel_length(variant)
         .or_else(|| crate::python_helpers::get_indel_length_base_arithmetic(variant));
     matches!(len, Some(len) if len != 0 && len % 3 != 0)
+}
+
+/// Whether a span-reading edit with exact endpoints crosses the CDS end.
+/// Such a span needs the CDS length, which the annotation does not carry.
+fn crosses_the_stop_codon(v: &crate::hgvs::variant::CdsVariant) -> bool {
+    use crate::hgvs::interval::UncertainBoundary;
+    use crate::hgvs::uncertainty::Mu;
+
+    let reads_span = matches!(
+        v.loc_edit.edit.inner(),
+        Some(
+            NaEdit::Deletion { .. }
+                | NaEdit::NPaddedDeletion { .. }
+                | NaEdit::Delins { .. }
+                | NaEdit::Duplication { .. }
+                | NaEdit::DupIns { .. }
+        )
+    );
+    let exact_zone = |boundary: &UncertainBoundary<CdsPos>| match boundary {
+        UncertainBoundary::Single(Mu::Certain(p))
+            if !p.is_unknown() && !p.has_unknown_offset() && p.special.is_none() =>
+        {
+            Some(p.utr3)
+        }
+        _ => None,
+    };
+    let location = &v.loc_edit.location;
+    reads_span
+        && matches!(
+            (exact_zone(&location.start), exact_zone(&location.end)),
+            (Some(start), Some(end)) if start != end
+        )
 }
 
 /// Determine the consequence from an HGVS annotation
@@ -218,6 +247,28 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
             return Consequence::Intronic;
         }
         return Consequence::NonCoding;
+    }
+
+    // A coding-transcript edit that the converter found covering a canonical
+    // donor or acceptor base is `SpliceSite`. The converter tests a range on
+    // its genomic interval, not on the offsets in the string, so a deletion
+    // from an exon deep into the intron (`c.51_52-400del`, which removes +1)
+    // is seen, and so is one whose ends are both exonic (`c.51_52del`, a
+    // whole intron with its flanking bases, which is not intronic). An
+    // insertion or identity never carries this call for a base it does not
+    // change: the converter derives theirs from the flanks, which the
+    // intronic branch below reads with its own rules.
+    if !matches!(
+        &ann.variant,
+        HgvsVariant::Cds(v) if matches!(
+            v.loc_edit.edit.inner(),
+            Some(NaEdit::Insertion { .. }) | Some(NaEdit::Identity { .. })
+        )
+    ) && matches!(
+        ann.intronic_consequence,
+        Some(IntronicConsequence::SpliceDonorVariant | IntronicConsequence::SpliceAcceptorVariant)
+    ) {
+        return Consequence::SpliceSite;
     }
 
     // Check if intronic
@@ -235,7 +286,7 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
         // also reports `SpliceRegionVariant` for an insertion with both flanks
         // at +7 to +20 (or -20 to -13), from the offset alone; that one stays
         // intronic (`c.51+7_51+8insT`), as any other edit there does. Other
-        // edits keep the string match below until #2304.
+        // edits are handled below.
         if let HgvsVariant::Cds(v) = &ann.variant {
             if matches!(
                 v.loc_edit.edit.inner(),
@@ -259,6 +310,8 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
             }
         }
 
+        // Any other edit that covers a canonical site was returned above.
+        // Every other call keeps the string match below until #2304.
         // Check for splice site (within 2bp of exon boundary)
         let hgvs = ann.hgvs_string();
         if hgvs.contains("+1") || hgvs.contains("+2") || hgvs.contains("-1") || hgvs.contains("-2")
@@ -337,6 +390,18 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
             // non-indel edits (substitution, inversion, repeat, conversion,
             // etc.) have no frame change we can classify here without protein
             // prediction, so they fall through to `Unknown`.
+            //
+            // A span from `c.N` to `c.*M` across the stop codon has no
+            // length the annotation can read: `*M` counts from the end of the
+            // CDS, whose length is not carried here, so `end - start + 1` on
+            // the raw numbers is meaningless (`c.302_*1` would read as -300).
+            // A deletion, delins or duplication over such a span (one that
+            // reads the span for its length) is not given a frame call.
+            // An insertion's length is its inserted sequence; one between
+            // the stop codon and the 3' UTR was classified above.
+            if crosses_the_stop_codon(v) {
+                return Consequence::Unknown;
+            }
             match v.loc_edit.edit.inner() {
                 Some(NaEdit::Insertion { .. }) | Some(NaEdit::BreakpointInsertion { .. }) => {
                     if annotate_is_frameshift(&ann.variant) {
@@ -1163,6 +1228,57 @@ mod tests {
         ));
     }
 
+    /// A deletion from an exon deep into the intron removes the +1 base; the
+    /// converter calls it a donor variant from its genomic interval, and that
+    /// call is read rather than the `-400` in the string.
+    #[test]
+    fn test_determine_consequence_intronic_deletion_uses_the_canonical_call() {
+        use crate::hgvs::parser::parse_hgvs;
+
+        let ann = |hgvs: &str, typed: Option<IntronicConsequence>| HgvsAnnotation {
+            variant: parse_hgvs(hgvs).unwrap(),
+            gene_symbol: None,
+            transcript_accession: Some("NM_000088.3".to_string()),
+            is_coding: true,
+            is_intronic: true,
+            mane_status: ManeStatus::None,
+            intron_number: Some(1),
+            intron_position: None,
+            intronic_consequence: typed,
+        };
+        for (hgvs, typed) in [
+            (
+                "NM_000088.3:c.51_52-400del",
+                IntronicConsequence::SpliceDonorVariant,
+            ),
+            (
+                "NM_000088.3:c.52-400_52delinsA",
+                IntronicConsequence::SpliceAcceptorVariant,
+            ),
+        ] {
+            assert_eq!(
+                determine_consequence(&ann(hgvs, Some(typed))),
+                Consequence::SpliceSite,
+                "{hgvs}"
+            );
+        }
+        // Both ends exonic: a whole intron with its flanking bases.
+        let mut whole = ann(
+            "NM_000088.3:c.51_52del",
+            Some(IntronicConsequence::SpliceDonorVariant),
+        );
+        whole.is_intronic = false;
+        assert_eq!(determine_consequence(&whole), Consequence::SpliceSite);
+        // Other calls keep the string match (#2304).
+        assert_eq!(
+            determine_consequence(&ann(
+                "NM_000088.3:c.51+400_51+410del",
+                Some(IntronicConsequence::IntronVariant)
+            )),
+            Consequence::Intronic
+        );
+    }
+
     #[test]
     fn test_determine_consequence_intronic() {
         use crate::hgvs::parser::parse_hgvs;
@@ -1584,6 +1700,30 @@ mod tests {
         }
     }
 
+    /// `*M` counts from the end of the CDS, which the annotation does not
+    /// carry, so a span from the CDS into the 3' UTR has no length it can
+    /// read and gets no frame call. Wholly coding spans and `c.-1_1` keep
+    /// theirs.
+    #[test]
+    fn test_coding_indel_across_the_stop_codon_gets_no_frame_call() {
+        let cases = [
+            ("NM_000088.3:c.302_*1del", Consequence::Unknown),
+            ("NM_000088.3:c.300_*2del", Consequence::Unknown),
+            ("NM_000088.3:c.302_*1delinsA", Consequence::Unknown),
+            ("NM_000088.3:c.302_*1dup", Consequence::Unknown),
+            ("NM_000088.3:c.-2_*1del", Consequence::Unknown),
+            // An insertion beside the stop codon leaves the CDS intact.
+            ("NM_000088.3:c.302_*1insT", Consequence::ThreePrimeUtr),
+            // Controls.
+            ("NM_000088.3:c.301_302del", Consequence::Frameshift),
+            ("NM_000088.3:c.*1_*3del", Consequence::ThreePrimeUtr),
+            ("NM_000088.3:c.-1_1del", Consequence::Frameshift),
+        ];
+        for (hgvs, expected) in cases {
+            assert_eq!(coding_consequence(hgvs), expected, "{hgvs}");
+        }
+    }
+
     #[test]
     fn test_coding_delins_net_frame() {
         // delins net length = inserted_len - deleted_span; frameshift iff net % 3 != 0.
@@ -1649,24 +1789,28 @@ mod tests {
         );
     }
 
-    /// The corrected `get_indel_length` gives `None` for a CDS→`*N` span, which
-    /// read as `false` would turn the frameshift rows here into
-    /// `inframe_deletion`. The classifier falls back to the pre-#2317 span
-    /// arithmetic there, so these match `origin/main` at `2d7797758`. The
-    /// same rows are pinned end to end in
-    /// `tests/it/issue_2317_annotate_vcf_consequence.rs`.
+    /// The legacy helper still has the pre-#2317 frame flags, but the exact
+    /// stop-crossing guard must return Unknown before consulting those flags.
     #[test]
-    fn test_coding_consequence_star_span_keeps_pre_2317_arithmetic() {
-        for (hgvs, expected) in [
-            ("NM_000088.3:c.152_*1delCGT", Consequence::InframeDeletion),
-            ("NM_000088.3:c.152_*2delCGTA", Consequence::Frameshift),
-            ("NM_000088.3:c.152_*3delCGTAC", Consequence::Frameshift),
-            (
-                "NM_000088.3:c.151_*3delCGTACG",
-                Consequence::InframeDeletion,
-            ),
+    fn test_coding_consequence_star_span_guard_precedes_legacy_arithmetic() {
+        for (hgvs, legacy_frameshift) in [
+            ("NM_000088.3:c.152_*1delCGT", false),
+            ("NM_000088.3:c.152_*2delCGTA", true),
+            ("NM_000088.3:c.152_*3delCGTAC", true),
+            ("NM_000088.3:c.151_*3delCGTACG", false),
         ] {
-            assert_eq!(coding_consequence(hgvs), expected, "{hgvs}");
+            let variant = crate::parse_hgvs(hgvs).unwrap();
+            assert_eq!(
+                crate::python_helpers::get_indel_length(&variant),
+                None,
+                "{hgvs}"
+            );
+            assert_eq!(
+                annotate_is_frameshift(&variant),
+                legacy_frameshift,
+                "{hgvs}"
+            );
+            assert_eq!(coding_consequence(hgvs), Consequence::Unknown, "{hgvs}");
         }
     }
 

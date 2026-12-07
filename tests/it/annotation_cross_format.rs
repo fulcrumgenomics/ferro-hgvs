@@ -788,3 +788,203 @@ fn batch_annotation_is_identical_for_every_database_build_across_formats() {
         "batch output differs across formats or builds: {outputs:?}"
     );
 }
+
+/// A deletion crossing an exon/intron edge names both ends, read from GFF3
+/// and from GTF, instead of collapsing onto its exonic end (#2291), and one
+/// that removes a canonical splice-site base is a splice-site variant.
+#[test]
+fn annotate_vcf_range_deletion_across_an_exon_edge_agrees_across_formats() {
+    use ferro_hgvs::vcf::{
+        percent_decode_info_value, InfoValue, VcfAnnotator, VcfRecord, INFO_CONSEQUENCE,
+        INFO_HGVS_C,
+    };
+
+    let (gff, gtf) = two_exon_coding_transcript_files();
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+
+    // Deletes g.299-302: c.150, c.151 (exon 1's last base), +1 and +2.
+    let record = VcfRecord::new(
+        "chr1".to_string(),
+        298,
+        "AAAAA".to_string(),
+        vec!["A".to_string()],
+    );
+    for (format, db) in [("GFF3", &db_gff), ("GTF", &db_gtf)] {
+        let annotated = VcfAnnotator::new(db).annotate(&record).unwrap();
+        let get = |key: &str| match annotated.info.get(key) {
+            Some(InfoValue::String(s)) => percent_decode_info_value(s),
+            other => panic!("{format} {key}: got {other:?}"),
+        };
+        assert_eq!(
+            get(INFO_HGVS_C),
+            "NM_000001.1:c.150_151+2delAAAA",
+            "{format}"
+        );
+        assert_eq!(get(INFO_CONSEQUENCE), "splice_region_variant", "{format}");
+    }
+
+    // Deletes g.300-450: c.151 through c.152-50. It removes +1, so it is a
+    // canonical splice-site variant although its string names only `-50`.
+    let reference = "A".repeat(152);
+    let record = VcfRecord::new("chr1".to_string(), 299, reference, vec!["A".to_string()]);
+    for (format, db) in [("GFF3", &db_gff), ("GTF", &db_gtf)] {
+        let annotated = VcfAnnotator::new(db).annotate(&record).unwrap();
+        let get = |key: &str| match annotated.info.get(key) {
+            Some(InfoValue::String(s)) => percent_decode_info_value(s),
+            other => panic!("{format} {key}: got {other:?}"),
+        };
+        assert_eq!(get(INFO_HGVS_C), "NM_000001.1:c.151_152-50del", "{format}");
+        assert_eq!(get(INFO_CONSEQUENCE), "splice_region_variant", "{format}");
+    }
+
+    // Over a 2-bp intron (g.2100-2101), a 4-base deletion of g.2099-2102
+    // is c.90, the whole intron and c.91. The transcript interval holds two
+    // bases, so the four deleted ones are not stated (a deletion this short
+    // otherwise keeps them).
+    let gff = write_with_suffix(
+        ".gff3",
+        "##gff-version 3\n\
+         chr1\t.\tgene\t2000\t2201\t.\t+\t.\tID=g3\n\
+         chr1\t.\tmRNA\t2000\t2201\t.\t+\t.\tID=NM_000003.1;Parent=g3\n\
+         chr1\t.\texon\t2000\t2099\t.\t+\t.\tParent=NM_000003.1\n\
+         chr1\t.\texon\t2102\t2201\t.\t+\t.\tParent=NM_000003.1\n\
+         chr1\t.\tCDS\t2010\t2099\t.\t+\t0\tParent=NM_000003.1\n\
+         chr1\t.\tCDS\t2102\t2190\t.\t+\t0\tParent=NM_000003.1\n",
+    );
+    let gtf = write_with_suffix(
+        ".gtf",
+        "chr1\tHAVANA\ttranscript\t2000\t2201\t.\t+\t.\tgene_id \"g3\"; transcript_id \"NM_000003.1\";\n\
+         chr1\tHAVANA\texon\t2000\t2099\t.\t+\t.\tgene_id \"g3\"; transcript_id \"NM_000003.1\";\n\
+         chr1\tHAVANA\texon\t2102\t2201\t.\t+\t.\tgene_id \"g3\"; transcript_id \"NM_000003.1\";\n\
+         chr1\tHAVANA\tCDS\t2010\t2099\t.\t+\t0\tgene_id \"g3\"; transcript_id \"NM_000003.1\";\n\
+         chr1\tHAVANA\tCDS\t2102\t2190\t.\t+\t0\tgene_id \"g3\"; transcript_id \"NM_000003.1\";\n",
+    );
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+    let record = VcfRecord::new(
+        "chr1".to_string(),
+        2098,
+        "CAAAA".to_string(),
+        vec!["C".to_string()],
+    );
+    for (format, db) in [("GFF3", &db_gff), ("GTF", &db_gtf)] {
+        let annotated = VcfAnnotator::new(db).annotate(&record).unwrap();
+        match annotated.info.get(INFO_HGVS_C) {
+            Some(InfoValue::String(s)) => assert_eq!(
+                percent_decode_info_value(s),
+                "NM_000003.1:c.90_91del",
+                "{format}"
+            ),
+            other => panic!("{format} HGVS_C: got {other:?}"),
+        }
+    }
+}
+
+/// A converted deletion beside a one-base exon must map back through the
+/// following intron, not the preceding intron's opposite-boundary fallback.
+/// See assets/hgvs-nomenclature/docs/background/numbering.md:34 and :53.
+#[test]
+fn one_base_exon_intronic_deletion_round_trips_across_formats() {
+    use ferro_hgvs::convert::mapper::CoordinateMapper;
+    use ferro_hgvs::hgvs::variant::HgvsVariant;
+    use ferro_hgvs::vcf::{VcfRecord, VcfToHgvsConverter};
+
+    for (strand, pos, expected_bases, expected_end) in
+        [("+", 1999, "AA", 2001), ("-", 1998, "TT", 1999)]
+    {
+        let mut gff = format!(
+            "##gff-version 3\nchr1\t.\tncRNA\t1000\t3099\t.\t{strand}\t.\tID=NR_000001.1\n"
+        );
+        let mut gtf = format!(
+            "chr1\t.\ttranscript\t1000\t3099\t.\t{strand}\t.\tgene_id \"g1\"; transcript_id \"NR_000001.1\";\n"
+        );
+        for (start, end) in [(1000, 1099), (2000, 2000), (3000, 3099)] {
+            gff.push_str(&format!(
+                "chr1\t.\texon\t{start}\t{end}\t.\t{strand}\t.\tParent=NR_000001.1\n"
+            ));
+            gtf.push_str(&format!(
+                "chr1\t.\texon\t{start}\t{end}\t.\t{strand}\t.\tgene_id \"g1\"; transcript_id \"NR_000001.1\";\n"
+            ));
+        }
+        let (gff, gtf) = (
+            write_with_suffix(".gff3", &gff),
+            write_with_suffix(".gtf", &gtf),
+        );
+        for file in [&gff, &gtf] {
+            let (db, _) = load_annotations(file.path(), &LoaderConfig::new()).unwrap();
+            let tx = db.get("NR_000001.1").expect("noncoding transcript loaded");
+            let record = VcfRecord::new(
+                "chr1".to_string(),
+                pos,
+                "AAA".to_string(),
+                vec!["A".to_string()],
+            );
+            let annotations = VcfToHgvsConverter::new(tx).convert(&record).unwrap();
+            assert_eq!(annotations.len(), 1);
+            assert_eq!(
+                annotations[0].hgvs_string(),
+                format!("NR_000001.1:n.101_101+1del{expected_bases}")
+            );
+            let HgvsVariant::Tx(v) = &annotations[0].variant else {
+                panic!("expected n. annotation")
+            };
+            let mapper = CoordinateMapper::new(tx);
+            assert_eq!(
+                mapper
+                    .tx_to_genomic_with_intron(v.loc_edit.location.start.inner().unwrap())
+                    .unwrap(),
+                2000
+            );
+            assert_eq!(
+                mapper
+                    .tx_to_genomic_with_intron(v.loc_edit.location.end.inner().unwrap())
+                    .unwrap(),
+                expected_end
+            );
+        }
+    }
+}
+
+/// A deletion from the stop codon into the 3' UTR gets no frame call, read
+/// from GFF3 and from GTF: `c.*1` counts from the end of the CDS, so the span
+/// cannot be read off the c. numbers (`c.302_*1` is two bases, not -300).
+/// The deletions beside it, wholly coding or wholly 3' UTR, are controls.
+#[test]
+fn annotate_vcf_deletion_across_the_stop_codon_agrees_across_formats() {
+    use ferro_hgvs::vcf::{
+        percent_decode_info_value, InfoValue, VcfAnnotator, VcfRecord, INFO_CONSEQUENCE,
+        INFO_HGVS_C,
+    };
+
+    let (gff, gtf) = two_exon_coding_transcript_files();
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+    // (VCF POS, HGVS_C, CONSEQUENCE) for `AAA` > `A`, deleting POS+1 and POS+2.
+    let cases = [
+        (648, "NM_000001.1:c.301_302delAA", "frameshift_variant"),
+        (649, "NM_000001.1:c.302_*1delAA", "sequence_variant"),
+        (650, "NM_000001.1:c.*1_*2delAA", "3_prime_UTR_variant"),
+    ];
+    for (format, db) in [("GFF3", &db_gff), ("GTF", &db_gtf)] {
+        for (pos, expected_hgvs, expected_consequence) in cases {
+            let record = VcfRecord::new(
+                "chr1".to_string(),
+                pos,
+                "AAA".to_string(),
+                vec!["A".to_string()],
+            );
+            let annotated = VcfAnnotator::new(db).annotate(&record).unwrap();
+            let get = |key: &str| match annotated.info.get(key) {
+                Some(InfoValue::String(s)) => percent_decode_info_value(s),
+                other => panic!("{format} {pos} {key}: got {other:?}"),
+            };
+            assert_eq!(get(INFO_HGVS_C), expected_hgvs, "{format} {pos}");
+            assert_eq!(
+                get(INFO_CONSEQUENCE),
+                expected_consequence,
+                "{format} {pos}"
+            );
+        }
+    }
+}
