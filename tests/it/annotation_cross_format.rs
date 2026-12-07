@@ -955,6 +955,97 @@ fn one_base_exon_intronic_deletion_round_trips_across_formats() {
     }
 }
 
+/// A programmatic consumer can widen a converter annotation's exact endpoints.
+/// Mixed CDS/3' UTR bounds must not turn its unknown span into a frame call.
+#[test]
+fn mixed_zone_uncertain_annotation_gets_no_frame_call_across_formats() {
+    use ferro_hgvs::vcf::{determine_consequence, Consequence, VcfRecord, VcfToHgvsConverter};
+
+    let (gff, gtf) = two_exon_coding_transcript_files();
+    for (format, file) in [("GFF3", &gff), ("GTF", &gtf)] {
+        let (db, _) = load_annotations(file.path(), &LoaderConfig::new()).unwrap();
+        let tx = db.get("NM_000001.1").expect("coding transcript loaded");
+        let record = VcfRecord::new("chr1".into(), 649, "AAA".into(), vec!["A".into()]);
+        let mut annotations = VcfToHgvsConverter::new(tx).convert(&record).unwrap();
+        assert_eq!(annotations.len(), 1, "{format}");
+        let mut annotation = annotations.pop().unwrap();
+        assert!(annotation.is_coding, "{format}");
+        assert!(!annotation.is_intronic, "{format}");
+        for location in [
+            "(300_*1)_*2",
+            "300_(301_*2)",
+            "(300_*1)_(301_*2)",
+            "(300_?)_*2",
+            "300_(?_*2)",
+            "(?_*2)",
+            "(*2_?)",
+            "?_*2",
+            "300_?",
+            "?_301",
+            "?_?",
+            "(*1-?_*2)_(*4_*5)",
+            "(*1_*2)_(*4_*5-?)",
+            "(-5_-4)_(-2_-1+?)",
+            "(-5+?_-4)_(-2_-1)",
+            "*1-?_*5",
+            "-5_-1+?",
+        ] {
+            for edit in ["del", "delinsA", "dup"] {
+                let input = format!("NM_000001.1:c.{location}{edit}");
+                annotation.variant = ferro_hgvs::parse_hgvs(&input).unwrap();
+                assert_eq!(
+                    determine_consequence(&annotation),
+                    Consequence::Unknown,
+                    "{format} {input}"
+                );
+            }
+        }
+    }
+}
+
+/// Classify programmatic annotations from all bounds known to lie in one UTR,
+/// using transcript metadata loaded from either file format.
+#[test]
+fn wholly_utr_uncertain_annotation_agrees_across_formats() {
+    use ferro_hgvs::vcf::{determine_consequence, Consequence, VcfRecord, VcfToHgvsConverter};
+
+    let (gff, gtf) = two_exon_coding_transcript_files();
+    for (format, file) in [("GFF3", &gff), ("GTF", &gtf)] {
+        let (db, _) = load_annotations(file.path(), &LoaderConfig::new()).unwrap();
+        let tx = db.get("NM_000001.1").expect("coding transcript loaded");
+        let record = VcfRecord::new("chr1".into(), 649, "AAA".into(), vec!["A".into()]);
+        let mut annotations = VcfToHgvsConverter::new(tx).convert(&record).unwrap();
+        assert_eq!(annotations.len(), 1, "{format}");
+        let mut annotation = annotations.pop().unwrap();
+        assert!(annotation.is_coding, "{format}");
+        assert!(!annotation.is_intronic, "{format}");
+        for (location, expected) in [
+            ("(*1_*2)_*5", Consequence::ThreePrimeUtr),
+            ("*1_(*4_*5)", Consequence::ThreePrimeUtr),
+            ("(*1_*2)_(*4_*5)", Consequence::ThreePrimeUtr),
+            ("(*1_*5)", Consequence::ThreePrimeUtr),
+            ("(-5_-4)_-1", Consequence::FivePrimeUtr),
+            ("-5_(-2_-1)", Consequence::FivePrimeUtr),
+            ("(-5_-4)_(-2_-1)", Consequence::FivePrimeUtr),
+            ("(-5_-1)", Consequence::FivePrimeUtr),
+            ("(*1+?_*2)_(*4_*5)", Consequence::ThreePrimeUtr),
+            ("(*1_*2)_(*4_*5+?)", Consequence::ThreePrimeUtr),
+            ("(-5-?_-4)_(-2_-1)", Consequence::FivePrimeUtr),
+            ("(-5_-4)_(-2_-1-?)", Consequence::FivePrimeUtr),
+        ] {
+            for edit in ["del", "delinsA", "dup"] {
+                let input = format!("NM_000001.1:c.{location}{edit}");
+                annotation.variant = ferro_hgvs::parse_hgvs(&input).unwrap();
+                assert_eq!(
+                    determine_consequence(&annotation),
+                    expected,
+                    "{format} {input}"
+                );
+            }
+        }
+    }
+}
+
 /// A deletion from the stop codon into the 3' UTR gets no frame call, read
 /// from GFF3 and from GTF: `c.*1` counts from the end of the CDS, so the span
 /// cannot be read off the c. numbers (`c.302_*1` is two bases, not -300).

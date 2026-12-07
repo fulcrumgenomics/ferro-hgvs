@@ -207,13 +207,32 @@ fn annotate_is_frameshift(variant: &HgvsVariant) -> bool {
     matches!(len, Some(len) if len != 0 && len % 3 != 0)
 }
 
-/// Whether a span-reading edit with exact endpoints crosses the CDS end.
-/// Such a span needs the CDS length, which the annotation does not carry.
-fn crosses_the_stop_codon(v: &crate::hgvs::variant::CdsVariant) -> bool {
-    use crate::hgvs::interval::UncertainBoundary;
-    use crate::hgvs::uncertainty::Mu;
+/// Possible numeric regions (5' UTR, CDS, 3' UTR). Special markers need
+/// reference context instead; they are not numeric unknowns.
+fn possible_cds_regions(pos: &CdsPos) -> Option<(bool, bool, bool)> {
+    use crate::hgvs::parser::position::{OFFSET_UNKNOWN_NEGATIVE, OFFSET_UNKNOWN_POSITIVE};
 
-    let reads_span = matches!(
+    if pos.special.is_some() {
+        return None;
+    }
+    if pos.is_unknown() {
+        return Some((true, true, true));
+    }
+    let utr5 = !pos.utr3 && pos.base < 0;
+    let coding = !pos.utr3 && !utr5;
+    // Unknown offsets are unbounded in their indicated direction, not confined
+    // to an intron (recommendations/DNA/deletion.md:82).
+    Some(match pos.offset {
+        Some(OFFSET_UNKNOWN_POSITIVE) => (utr5, utr5 || coding, true),
+        Some(OFFSET_UNKNOWN_NEGATIVE) => (true, coding || pos.utr3, pos.utr3),
+        _ => (utr5, coding, pos.utr3),
+    })
+}
+
+/// Whether a span-reading edit needs reference context: either it may cross
+/// the stop codon, or a special marker's numeric position is unresolved.
+fn span_needs_reference_context(v: &crate::hgvs::variant::CdsVariant) -> bool {
+    if !matches!(
         v.loc_edit.edit.inner(),
         Some(
             NaEdit::Deletion { .. }
@@ -222,21 +241,36 @@ fn crosses_the_stop_codon(v: &crate::hgvs::variant::CdsVariant) -> bool {
                 | NaEdit::Duplication { .. }
                 | NaEdit::DupIns { .. }
         )
-    );
-    let exact_zone = |boundary: &UncertainBoundary<CdsPos>| match boundary {
-        UncertainBoundary::Single(Mu::Certain(p))
-            if !p.is_unknown() && !p.has_unknown_offset() && p.special.is_none() =>
+    ) {
+        return false;
+    }
+    use crate::hgvs::interval::UncertainBoundary;
+    let (mut before_stop, mut after_stop, mut unresolved_special) = (false, false, false);
+    let mut include_limit = |pos: &crate::hgvs::uncertainty::Mu<CdsPos>| {
+        // Both unknown encodings can reach every numeric region. Do not drop
+        // a numeric companion when another limit needs reference context.
+        match pos
+            .inner()
+            .map_or(Some((true, true, true)), possible_cds_regions)
         {
-            Some(p.utr3)
+            Some((utr5, coding, utr3)) => {
+                before_stop |= utr5 || coding;
+                after_stop |= utr3;
+            }
+            None => unresolved_special = true,
         }
-        _ => None,
     };
     let location = &v.loc_edit.location;
-    reads_span
-        && matches!(
-            (exact_zone(&location.start), exact_zone(&location.end)),
-            (Some(start), Some(end)) if start != end
-        )
+    for boundary in [&location.start, &location.end] {
+        match boundary {
+            UncertainBoundary::Single(pos) => include_limit(pos),
+            UncertainBoundary::Range { start, end } => {
+                include_limit(start);
+                include_limit(end);
+            }
+        }
+    }
+    unresolved_special || (before_stop && after_stop)
 }
 
 /// Determine the consequence from an HGVS annotation
@@ -338,18 +372,35 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
     // names the two bases it falls between, so one flank in a UTR is enough:
     // `c.-1_1insT` sits before c.1 and `c.302_*1insT` after the stop codon's
     // last base, and either leaves the coding sequence intact.
+    // Any other edit needs both boundaries wholly in the same UTR. A ranged
+    // boundary qualifies only when both limits are known wholly in that UTR; the
+    // other boundary cannot decide an unknown or mixed-zone range by itself.
     if let HgvsVariant::Cds(v) = &ann.variant {
         let location = &v.loc_edit.location;
-        let ends: Vec<&CdsPos> = [location.start.inner(), location.end.inner()]
-            .into_iter()
-            .flatten()
-            .collect();
+        let (start, end) = (location.start.inner(), location.end.inner());
         let insertion = matches!(v.loc_edit.edit.inner(), Some(NaEdit::Insertion { .. }));
         let in_utr = |in_region: fn(&CdsPos) -> bool| {
             if insertion {
-                ends.iter().any(|p| in_region(p))
+                [start, end].into_iter().flatten().any(in_region)
             } else {
-                !ends.is_empty() && ends.iter().all(|p| in_region(p))
+                use crate::hgvs::interval::UncertainBoundary;
+                let known_in_region = |pos: &crate::hgvs::uncertainty::Mu<CdsPos>| {
+                    pos.inner().is_some_and(|p| {
+                        in_region(p)
+                            && matches!(
+                                possible_cds_regions(p),
+                                Some((true, false, false) | (false, false, true))
+                            )
+                    })
+                };
+                [&location.start, &location.end]
+                    .into_iter()
+                    .all(|boundary| match boundary {
+                        UncertainBoundary::Single(pos) => known_in_region(pos),
+                        UncertainBoundary::Range { start, end } => {
+                            known_in_region(start) && known_in_region(end)
+                        }
+                    })
             }
         };
         if in_utr(|p| p.special.is_none() && !p.utr3 && p.base < 0) {
@@ -397,9 +448,11 @@ pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
             // the raw numbers is meaningless (`c.302_*1` would read as -300).
             // A deletion, delins or duplication over such a span (one that
             // reads the span for its length) is not given a frame call.
+            // Special markers also need reference context before a span can
+            // support a frame call.
             // An insertion's length is its inserted sequence; one between
             // the stop codon and the 3' UTR was classified above.
-            if crosses_the_stop_codon(v) {
+            if span_needs_reference_context(v) {
                 return Consequence::Unknown;
             }
             match v.loc_edit.edit.inner() {
@@ -1592,7 +1645,11 @@ mod tests {
     fn coding_consequence(hgvs: &str) -> Consequence {
         use crate::hgvs::parser::parse_hgvs;
 
-        let variant = parse_hgvs(hgvs).unwrap();
+        coding_variant_consequence(parse_hgvs(hgvs).unwrap())
+    }
+
+    /// Classify a coding annotation, including edits built programmatically.
+    fn coding_variant_consequence(variant: HgvsVariant) -> Consequence {
         let ann = HgvsAnnotation {
             variant,
             gene_symbol: Some("COL1A1".to_string()),
@@ -1605,6 +1662,115 @@ mod tests {
             intronic_consequence: None,
         };
         determine_consequence(&ann)
+    }
+
+    /// Exercise every edit family that reads the replaced interval's span.
+    fn span_reading_coding_variants(location: &str) -> Vec<HgvsVariant> {
+        use crate::hgvs::edit::{InsertedSequence, RepeatCount};
+        use crate::hgvs::uncertainty::Mu;
+
+        let mut variants: Vec<_> = ["del", "delinsA", "dup"]
+            .into_iter()
+            .map(|edit| crate::parse_hgvs(&format!("NM_000088.3:c.{location}{edit}")).unwrap())
+            .collect();
+        for edit in [
+            NaEdit::DupIns {
+                sequence: InsertedSequence::Literal("A".parse().unwrap()),
+            },
+            NaEdit::NPaddedDeletion {
+                count: RepeatCount::Exact(2),
+            },
+        ] {
+            let mut variant = crate::parse_hgvs(&format!("NM_000088.3:c.{location}dup")).unwrap();
+            let HgvsVariant::Cds(v) = &mut variant else {
+                panic!("expected coding variant");
+            };
+            v.loc_edit.edit = Mu::Certain(edit);
+            variants.push(variant);
+        }
+        variants
+    }
+
+    #[test]
+    fn test_directional_unknown_offsets_get_no_unsupported_utr_or_frame_call() {
+        let mut failures = Vec::new();
+        for location in [
+            "(*1-?_*2)_(*4_*5)",
+            "(*1_*2)_(*4_*5-?)",
+            "*1-?_*5",
+            "*1_*5-?",
+            "(-5_-4)_(-2_-1+?)",
+            "(-5+?_-4)_(-2_-1)",
+            "-5_-1+?",
+            "-5+?_-1",
+            "(300+?_301)_(302_303)",
+        ] {
+            for variant in span_reading_coding_variants(location) {
+                let actual = coding_variant_consequence(variant.clone());
+                if actual != Consequence::Unknown {
+                    failures.push(format!("{variant}: {actual:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn test_outward_unknown_offsets_establish_wholly_utr_regions() {
+        for (location, expected) in [
+            ("(*1+?_*2)_(*4_*5)", Consequence::ThreePrimeUtr),
+            ("(*1_*2)_(*4_*5+?)", Consequence::ThreePrimeUtr),
+            ("*1+?_*5", Consequence::ThreePrimeUtr),
+            ("*1_*5+?", Consequence::ThreePrimeUtr),
+            ("(-5-?_-4)_(-2_-1)", Consequence::FivePrimeUtr),
+            ("(-5_-4)_(-2_-1-?)", Consequence::FivePrimeUtr),
+            ("-5-?_-1", Consequence::FivePrimeUtr),
+            ("-5_-1-?", Consequence::FivePrimeUtr),
+        ] {
+            for variant in span_reading_coding_variants(location) {
+                assert_eq!(
+                    coding_variant_consequence(variant.clone()),
+                    expected,
+                    "{variant}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_unknown_offset_priority_and_insertion_controls() {
+        let mut annotation = HgvsAnnotation {
+            variant: crate::parse_hgvs("NM_000088.3:c.(*1-?_*2)_(*4_*5)del").unwrap(),
+            gene_symbol: None,
+            transcript_accession: None,
+            is_coding: false,
+            is_intronic: false,
+            mane_status: ManeStatus::None,
+            intron_number: None,
+            intron_position: None,
+            intronic_consequence: None,
+        };
+        assert_eq!(determine_consequence(&annotation), Consequence::NonCoding);
+        annotation.is_coding = true;
+        annotation.is_intronic = true;
+        assert_eq!(determine_consequence(&annotation), Consequence::Intronic);
+        annotation.intronic_consequence = Some(IntronicConsequence::SpliceDonorVariant);
+        assert_eq!(determine_consequence(&annotation), Consequence::SpliceSite);
+        annotation.is_intronic = false;
+        assert_eq!(determine_consequence(&annotation), Consequence::SpliceSite);
+
+        // Keep the existing insertion-flank path, including its range limitation.
+        for (location, expected) in [
+            ("*1-?_*5", Consequence::ThreePrimeUtr),
+            ("-5_-1+?", Consequence::FivePrimeUtr),
+            ("(*1-?_*2)_(*4_*5)", Consequence::Frameshift),
+            ("(-5_-4)_(-2_-1+?)", Consequence::Frameshift),
+            ("pter_*2", Consequence::ThreePrimeUtr),
+            ("300_qter", Consequence::Frameshift),
+        ] {
+            let input = format!("NM_000088.3:c.{location}insA");
+            assert_eq!(coding_consequence(&input), expected, "{input}");
+        }
     }
 
     #[test]
@@ -1712,6 +1878,10 @@ mod tests {
             ("NM_000088.3:c.302_*1delinsA", Consequence::Unknown),
             ("NM_000088.3:c.302_*1dup", Consequence::Unknown),
             ("NM_000088.3:c.-2_*1del", Consequence::Unknown),
+            ("NM_000088.3:c.(300_301)_*2del", Consequence::Unknown),
+            ("NM_000088.3:c.300_(*1_*2)delinsA", Consequence::Unknown),
+            ("NM_000088.3:c.(300_301)_(*1_*2)dup", Consequence::Unknown),
+            ("NM_000088.3:c.pter_*2del", Consequence::Unknown),
             // An insertion beside the stop codon leaves the CDS intact.
             ("NM_000088.3:c.302_*1insT", Consequence::ThreePrimeUtr),
             // Controls.
@@ -1721,6 +1891,242 @@ mod tests {
         ];
         for (hgvs, expected) in cases {
             assert_eq!(coding_consequence(hgvs), expected, "{hgvs}");
+        }
+    }
+
+    #[test]
+    fn test_mixed_zone_boundaries_get_no_span_based_frame_call() {
+        use crate::hgvs::edit::{InsertedSequence, RepeatCount};
+        use crate::hgvs::uncertainty::Mu;
+
+        for location in [
+            "(300_*1)_*2",
+            "300_(301_*2)",
+            "(300_*1)_(301_*2)",
+            "(300_*1)_(*2_*3)",
+            "(299_300)_(301_*2)",
+            "(300_*1)_?",
+            "?_(300_*1)",
+            "(300_?)_*2",
+            "(?_300)_*2",
+            "300_(?_*2)",
+            "300_(*2_?)",
+            "(?_*2)",
+            "(*2_?)",
+            "(300_?)",
+            "(?_300)",
+            "(?_?)",
+            "(300_?)_(?_*2)",
+            "(300_?)_?",
+            "?_(?_*2)",
+            "?_*2",
+            "300_?",
+            "?_301",
+            "?_?",
+        ] {
+            for edit in ["del", "delinsA", "dup"] {
+                let input = format!("NM_000088.3:c.{location}{edit}");
+                assert_eq!(coding_consequence(&input), Consequence::Unknown, "{input}");
+            }
+            // Dupins is an internal edit, not accepted HGVS input syntax.
+            for edit in [
+                NaEdit::DupIns {
+                    sequence: InsertedSequence::Literal("A".parse().unwrap()),
+                },
+                NaEdit::NPaddedDeletion {
+                    count: RepeatCount::Exact(2),
+                },
+            ] {
+                let mut variant =
+                    crate::parse_hgvs(&format!("NM_000088.3:c.{location}dup")).unwrap();
+                let HgvsVariant::Cds(v) = &mut variant else {
+                    panic!("expected coding variant");
+                };
+                v.loc_edit.edit = Mu::Certain(edit);
+                assert_eq!(
+                    coding_variant_consequence(variant),
+                    Consequence::Unknown,
+                    "{location} with internal span-reading edit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_unknown_single_endpoints_accept_both_encodings() {
+        use crate::hgvs::interval::UncertainBoundary;
+        use crate::hgvs::uncertainty::Mu;
+
+        for (input, expected) in [
+            ("NM_000088.3:c.?_*2del", Consequence::Unknown),
+            ("NM_000088.3:c.300_?del", Consequence::Unknown),
+            ("NM_000088.3:c.?_?del", Consequence::Unknown),
+            ("NM_000088.3:c.?_*2insA", Consequence::ThreePrimeUtr),
+            ("NM_000088.3:c.-2_?insA", Consequence::FivePrimeUtr),
+            ("NM_000088.3:c.300_?insA", Consequence::Frameshift),
+            ("NM_000088.3:c.?_300insA", Consequence::Frameshift),
+            ("NM_000088.3:c.?_?insA", Consequence::Frameshift),
+        ] {
+            for position_unknown in [false, true] {
+                let mut variant = crate::parse_hgvs(input).unwrap();
+                let HgvsVariant::Cds(v) = &mut variant else {
+                    panic!("coding variant expected")
+                };
+                let unknown = if position_unknown {
+                    Mu::Certain(CdsPos::unknown(None))
+                } else {
+                    Mu::Unknown
+                };
+                let location = &mut v.loc_edit.location;
+                for boundary in [&mut location.start, &mut location.end] {
+                    if boundary.inner().is_none_or(CdsPos::is_unknown) {
+                        *boundary = UncertainBoundary::Single(unknown.clone());
+                    }
+                }
+                assert_eq!(
+                    coding_variant_consequence(variant),
+                    expected,
+                    "{input}, position_unknown={position_unknown}"
+                );
+            }
+        }
+    }
+
+    /// The unknown lower limit may lie before the CDS end even without an
+    /// explicit outer interval, so the known upper limit cannot justify a frame.
+    #[test]
+    fn test_unknown_lower_range_limit_gets_no_frame_call() {
+        assert_eq!(
+            coding_consequence("NM_000088.3:c.(?_*2)del"),
+            Consequence::Unknown
+        );
+    }
+
+    #[test]
+    fn test_special_single_positions_decline_span_based_frame_calls() {
+        use crate::hgvs::interval::UncertainBoundary;
+
+        for special in [CdsPos::pter(), CdsPos::qter(), CdsPos::cen()] {
+            for replace_start in [true, false] {
+                for mut variant in span_reading_coding_variants("300_*2") {
+                    let HgvsVariant::Cds(v) = &mut variant else {
+                        panic!("expected coding variant");
+                    };
+                    let boundary = UncertainBoundary::certain(special);
+                    if replace_start {
+                        v.loc_edit.location.start = boundary;
+                    } else {
+                        v.loc_edit.location.end = boundary;
+                    }
+                    assert_eq!(
+                        coding_variant_consequence(variant),
+                        Consequence::Unknown,
+                        "special {special}, replace_start={replace_start}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Special markers need reference context; retain companion evidence without
+    /// guessing a frame from an unresolved span.
+    #[test]
+    fn test_special_range_limits_decline_span_based_frame_calls() {
+        use crate::hgvs::interval::UncertainBoundary;
+        use crate::hgvs::uncertainty::Mu;
+
+        for special in [CdsPos::pter(), CdsPos::qter(), CdsPos::cen()] {
+            for replace_start in [true, false] {
+                let known = if replace_start {
+                    CdsPos::new(300)
+                } else {
+                    CdsPos::utr3(2)
+                };
+                for other in [Mu::Unknown, Mu::Certain(known)] {
+                    for (start, end) in [
+                        (Mu::Certain(special), other.clone()),
+                        (other.clone(), Mu::Certain(special)),
+                    ] {
+                        for mut variant in span_reading_coding_variants("300_*2") {
+                            let HgvsVariant::Cds(v) = &mut variant else {
+                                panic!("expected coding variant");
+                            };
+                            let boundary = UncertainBoundary::range(start.clone(), end.clone());
+                            if replace_start {
+                                v.loc_edit.location.start = boundary;
+                            } else {
+                                v.loc_edit.location.end = boundary;
+                            }
+                            assert_eq!(
+                                coding_variant_consequence(variant),
+                                Consequence::Unknown,
+                                "special {special}, companion {other:?}, replace_start={replace_start}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A non-insertion is wholly in a UTR only when both of its boundaries
+    /// are known to be: an uncertain coding start (`(300_301)`) with a 3' UTR
+    /// end does not make the deletion a 3' UTR variant, nor is its length
+    /// known well enough to make a frame call across the stop codon.
+    #[test]
+    fn test_utr_call_needs_both_boundaries() {
+        assert_eq!(
+            coding_consequence("NM_000088.3:c.(300_301)_*2del"),
+            Consequence::Unknown
+        );
+        assert_eq!(
+            coding_consequence("NM_000088.3:c.-2_(1_2)del"),
+            Consequence::InframeDeletion
+        );
+        // Exact UTR points and ranges are still UTR variants.
+        assert_eq!(
+            coding_consequence("NM_000088.3:c.*2del"),
+            Consequence::ThreePrimeUtr
+        );
+        assert_eq!(
+            coding_consequence("NM_000088.3:c.-3_-2del"),
+            Consequence::FivePrimeUtr
+        );
+    }
+
+    #[test]
+    fn test_bounded_endpoints_establish_wholly_utr_consequences() {
+        for (location, expected) in [
+            ("(*1_*2)_*5", Consequence::ThreePrimeUtr),
+            ("*1_(*4_*5)", Consequence::ThreePrimeUtr),
+            ("(*1_*2)_(*4_*5)", Consequence::ThreePrimeUtr),
+            ("(*1_*5)", Consequence::ThreePrimeUtr),
+            ("(-5_-4)_-1", Consequence::FivePrimeUtr),
+            ("-5_(-2_-1)", Consequence::FivePrimeUtr),
+            ("(-5_-4)_(-2_-1)", Consequence::FivePrimeUtr),
+            ("(-5_-1)", Consequence::FivePrimeUtr),
+        ] {
+            for edit in ["del", "delinsA", "dup", "inv", "="] {
+                let input = format!("NM_000088.3:c.{location}{edit}");
+                assert_eq!(coding_consequence(&input), expected, "{input}");
+            }
+        }
+        // A UTR bound cannot classify an unknown or mixed-zone opposite bound.
+        for (location, expected) in [
+            ("(*1_?)_*5", Consequence::Unknown),
+            ("(?_*2)_*5", Consequence::Unknown),
+            ("(-5_?)_-1", Consequence::Unknown),
+            ("(?_-2)_-1", Consequence::Unknown),
+            ("(-5_2)_-1", Consequence::InframeDeletion),
+        ] {
+            let input = format!("NM_000088.3:c.{location}del");
+            assert_eq!(coding_consequence(&input), expected, "{input}");
+        }
+        for (input, expected) in [
+            ("NM_000088.3:c.?_*2insA", Consequence::ThreePrimeUtr),
+            ("NM_000088.3:c.-2_?insA", Consequence::FivePrimeUtr),
+        ] {
+            assert_eq!(coding_consequence(input), expected, "{input}");
         }
     }
 
