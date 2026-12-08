@@ -1,7 +1,8 @@
 //! Multi-transcript projection.
 //!
 //! Project genomic variants onto all overlapping transcripts to generate
-//! corresponding c./n. variants.
+//! corresponding `c.` variants. Only coding transcripts are projected: a
+//! transcript with no CDS has no `c.` axis, so it is skipped.
 
 use crate::data::cdot::CdotMapper;
 use crate::data::mapping::{CoordinateMapper, MappingInfo};
@@ -51,18 +52,19 @@ pub struct TranscriptProjection {
 }
 
 impl TranscriptProjection {
-    /// Format as HGVS c./n. string.
+    /// Format as an HGVS `c.` string.
+    ///
+    /// Always the `c.` axis: `cds_position` is CDS-relative by construction,
+    /// because `genome_to_cds` declines a transcript with no CDS, so no
+    /// projection exists for a non-coding transcript. The region flags in
+    /// `mapping_info` cannot pick the axis, because an intronic position inside
+    /// the CDS has none of them set.
+    ///
+    /// This does not consult `cds_start_incomplete`: like the rest of this
+    /// module it renders a `c.` position for such a transcript, where
+    /// `VariantProjector` declines the coding axis (W5004).
     pub fn to_hgvs_string(&self) -> String {
-        let coord_type =
-            if self.mapping_info.in_cds || self.mapping_info.in_5utr || self.mapping_info.in_3utr {
-                "c"
-            } else {
-                "n"
-            };
-        format!(
-            "{}:{}.{}",
-            self.transcript_id, coord_type, self.cds_position
-        )
+        format!("{}:c.{}", self.transcript_id, self.cds_position)
     }
 }
 
@@ -190,10 +192,10 @@ impl Projector {
                     projections.push(projection);
                 }
                 Err(_) => {
-                    // The mapper refused this transcript (no CDS, inverted CDS
-                    // bounds, an alignment gap, ...). Intronic positions map, and
-                    // the overlap query above never yields one whose span misses
-                    // `pos`. Skip it.
+                    // The mapper declined this transcript (no CDS, inverted CDS
+                    // bounds, an alignment gap, ...), so it has no `c.`
+                    // projection here; skip it. Intronic positions map, and the
+                    // overlap query above never yields one whose span misses `pos`.
                     continue;
                 }
             }
@@ -507,8 +509,131 @@ mod tests {
             .project_to_transcript("chr1", 1050, "NM_000001.1")
             .unwrap();
 
-        let hgvs = result.to_hgvs_string();
-        assert!(hgvs.starts_with("NM_000001.1:"));
-        assert!(hgvs.contains("."));
+        assert_eq!(result.to_hgvs_string(), "NM_000001.1:c.1");
+    }
+
+    /// Every projection is CDS-relative (`genome_to_cds` declines a transcript
+    /// with no CDS), so it renders on the `c.` axis for exonic positions in
+    /// each region and for intronic ones. An intron inside the CDS used to
+    /// render as `n.`, because the intronic arm clears `in_cds` and sets no
+    /// other region flag.
+    ///
+    /// Introns in the 3'UTR (#2325) and positions outside the transcript span
+    /// (#2332) have their own fixes and tests; this pins only the axis.
+    #[test]
+    fn to_hgvs_string_is_on_the_c_axis_for_exonic_and_intronic_positions() {
+        let projector = Projector::new(create_test_mapper());
+        // NM_000001.1: exons genome [1000,1100) [2000,2200) [3000,3150) = tx
+        // [0,100) [100,300) [300,450); CDS tx [50,400), so c.1 is genome 1050,
+        // c.50 is genome 1099 (last base of exon 1) and c.*6 is genome 3105.
+        for (pos, expected) in [
+            (1050, "NM_000001.1:c.1"),
+            (1020, "NM_000001.1:c.-30"),
+            (3105, "NM_000001.1:c.*6"),
+            // Intron 1 is inside the CDS: its 5' half anchors on exon 1's last
+            // base (c.50+N), its 3' half on exon 2's first base (c.51-N).
+            (1101, "NM_000001.1:c.50+2"),
+            (1500, "NM_000001.1:c.50+401"),
+            (1999, "NM_000001.1:c.51-1"),
+        ] {
+            let projection = projector
+                .project_to_transcript("chr1", pos, "NM_000001.1")
+                .unwrap_or_else(|e| panic!("genome {pos}: {e}"));
+            assert_eq!(projection.to_hgvs_string(), expected, "genome {pos}");
+        }
+    }
+
+    /// A single-transcript projector over `tx`, registered as `id`.
+    fn projector_with(id: &str, tx: CdotTranscript) -> Projector {
+        let mut cdot = CdotMapper::new();
+        cdot.add_transcript(id.to_string(), tx);
+        Projector::new(cdot)
+    }
+
+    /// A `chr1` transcript with the given strand, exons and CDS (`None` makes
+    /// it non-coding).
+    fn coding_tx(strand: Strand, exons: Vec<[u64; 4]>, cds: Option<(u64, u64)>) -> CdotTranscript {
+        CdotTranscript {
+            cds_start_incomplete: false,
+            gene_name: Some("TESTGENE".to_string()),
+            contig: "chr1".to_string(),
+            strand,
+            exons,
+            cds_start: cds.map(|c| c.0),
+            cds_end: cds.map(|c| c.1),
+            gene_id: None,
+            protein: None,
+            exon_cigars: Vec::new(),
+        }
+    }
+
+    /// An intron inside the 5'UTR and an intron inside the CDS on the minus
+    /// strand render on the `c.` axis too, numbered from the flanking exon.
+    #[test]
+    fn to_hgvs_string_is_on_the_c_axis_for_5utr_and_minus_strand_introns() {
+        let plus_exons = vec![
+            [1000, 1100, 0, 100],
+            [2000, 2200, 100, 300],
+            [3000, 3150, 300, 450],
+        ];
+        // CDS tx [150, 350): exon 1 (tx [0, 100)) is all 5'UTR, so intron 1
+        // lies in the 5'UTR. tx 99 is c.-51 and tx 100 is c.-50.
+        let utr5 = projector_with(
+            "NM_UTR5.1",
+            coding_tx(Strand::Plus, plus_exons, Some((150, 350))),
+        );
+        // Minus strand: exon 1 is genome [3000, 3150) = tx [0, 150) and exon 2
+        // genome [2000, 2200) = tx [150, 350). CDS tx [50, 400), so tx 149
+        // (genome 3000) is c.100 and tx 150 (genome 2199) is c.101.
+        let minus = projector_with(
+            "NM_MINUS.1",
+            coding_tx(
+                Strand::Minus,
+                vec![
+                    [3000, 3150, 0, 150],
+                    [2000, 2200, 150, 350],
+                    [1000, 1100, 350, 450],
+                ],
+                Some((50, 400)),
+            ),
+        );
+        for (projector, id, pos, expected) in [
+            (&utr5, "NM_UTR5.1", 1101, "NM_UTR5.1:c.-51+2"),
+            (&utr5, "NM_UTR5.1", 1999, "NM_UTR5.1:c.-50-1"),
+            (&minus, "NM_MINUS.1", 2999, "NM_MINUS.1:c.100+1"),
+            (&minus, "NM_MINUS.1", 2200, "NM_MINUS.1:c.101-1"),
+        ] {
+            let projection = projector
+                .project_to_transcript("chr1", pos, id)
+                .unwrap_or_else(|e| panic!("{id} genome {pos}: {e}"));
+            assert_eq!(projection.to_hgvs_string(), expected, "{id} genome {pos}");
+        }
+    }
+
+    /// `to_hgvs_string` always renders `c.` on the premise that no projection
+    /// exists for a transcript with no CDS. Pin that premise on both mapping
+    /// arms: an exonic and an intronic position on a non-coding transcript are
+    /// declined by `project_to_transcript` and left out of `project`.
+    #[test]
+    fn a_non_coding_transcript_is_never_projected() {
+        let projector = projector_with(
+            "NR_000001.1",
+            coding_tx(
+                Strand::Plus,
+                vec![[1000, 1100, 0, 100], [2000, 2200, 100, 300]],
+                None,
+            ),
+        );
+        for pos in [1050, 1500] {
+            match projector.project_to_transcript("chr1", pos, "NR_000001.1") {
+                Err(FerroError::InvalidCoordinates { .. }) => {}
+                other => panic!("genome {pos}: expected InvalidCoordinates, got {other:?}"),
+            }
+            let all = projector.project("chr1", pos).unwrap();
+            assert!(
+                all.projections.is_empty(),
+                "genome {pos}: a non-coding transcript must not be projected"
+            );
+        }
     }
 }
