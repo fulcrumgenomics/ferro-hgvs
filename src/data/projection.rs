@@ -169,7 +169,14 @@ impl Projector {
         let mut projections = Vec::new();
 
         for (tx_id, tx) in transcripts {
-            match self.mapper.genome_to_cds(tx_id, &genome_pos) {
+            // Map against the record the overlap query returned, not one
+            // looked up by accession: for a secondary-build contig the query
+            // answers with that build's record, and `genome_to_cds` would number
+            // the position against the primary build's exons instead (#2332).
+            match self
+                .mapper
+                .genome_to_cds_for_transcript(tx_id, tx, &genome_pos)
+            {
                 Ok(result) => {
                     let projection = TranscriptProjection {
                         transcript_id: tx_id.to_string(),
@@ -183,8 +190,10 @@ impl Projector {
                     projections.push(projection);
                 }
                 Err(_) => {
-                    // Position might be in intron or outside CDS
-                    // Skip this transcript
+                    // The mapper refused this transcript (no CDS, inverted CDS
+                    // bounds, an alignment gap, ...). Intronic positions map, and
+                    // the overlap query above never yields one whose span misses
+                    // `pos`. Skip it.
                     continue;
                 }
             }
@@ -201,6 +210,10 @@ impl Projector {
     }
 
     /// Project to a specific transcript only.
+    ///
+    /// Unlike [`project`](Self::project) this does no overlap check, so a
+    /// position outside the transcript's span reaches the mapper, which refuses
+    /// it with [`FerroError::InvalidCoordinates`] (#2332).
     pub fn project_to_transcript(
         &self,
         _contig: &str,
@@ -363,6 +376,89 @@ mod tests {
 
         assert_eq!(result.transcript_id, "NM_000001.1");
         assert_eq!(result.gene_symbol, Some("TESTGENE".to_string()));
+    }
+
+    /// #2332: `project_to_transcript` does no overlap check of its own, so a
+    /// position in a transcript's flank used to come back as an intron offset
+    /// off the terminal exon (`NM_000001.1` g.999 -> `c.-50-1`, g.3150 ->
+    /// `c.*350+51`, whose `*350` anchor is the separate #2325). It is now
+    /// refused. `project` does not reach the guard for such a position: its
+    /// overlap query excludes a transcript whose span misses the position. A
+    /// real intron position still projects.
+    #[test]
+    fn test_project_to_transcript_refuses_a_flanking_position() {
+        let projector = Projector::new(create_test_mapper());
+
+        for pos in [999, 3150] {
+            let result = projector.project_to_transcript("chr1", pos, "NM_000001.1");
+            match result {
+                Err(FerroError::InvalidCoordinates { msg }) => assert!(
+                    msg.contains("outside the span of"),
+                    "g.{pos}: refused, but not by the out-of-span guard: {msg}"
+                ),
+                other => panic!(
+                    "g.{pos} is outside NM_000001.1 and must be refused, got {:?}",
+                    other.map(|p| p.to_hgvs_string())
+                ),
+            }
+            assert!(
+                projector
+                    .mapper()
+                    .find_overlapping_transcripts("chr1", pos)
+                    .is_empty(),
+                "g.{pos}: the overlap query must exclude every transcript"
+            );
+        }
+
+        let intronic = projector
+            .project_to_transcript("chr1", 1500, "NM_000001.1")
+            .unwrap();
+        assert_eq!(intronic.cds_position.to_string(), "50+401");
+        assert!(intronic.mapping_info.is_intronic);
+    }
+
+    /// #2332: on a secondary-build contig the overlap query answers with that
+    /// build's record. `project` used to map the hit by accession, i.e. against
+    /// the primary build's exons, so a GRCh37 position inside the GRCh37 exon
+    /// was numbered as an intron offset off the GRCh38 exon; with the span
+    /// guard that became a refusal and the transcript vanished from the
+    /// fan-out. It must map against the record the query returned.
+    #[test]
+    fn test_project_maps_a_secondary_build_hit_against_its_own_record() {
+        let json = r#"
+        {
+            "transcripts": {
+                "NM_MB.1": {
+                    "gene_name": "MB",
+                    "genome_builds": {
+                        "GRCh37": {
+                            "contig": "NC_000001.10",
+                            "strand": "+",
+                            "exons": [[10000, 10010, 1, 0, 10, "M10"]]
+                        },
+                        "GRCh38": {
+                            "contig": "NC_000001.11",
+                            "strand": "+",
+                            "exons": [[20000, 20010, 1, 0, 10, "M10"]]
+                        }
+                    },
+                    "start_codon": 0,
+                    "stop_codon": 10
+                }
+            }
+        }
+        "#;
+        let cdot = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+        let projector = Projector::new(cdot);
+        for (contig, pos) in [("NC_000001.10", 10005), ("NC_000001.11", 20005)] {
+            let result = projector.project(contig, pos).unwrap();
+            let hgvs: Vec<String> = result
+                .projections
+                .iter()
+                .map(|p| p.to_hgvs_string())
+                .collect();
+            assert_eq!(hgvs, ["NM_MB.1:c.5"], "{contig}:g.{pos}");
+        }
     }
 
     #[test]

@@ -180,6 +180,13 @@ impl CoordinateMapper {
     /// # Returns
     ///
     /// The CDS position and mapping information.
+    ///
+    /// # Errors
+    ///
+    /// [`FerroError::InvalidCoordinates`] when `genome_pos` lies before the
+    /// transcript's first exon or after its last: that is flanking sequence,
+    /// which a transcript cannot describe (#2332). A position between two exons
+    /// is intronic and maps to an offset position.
     pub fn genome_to_cds(
         &self,
         transcript_id: &str,
@@ -198,6 +205,11 @@ impl CoordinateMapper {
     /// [`genome_to_cds`](Self::genome_to_cds) — exposed so call sites that
     /// computed an `Option<&str>` build hint once can pass it through
     /// without branching on `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`genome_to_cds`](Self::genome_to_cds), against the span of the
+    /// requested build's alignment.
     pub fn genome_to_cds_on_build(
         &self,
         transcript_id: &str,
@@ -212,6 +224,23 @@ impl CoordinateMapper {
             id: transcript_id.to_string(),
         })?;
 
+        self.genome_to_cds_for_transcript(transcript_id, tx, genome_pos)
+    }
+
+    /// [`genome_to_cds`](Self::genome_to_cds) against a transcript record the
+    /// caller already holds, rather than one looked up by accession.
+    ///
+    /// [`CdotMapper::transcripts_at_position`] answers a secondary-build contig
+    /// with that build's record, which `get_transcript` (primary build only)
+    /// would not return. Mapping such a hit by accession numbers the position
+    /// against the wrong build's exons, so a caller holding the record passes
+    /// it here instead.
+    pub(crate) fn genome_to_cds_for_transcript(
+        &self,
+        transcript_id: &str,
+        tx: &CdotTranscript,
+        genome_pos: &GenomePos,
+    ) -> Result<MappingResult<CdsPos>, FerroError> {
         let (cds_pos, info) = self.genome_pos_to_cds_pos(tx, genome_pos, transcript_id)?;
 
         Ok(MappingResult {
@@ -221,6 +250,12 @@ impl CoordinateMapper {
     }
 
     /// Convert a genomic interval to a CDS interval.
+    ///
+    /// # Errors
+    ///
+    /// As [`genome_to_cds`](Self::genome_to_cds), for either end: an interval
+    /// with an end outside the transcript's span is refused with
+    /// [`FerroError::InvalidCoordinates`].
     pub fn genome_interval_to_cds(
         &self,
         transcript_id: &str,
@@ -635,8 +670,42 @@ impl CoordinateMapper {
             let cds_pos = CdotTranscript::cds_pos_from_region(cds_region);
             Ok((cds_pos, info))
         } else {
-            // Position is intronic - find the nearest exon boundary
+            // Not exonic. Only a position *between* two exons is intronic. One
+            // before the first exon or after the last is transcript flank, and
+            // the nearest-exon search below would still number it as an intron
+            // off the terminal exon and flag it `is_intronic` (#2332): NM_TEST.1
+            // g.900 came back as `c.-50-100`, NM_MINUS.1 g.3200 as `c.-50-51`.
+            // The spec does not allow describing such a position against the
+            // transcript (background/numbering.md:43-44; refseq.md:46 puts the
+            // 5' and 3' flanks outside it), and names this very shape as wrong:
+            // "and not ... `LRG_199t1:c.-244-147T>C`" (consultation/
+            // open-issues.md:249-251). So decline. The `convert` mapper's
+            // `genomic_to_cds_intronic` declines the same input (as a
+            // `ConversionError`; this function's out-of-range refusals are
+            // `InvalidCoordinates`).
+            //
+            // This is the g. -> c. direction only. `cds_pos_to_genome_pos` still
+            // extends a 5'UTR `c.` input past the modeled transcript start into
+            // the flank (#851): that reads a `c.` someone wrote against an
+            // NG_/LRG_ parent, which may number linearly into the flank
+            // (open-issues.md:251 accepts `LRG_199t1:c.-391T>C`). Here ferro
+            // would be the one writing the `c.`, against a bare transcript
+            // model, so it does not invent a flank position.
             let exons = tx.get_exons();
+            if let Some((span_start, span_end)) = tx.genome_span() {
+                if genome_pos.base < span_start || genome_pos.base >= span_end {
+                    return Err(FerroError::InvalidCoordinates {
+                        msg: format!(
+                            "genomic position {} is outside the span of {transcript_id} \
+                             [{span_start}, {span_end}); a transcript cannot describe its \
+                             flanking sequence",
+                            genome_pos.base
+                        ),
+                    });
+                }
+            }
+
+            // Position is intronic - find the nearest exon boundary
             let mut best_distance: Option<i64> = None;
             let mut best_exon: Option<usize> = None;
             let mut is_after_exon = false;
@@ -1044,6 +1113,163 @@ mod tests {
             end.base,
             end.offset.unwrap_or(0),
         );
+    }
+
+    /// Assert `result` is the out-of-span refusal from `genome_pos_to_cds_pos`
+    /// against the half-open genomic `span` (as the message renders it),
+    /// matched on the message so another `InvalidCoordinates` site cannot
+    /// satisfy it and a wrongly computed span cannot either.
+    fn assert_out_of_span<T: std::fmt::Debug>(
+        result: Result<T, FerroError>,
+        span: &str,
+        row: &str,
+    ) {
+        match result {
+            Err(FerroError::InvalidCoordinates { msg }) => {
+                assert!(
+                    msg.contains("outside the span of"),
+                    "{row}: refused, but not by the out-of-span guard: {msg}"
+                );
+                assert!(msg.contains(span), "{row}: expected span {span} in: {msg}");
+            }
+            other => panic!("{row}: a flanking position must be refused, got {other:?}"),
+        }
+    }
+
+    /// #2332: a genomic position before the first exon or after the last is
+    /// transcript flank, not intron, and a transcript cannot describe it
+    /// (background/numbering.md:44, refseq.md:46). Before the fix every row
+    /// here came back as an intron offset off the terminal exon with
+    /// `is_intronic = true`, e.g. NM_TEST.1 g.900 -> `c.-50-100` and
+    /// NM_MINUS.1 g.3200 -> `c.-50-51`. Both strands, both ends, and the first
+    /// base past each terminal edge (g.999 and g.3150), which pins the guard's
+    /// outer boundary against an off-by-one.
+    #[test]
+    fn genome_to_cds_declines_positions_outside_the_transcript_span() {
+        let mapper = create_test_mapper();
+        // Both transcripts span genome [1000, 3150): g.1000 through g.3149.
+        for tx in ["NM_TEST.1", "NM_MINUS.1"] {
+            for g in [1, 900, 999, 3150, 3200, 1_000_000] {
+                assert_out_of_span(
+                    mapper.genome_to_cds(tx, &GenomePos::new(g)),
+                    "[1000, 3150)",
+                    &format!("{tx} g.{g}"),
+                );
+            }
+        }
+    }
+
+    /// #2332 on a multi-build record: the span is the requested build's
+    /// alignment, not the primary build's. The record loads at genome
+    /// [10001, 10011) on GRCh37 and [20001, 20011) on GRCh38 (primary), so each
+    /// build maps its own exon and refuses the other build's.
+    #[test]
+    fn genome_to_cds_on_build_checks_the_span_of_the_requested_build() {
+        let json = r#"
+        {
+            "transcripts": {
+                "NM_MB.1": {
+                    "gene_name": "MB",
+                    "genome_builds": {
+                        "GRCh37": {
+                            "contig": "NC_000001.10",
+                            "strand": "+",
+                            "exons": [[10000, 10010, 1, 0, 10, "M10"]]
+                        },
+                        "GRCh38": {
+                            "contig": "NC_000001.11",
+                            "strand": "+",
+                            "exons": [[20000, 20010, 1, 0, 10, "M10"]]
+                        }
+                    },
+                    "start_codon": 0,
+                    "stop_codon": 10
+                }
+            }
+        }
+        "#;
+        let cdot = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+        let mapper = CoordinateMapper::new(cdot);
+        for (build, inside, outside, span) in [
+            ("GRCh37", 10005, 20005, "[10001, 10011)"),
+            ("GRCh38", 20005, 10005, "[20001, 20011)"),
+        ] {
+            let mapped = mapper
+                .genome_to_cds_on_build("NM_MB.1", &GenomePos::new(inside), Some(build))
+                .unwrap_or_else(|e| panic!("{build} g.{inside}: {e:?}"));
+            assert_eq!(mapped.variant.to_string(), "5", "{build} g.{inside}");
+            assert_out_of_span(
+                mapper.genome_to_cds_on_build("NM_MB.1", &GenomePos::new(outside), Some(build)),
+                span,
+                &format!("{build} g.{outside}"),
+            );
+        }
+    }
+
+    /// #2332: an interval with either end in the flank is refused, on both
+    /// strands, including one that covers the whole transcript.
+    #[test]
+    fn genome_interval_to_cds_declines_an_end_outside_the_transcript_span() {
+        let mapper = create_test_mapper();
+        for tx in ["NM_TEST.1", "NM_MINUS.1"] {
+            for (start, end) in [(900, 1050), (3100, 3200), (900, 3200)] {
+                let interval = GenomeInterval::new(GenomePos::new(start), GenomePos::new(end));
+                assert_out_of_span(
+                    mapper.genome_interval_to_cds(tx, &interval),
+                    "[1000, 3150)",
+                    &format!("{tx} g.{start}_{end}"),
+                );
+            }
+        }
+    }
+
+    /// #2332 boundary: the outermost base of each terminal exon is inside the
+    /// transcript and still maps, as an exonic UTR position, on both strands.
+    /// The guard runs only on the non-exonic branch, so this catches a guard
+    /// moved ahead of the exonic lookup; the g.999 / g.3150 rows above catch an
+    /// off-by-one at the outer edge.
+    #[test]
+    fn genome_to_cds_maps_the_outermost_base_of_each_terminal_exon() {
+        let mapper = create_test_mapper();
+        for (tx, g, expected) in [
+            ("NM_TEST.1", 1000, "-50"),
+            ("NM_TEST.1", 3149, "*50"),
+            ("NM_MINUS.1", 3149, "-50"),
+            ("NM_MINUS.1", 1000, "*50"),
+        ] {
+            let row = format!("{tx} g.{g}");
+            let result = mapper
+                .genome_to_cds(tx, &GenomePos::new(g))
+                .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            assert_eq!(result.variant.to_string(), expected, "{row}");
+            assert!(!result.info.is_intronic, "{row}: exonic, not intronic");
+        }
+    }
+
+    /// #2332 discriminator: the out-of-span guard must not touch real introns.
+    /// Each intron's first and last base on both strands keeps its intron-style
+    /// position (values measured before the fix, unchanged by it). A wider fix
+    /// that declined every non-exonic position fails here.
+    #[test]
+    fn genome_to_cds_still_numbers_positions_between_exons_as_intronic() {
+        let mapper = create_test_mapper();
+        for (tx, g, expected) in [
+            ("NM_TEST.1", 1100, "50+1"),
+            ("NM_TEST.1", 1999, "51-1"),
+            ("NM_TEST.1", 2200, "250+1"),
+            ("NM_TEST.1", 2999, "251-1"),
+            ("NM_MINUS.1", 2999, "100+1"),
+            ("NM_MINUS.1", 2200, "101-1"),
+            ("NM_MINUS.1", 1999, "300+1"),
+            ("NM_MINUS.1", 1100, "301-1"),
+        ] {
+            let row = format!("{tx} g.{g}");
+            let result = mapper
+                .genome_to_cds(tx, &GenomePos::new(g))
+                .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            assert_eq!(result.variant.to_string(), expected, "{row}");
+            assert!(result.info.is_intronic, "{row}: is_intronic");
+        }
     }
 
     fn cds(base: i64) -> CdsPos {
