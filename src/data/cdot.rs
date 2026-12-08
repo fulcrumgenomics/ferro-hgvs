@@ -1718,7 +1718,9 @@ impl CdotTranscript {
     /// Translate an already-resolved exonic [`CdsPosition`] into a [`CdsPos`].
     ///
     /// This is the pure region→coordinate step shared by
-    /// [`Self::cds_pos_from_tx_pos`] and the genome→cds mapping. It performs no
+    /// [`Self::cds_pos_from_tx_pos`] and the genome→cds mapping, which also uses
+    /// it for an intronic position's exon-boundary anchor before setting the
+    /// intron offset, so exonic and intronic names agree on every region. It performs no
     /// exon-bounds check, so callers that derive `tx_pos` from CIGAR-unaware
     /// offset arithmetic (e.g.
     /// [`crate::data::mapping::CoordinateMapper::genome_pos_to_cds_pos`], where a
