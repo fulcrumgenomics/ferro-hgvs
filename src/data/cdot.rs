@@ -1353,6 +1353,15 @@ impl CdotTranscript {
             .collect()
     }
 
+    /// Genomic extent `(min exon start, max exon end)` of this record, half-open
+    /// like each exon's own `[genome_start, genome_end)`. `None` with no exons.
+    /// Order-independent, so it holds for either strand's exon order.
+    pub fn genome_span(&self) -> Option<(u64, u64)> {
+        let start = self.exons.iter().map(|e| e[0]).min()?;
+        let end = self.exons.iter().map(|e| e[1]).max()?;
+        Some((start, end))
+    }
+
     /// Get total transcript length (sum of exon lengths).
     pub fn transcript_length(&self) -> u64 {
         self.exons.iter().map(|e| e[3] - e[2]).sum()
@@ -3900,8 +3909,7 @@ impl CdotMapper {
             return self.transcript_genome_span(transcript_id);
         }
         let tx = self.get_transcript_on_build(transcript_id, build)?;
-        let min = tx.exons.iter().map(|e| e[0]).min()?;
-        let max = tx.exons.iter().map(|e| e[1]).max()?;
+        let (min, max) = tx.genome_span()?;
         // Decline a degenerate span, matching the primary-build path
         // (`build_transcript_genome_spans` -> `bounds_of_archived`) so the two
         // build routes cannot disagree about a zero-width transcript.
