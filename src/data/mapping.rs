@@ -569,9 +569,9 @@ impl CoordinateMapper {
     /// On an inverted record the 5'UTR and 3'UTR halves overlap, so one
     /// transcript position carries two names and any answer picks one of them
     /// arbitrarily. `tx_to_cds` states no ordering precondition, so on such a
-    /// record every arm is reachable — the intronic 3'UTR arm merely happened to
-    /// underflow first (#1877), while the exonic arm returned a confidently-wrong
-    /// `c.*N`. `merge.rs`'s `ordered_cds_bounds` refuses the same condition on
+    /// record every arm is reachable — the intronic 3'UTR arm, which then
+    /// computed a bare `cds_end - cds_start`, merely happened to underflow first
+    /// (#1877), while the exonic arm returned a confidently-wrong `c.*N`. `merge.rs`'s `ordered_cds_bounds` refuses the same condition on
     /// the same ground; validating once here keeps this conversion from being
     /// one more place that resolves the ambiguity per-arm.
     ///
@@ -802,66 +802,22 @@ impl CoordinateMapper {
                     }
                 };
 
-                // Convert boundary position to CDS
+                // Convert boundary position to CDS. The anchor is the exon base
+                // at the boundary, so its CDS name is exactly what the exonic
+                // path gives that base (`c.N`, `c.-N` or `c.*N`) with the signed
+                // intron distance as the offset. Reusing the exonic translation
+                // keeps the three regions from drifting apart: the 3'UTR arm used
+                // to be hand-built separately and anchored on the last CDS base
+                // instead of the exon edge (#2325).
                 if let Some(cds_region) = cds_region {
                     match cds_region {
-                        CdsPosition::FivePrimeUtr(utr_offset) => {
-                            info.in_5utr = true;
-                            Ok((
-                                CdsPos {
-                                    base: -utr_offset,
-                                    offset: Some(offset),
-                                    utr3: false,
-                                    special: None,
-                                },
-                                info,
-                            ))
-                        }
-                        CdsPosition::Cds(pos) => {
-                            info.in_cds = false; // In intron, not CDS
-                            Ok((
-                                CdsPos {
-                                    base: pos,
-                                    offset: Some(offset),
-                                    utr3: false,
-                                    special: None,
-                                },
-                                info,
-                            ))
-                        }
-                        CdsPosition::ThreePrimeUtr(utr_offset) => {
-                            info.in_3utr = true;
-                            // Both bounds are necessarily `Some` here — `tx_to_cds`
-                            // returns `None` unless both are set, and that `None`
-                            // became the `InvalidCoordinates` above — so the
-                            // fallbacks are unreachable rather than load-bearing.
-                            let cds_end = tx.cds_end.unwrap_or(0);
-                            let cds_start = tx.cds_start.unwrap_or(0);
-                            // `cds_end >= cds_start` here: an inverted record is
-                            // refused up front by `reject_inverted_cds` (#1894),
-                            // which runs before any arm — so this subtraction, once
-                            // a bare `u64` underflow that wrapped into a negative
-                            // `base` flagged `utr3` (#1877), can no longer
-                            // underflow. The guard lives at the top rather than in
-                            // this one arm so every arm and both directions decline
-                            // an inverted record identically, instead of this being
-                            // the single place that happened to notice it.
-                            debug_assert!(
-                                cds_end >= cds_start,
-                                "reject_inverted_cds must run before this arm",
-                            );
-                            let last_cds_pos = (cds_end - cds_start) as i64;
-                            Ok((
-                                CdsPos {
-                                    base: last_cds_pos,
-                                    offset: Some(utr_offset + offset),
-                                    utr3: true,
-                                    special: None,
-                                },
-                                info,
-                            ))
-                        }
+                        CdsPosition::FivePrimeUtr(_) => info.in_5utr = true,
+                        CdsPosition::Cds(_) => info.in_cds = false, // In intron, not CDS
+                        CdsPosition::ThreePrimeUtr(_) => info.in_3utr = true,
                     }
+                    let mut cds_pos = CdotTranscript::cds_pos_from_region(cds_region);
+                    cds_pos.offset = Some(offset);
+                    Ok((cds_pos, info))
                 } else {
                     Err(FerroError::InvalidCoordinates {
                         msg: format!(
@@ -1010,6 +966,84 @@ mod tests {
         assert_eq!(result.variant.base, 1);
         assert!(result.variant.offset.is_none());
         assert!(result.info.in_cds);
+    }
+
+    /// `create_test_mapper` with `cds_end` moved into an earlier exon on the
+    /// given transcript, so an intron lies inside the 3'UTR.
+    fn utr3_intron_mapper(id: &str, cds_end: u64) -> CoordinateMapper {
+        let mut mapper = create_test_mapper();
+        let mut tx = mapper.cdot.get_transcript(id).unwrap().clone();
+        tx.cds_end = Some(cds_end);
+        mapper.cdot.add_transcript(id.to_string(), tx);
+        mapper
+    }
+
+    /// #2325: a 3'UTR intronic position is numbered from the flanking exon
+    /// edge, `c.*N+M` after the upstream exon and `c.*N-M` before the
+    /// downstream one, and maps back to the same genome position.
+    #[test]
+    fn test_genome_to_cds_intronic_3utr_round_trip() {
+        for (id, cds_end, genome, base, offset) in [
+            // Plus: exon 1 is tx [0, 100), exon 2 tx [100, 300) at genome 2000.
+            ("NM_TEST.1", 80, 1100, 20, 1),
+            ("NM_TEST.1", 80, 1999, 21, -1),
+            // CDS ends exactly at the exon 1 edge: the downstream anchor is c.*1.
+            ("NM_TEST.1", 100, 1999, 1, -1),
+            // Minus: exon 1 is tx [0, 150) at genome 3000, exon 2 tx [150, 350)
+            // at genome 2000.
+            ("NM_MINUS.1", 140, 2999, 10, 1),
+            ("NM_MINUS.1", 140, 2200, 11, -1),
+            ("NM_MINUS.1", 150, 2200, 1, -1),
+        ] {
+            let row = format!("{id} cds_end {cds_end} genome {genome}");
+            let mapper = utr3_intron_mapper(id, cds_end);
+            let genome_pos = GenomePos::new(genome);
+            let mapped = mapper
+                .genome_to_cds(id, &genome_pos)
+                .unwrap_or_else(|e| panic!("{row}: {e}"));
+            let mut expected = CdsPos::utr3(base);
+            expected.offset = Some(offset);
+            assert_eq!(mapped.variant, expected, "{row}");
+            assert!(mapped.info.is_intronic, "{row}: is_intronic");
+            assert!(mapped.info.in_3utr, "{row}: in_3utr");
+            assert!(
+                !mapped.info.in_cds && !mapped.info.in_5utr,
+                "{row}: only in_3utr"
+            );
+            assert_eq!(
+                mapped.info.splice_distance,
+                Some(offset.abs()),
+                "{row}: splice_distance"
+            );
+            assert_eq!(
+                mapper
+                    .cds_to_genome(id, &mapped.variant)
+                    .unwrap_or_else(|e| panic!("{row}: back to genome: {e}"))
+                    .variant,
+                genome_pos,
+                "{row}: round trip"
+            );
+        }
+    }
+
+    /// #2325, interval entry point on the minus strand: both endpoints of an
+    /// interval spanning a 3'UTR exon are anchored on their own exon edge and
+    /// come out in transcript order.
+    #[test]
+    fn test_genome_interval_to_cds_intronic_3utr_minus() {
+        // cds_end 140: exon 2 (genome [2000, 2200), tx [150, 350)) is all 3'UTR,
+        // c.*11 at genome 2199 and c.*210 at genome 2000.
+        let mapper = utr3_intron_mapper("NM_MINUS.1", 140);
+        let interval = GenomeInterval::new(GenomePos::new(1995), GenomePos::new(2205));
+        let mapped = mapper
+            .genome_interval_to_cds("NM_MINUS.1", &interval)
+            .unwrap();
+        let mut start = CdsPos::utr3(11);
+        start.offset = Some(-6);
+        let mut end = CdsPos::utr3(210);
+        end.offset = Some(5);
+        assert_eq!(mapped.variant.start.inner(), Some(&start));
+        assert_eq!(mapped.variant.end.inner(), Some(&end));
     }
 
     #[test]
@@ -1309,11 +1343,9 @@ mod tests {
     /// refactor that splits either one would otherwise be free to drop it on a
     /// single arm.
     ///
-    /// One arm is absent, and its absence is structural rather than an
-    /// oversight: both of `create_test_mapper`'s transcripts put `cds_end`
-    /// inside their last exon, so no intron flanks a 3'UTR boundary and the
-    /// intronic-3'UTR arm — the one carrying the inverted-CDS refusal — is
-    /// unreachable from this fixture. Reaching it needs a third transcript.
+    /// `create_test_mapper`'s transcripts put `cds_end` inside their last exon,
+    /// so the intronic-3'UTR rows use a copy whose `cds_end` is moved into an
+    /// earlier exon (`utr3_intron_mapper`), which puts an intron in the 3'UTR.
     #[test]
     fn every_mapping_success_reports_the_transcript_it_used() {
         let mapper = create_test_mapper();
@@ -1400,6 +1432,22 @@ mod tests {
                         "NM_MINUS.1",
                         &GenomeInterval::new(GenomePos::new(1995), GenomePos::new(2205)),
                     )
+                    .unwrap()
+                    .info,
+            ),
+            (
+                "genome_to_cds (intronic 3'UTR, plus)",
+                "NM_TEST.1",
+                utr3_intron_mapper("NM_TEST.1", 80)
+                    .genome_to_cds("NM_TEST.1", &GenomePos::new(1100))
+                    .unwrap()
+                    .info,
+            ),
+            (
+                "genome_to_cds (intronic 3'UTR, minus)",
+                "NM_MINUS.1",
+                utr3_intron_mapper("NM_MINUS.1", 140)
+                    .genome_to_cds("NM_MINUS.1", &GenomePos::new(2200))
                     .unwrap()
                     .info,
             ),
@@ -1922,13 +1970,14 @@ mod tests {
     ///
     /// `tx_to_cds` has no ordering precondition: it tests `tx_pos < cds_start`
     /// then `tx_pos < cds_end`, so on an inverted record *every* position at or
-    /// past `cds_start` falls through to the 3'UTR arm. That arm then computed
-    /// the last CDS position as a bare `cds_end - cds_start` on two `u64`s,
-    /// which underflows. Measured on this case: a panic under
-    /// `debug-assertions`, and in release a wrap to `18446744073709551576`,
-    /// reinterpreted by the `as i64` as `-40` and returned as
-    /// `Ok(CdsPos { base: -40, utr3: true, .. })` — a negative base flagged
-    /// 3'UTR, which is not a position any transcript has.
+    /// past `cds_start` falls through to the 3'UTR arm, which would answer with
+    /// a `c.*N` on an axis whose 3'UTR is not coherent.
+    ///
+    /// Historically (#1877) that arm computed the last CDS position as a bare
+    /// `cds_end - cds_start` on two `u64`s, which underflowed: a panic under
+    /// `debug-assertions`, and in release `Ok(CdsPos { base: -40, utr3: true,
+    /// .. })`. The arm now anchors on the exon edge (#2325) and does no such
+    /// subtraction, so the guard, not arithmetic, is what this test pins.
     ///
     /// `merge.rs`'s `ordered_cds_bounds` refuses this exact condition, on the
     /// ground that an inverted record's 5'UTR and 3'UTR halves overlap so one
@@ -1938,7 +1987,8 @@ mod tests {
         let mapper = create_inverted_cds_mapper();
         // Genome 1500 is intronic between the two exons. The nearest boundary
         // anchor is tx 99, which `tx_to_cds` files as 3'UTR because 99 is not
-        // below `cds_end` (10) — so the 3'UTR arm runs with cds_end < cds_start.
+        // below `cds_end` (10) — so without the guard the 3'UTR arm would run
+        // with cds_end < cds_start.
         let result = mapper.genome_to_cds("NM_INVERTED.1", &GenomePos::new(1500));
         // As above: assert the message, so this pins the inverted-bounds guard
         // rather than any `InvalidCoordinates` this call happens to produce.
@@ -1961,7 +2011,7 @@ mod tests {
     /// too — not only the intronic 3'UTR arm (#1894).
     ///
     /// The refusal in #1877 landed in the intronic 3'UTR arm alone, because that
-    /// is the only arm that happened to underflow. But an inverted record is
+    /// was the only arm that then underflowed. But an inverted record is
     /// incoherent on *every* arm: its 5'UTR and 3'UTR halves overlap, so one
     /// transcript position carries two names and any answer picks one
     /// arbitrarily. The exonic path is worse than the underflow was — it
