@@ -32,8 +32,9 @@ use crate::hgvs::location::AminoAcid;
 /// This is the VEP-style call — "which Sequence Ontology term applies?" — on
 /// the ladder VEP uses: canonical site within 2 bases of the exon, splice
 /// region out to 8, plain intron beyond that. It is the single definition of
-/// that ladder; both [`EffectPredictor::classify_splice_variant`] and the
-/// web service's CDS effect handler derive from it.
+/// that ladder; [`EffectPredictor::classify_splice_variant`], the web
+/// service's CDS effect handler and `annotate-vcf`'s `CONSEQUENCE` and `ANN`
+/// fields ([`crate::vcf::determine_consequence`]) derive from it.
 ///
 /// # Why it is NOT
 /// [`crate::reference::transcript::SpliceSiteType`]

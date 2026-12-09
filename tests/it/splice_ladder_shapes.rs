@@ -55,7 +55,8 @@
 //!
 //! The web service's `predict_cds_effect` is private and feature-gated, so it is
 //! not called here; it shares `SpliceRegionBin`, which is what makes it unable
-//! to drift.
+//! to drift. `annotate-vcf`'s `determine_consequence` is a shape-B consumer too
+//! (#2304) and is checked below.
 
 use ferro_hgvs::convert::noncoding::{IntronicConsequence, IntronicRegion};
 use ferro_hgvs::effect::{Consequence, EffectPredictor, SpliceRegionBin};
@@ -706,6 +707,55 @@ fn the_effect_predictor_agrees_with_the_one_shape_b_ladder() {
         );
         assert_eq!(effect.intronic_offset, Some(offset));
         checked += 1;
+    }
+    assert!(
+        checked > 0,
+        "VACUOUS: no offset was checked against the shape-B ladder"
+    );
+}
+
+/// `annotate-vcf`'s `CONSEQUENCE` for an intronic substitution derives from
+/// the shape-B ladder too (#2304), on the coding and the non-coding axis: a
+/// canonical base is its HIGH splice-site class, the region its LOW one, and a
+/// plain intron beyond that.
+#[test]
+fn annotate_vcf_consequence_agrees_with_the_one_shape_b_ladder() {
+    use ferro_hgvs::reference::transcript::ManeStatus;
+    use ferro_hgvs::vcf::{determine_consequence, Consequence as VcfConsequence, HgvsAnnotation};
+
+    let mut checked = 0usize;
+    for &offset in BOUNDARY_OFFSETS {
+        let want = match SpliceRegionBin::from_offset(offset) {
+            SpliceRegionBin::Canonical => VcfConsequence::SpliceSite,
+            SpliceRegionBin::Region => VcfConsequence::SpliceRegion,
+            SpliceRegionBin::Intron => VcfConsequence::Intronic,
+        };
+        for (hgvs, is_coding, typed) in [
+            (
+                format!("NM_000001.1:c.100{offset:+}A>G"),
+                true,
+                IntronicConsequence::from_cds_pos(&cds_at(offset)),
+            ),
+            (
+                format!("NR_000001.1:n.100{offset:+}A>G"),
+                false,
+                IntronicConsequence::from_tx_pos(&tx_at(offset)),
+            ),
+        ] {
+            let ann = HgvsAnnotation {
+                variant: ferro_hgvs::parse_hgvs(&hgvs).unwrap(),
+                gene_symbol: None,
+                transcript_accession: None,
+                is_coding,
+                is_intronic: true,
+                mane_status: ManeStatus::None,
+                intron_number: Some(1),
+                intron_position: None,
+                intronic_consequence: typed,
+            };
+            assert_eq!(determine_consequence(&ann), want, "{hgvs}");
+            checked += 1;
+        }
     }
     assert!(
         checked > 0,

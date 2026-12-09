@@ -3,7 +3,7 @@
 //! This module provides functionality to add HGVS annotations as VCF INFO fields,
 //! following conventions similar to VEP and SnpEff.
 
-use crate::convert::noncoding::IntronicConsequence;
+use crate::effect::SpliceRegionBin;
 use crate::error::FerroError;
 use crate::hgvs::edit::{NaEdit, ProteinEdit};
 use crate::hgvs::location::{AminoAcid, CdsPos};
@@ -12,7 +12,7 @@ use crate::reference::loader::TranscriptDb;
 
 use super::annotator::{AlleleFailure, MultiIsoformAnnotator};
 use super::record::{percent_encode_info_value, InfoValue, VcfRecord};
-use super::to_hgvs::HgvsAnnotation;
+use super::to_hgvs::{variant_splice_anchor, HgvsAnnotation, SpliceAnchor};
 
 /// The `##fileformat` line `annotate-vcf` writes.
 ///
@@ -75,7 +75,10 @@ pub enum Consequence {
     InframeInsertion,
     /// In-frame deletion
     InframeDeletion,
-    /// Splice site variant
+    /// Splice site variant: changes a canonical donor or acceptor base.
+    /// Written `splice_region_variant`, the same term as
+    /// [`Self::SpliceRegion`]; only the `HIGH` impact separates the two, so
+    /// `CONSEQUENCE` alone cannot tell them apart
     SpliceSite,
     /// Intronic variant
     Intronic,
@@ -94,7 +97,9 @@ pub enum Consequence {
     /// Unknown consequence
     Unknown,
     /// Splice region variant that leaves the donor and acceptor dinucleotides
-    /// intact, such as an insertion between an exon's last base and +1
+    /// intact: an intronic edit inside VEP's splice region
+    /// ([`crate::effect::SpliceRegionBin`]), or an insertion between an exon's
+    /// last base and +1. Written `splice_region_variant` with `LOW` impact
     ///
     /// Added after v1.0.0. It is the last variant so that every variant that
     /// existed in v1.0.0 keeps its implicit discriminant.
@@ -276,94 +281,64 @@ fn span_needs_reference_context(v: &crate::hgvs::variant::CdsVariant) -> bool {
     unresolved_special || (before_stop && after_stop)
 }
 
+/// The splice class of an annotation, or `None` when the annotation is not
+/// intronic and covers no canonical splice-site base. The HGVS string is never
+/// read.
+///
+/// - The converter's typed [`HgvsAnnotation::intronic_consequence`] decides
+///   whether the edit changes a canonical donor or acceptor base, and that is
+///   [`Consequence::SpliceSite`] (`HIGH`). The converter tests a range on its
+///   genomic interval, so this includes a range with both ends exonic that
+///   deletes a whole intron, which is not intronic.
+/// - Any other intronic edit is placed on VEP's splice-region ladder,
+///   [`SpliceRegionBin`], at the base that stands for it
+///   (`to_hgvs::edit_splice_anchor`): a range's end nearest the exon, so the
+///   same `c.` range gets the same class on both strands, or an insertion's
+///   flank farther from the exon. Inside the splice region it is
+///   [`Consequence::SpliceRegion`] (`LOW`), as is an insertion between an
+///   exon's terminal base and the intron, which leaves the dinucleotide intact
+///   (`c.51_51+1insT`). Beyond it, it is [`Consequence::Intronic`]
+///   (`MODIFIER`).
+/// - An intronic annotation with no typed call is [`Consequence::Intronic`]:
+///   an identity, which changes nothing, or an offset written `+?` / `-?`,
+///   which states no distance.
+///
+/// The same holds on coding and non-coding transcripts, and in a 5' or 3'
+/// UTR intron.
+fn splice_consequence(ann: &HgvsAnnotation) -> Option<Consequence> {
+    match ann.intronic_consequence {
+        Some(typed) if typed.affects_canonical_splice_site() => {
+            return Some(Consequence::SpliceSite)
+        }
+        _ if !ann.is_intronic => return None,
+        None => return Some(Consequence::Intronic),
+        Some(_) => {}
+    }
+    Some(match variant_splice_anchor(&ann.variant) {
+        Some(SpliceAnchor::ExonEdgeInsertion) => Consequence::SpliceRegion,
+        Some(SpliceAnchor::Offset(offset)) => match SpliceRegionBin::from_offset(offset) {
+            // The typed call above is the authority on the canonical site; an
+            // anchor this close that it did not call canonical is still
+            // within the splice region.
+            SpliceRegionBin::Canonical | SpliceRegionBin::Region => Consequence::SpliceRegion,
+            SpliceRegionBin::Intron => Consequence::Intronic,
+        },
+        None => Consequence::Intronic,
+    })
+}
+
 /// Determine the consequence from an HGVS annotation
+///
+/// An intronic annotation, or one covering a canonical splice-site base, is
+/// classified by [`splice_consequence`], on a coding or a non-coding
+/// transcript alike.
 pub fn determine_consequence(ann: &HgvsAnnotation) -> Consequence {
-    // Check for non-coding
+    if let Some(consequence) = splice_consequence(ann) {
+        return consequence;
+    }
+
     if !ann.is_coding {
-        if ann.is_intronic {
-            return Consequence::Intronic;
-        }
         return Consequence::NonCoding;
-    }
-
-    // A coding-transcript edit that the converter found covering a canonical
-    // donor or acceptor base is `SpliceSite`. The converter tests a range on
-    // its genomic interval, not on the offsets in the string, so a deletion
-    // from an exon deep into the intron (`c.51_52-400del`, which removes +1)
-    // is seen, and so is one whose ends are both exonic (`c.51_52del`, a
-    // whole intron with its flanking bases, which is not intronic). An
-    // insertion or identity never carries this call for a base it does not
-    // change: the converter derives theirs from the flanks, which the
-    // intronic branch below reads with its own rules.
-    if !matches!(
-        &ann.variant,
-        HgvsVariant::Cds(v) if matches!(
-            v.loc_edit.edit.inner(),
-            Some(NaEdit::Insertion { .. }) | Some(NaEdit::Identity { .. })
-        )
-    ) && matches!(
-        ann.intronic_consequence,
-        Some(IntronicConsequence::SpliceDonorVariant | IntronicConsequence::SpliceAcceptorVariant)
-    ) {
-        return Consequence::SpliceSite;
-    }
-
-    // Check if intronic
-    if ann.is_intronic {
-        // An insertion's interval names the two bases around the insertion
-        // point, not a base it changes, and an identity changes nothing, so
-        // the offsets in their HGVS strings do not say whether a splice site is
-        // hit (`c.51+2_51+3insT` leaves the +1/+2 dinucleotide intact). Read
-        // the converter's typed consequence for these two instead. A canonical
-        // donor or acceptor site is `SpliceSite` (`HIGH`). An insertion
-        // between an exon's last base and +1 (`c.51_51+1insT`), which the
-        // converter reports as `SpliceRegionVariant` because one flank is
-        // exonic, leaves the dinucleotide intact, so it is `SpliceRegion`
-        // (`LOW`, as VEP reports it). Both are `splice_region_variant`. The converter
-        // also reports `SpliceRegionVariant` for an insertion with both flanks
-        // at +7 to +20 (or -20 to -13), from the offset alone; that one stays
-        // intronic (`c.51+7_51+8insT`), as any other edit there does. Other
-        // edits are handled below.
-        if let HgvsVariant::Cds(v) = &ann.variant {
-            if matches!(
-                v.loc_edit.edit.inner(),
-                Some(NaEdit::Insertion { .. }) | Some(NaEdit::Identity { .. })
-            ) {
-                let location = &v.loc_edit.location;
-                let has_exonic_flank = [location.start.inner(), location.end.inner()]
-                    .into_iter()
-                    .flatten()
-                    .any(|p| p.offset.is_none_or(|o| o == 0));
-                return match ann.intronic_consequence {
-                    Some(
-                        IntronicConsequence::SpliceDonorVariant
-                        | IntronicConsequence::SpliceAcceptorVariant,
-                    ) => Consequence::SpliceSite,
-                    Some(IntronicConsequence::SpliceRegionVariant) if has_exonic_flank => {
-                        Consequence::SpliceRegion
-                    }
-                    _ => Consequence::Intronic,
-                };
-            }
-        }
-
-        // Any other edit that covers a canonical site was returned above.
-        // Every other call keeps the string match below until #2304.
-        // Check for splice site (within 2bp of exon boundary)
-        let hgvs = ann.hgvs_string();
-        if hgvs.contains("+1") || hgvs.contains("+2") || hgvs.contains("-1") || hgvs.contains("-2")
-        {
-            // More specific check to avoid false positives from positions
-            // Look for patterns like 123+1, 123-2, etc.
-            if hgvs.chars().collect::<Vec<_>>().windows(3).any(|w| {
-                w[0].is_ascii_digit()
-                    && (w[1] == '+' || w[1] == '-')
-                    && (w[2] == '1' || w[2] == '2')
-            }) {
-                return Consequence::SpliceSite;
-            }
-        }
-        return Consequence::Intronic;
     }
 
     // Classify a UTR edit from its typed endpoints, not the HGVS string. An
@@ -870,6 +845,7 @@ pub fn generate_info_header_lines() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::noncoding::IntronicConsequence;
     use crate::reference::transcript::{Exon, GenomeBuild, ManeStatus, Strand, Transcript};
     use crate::vcf::test_support::record_with_alts;
     use std::sync::OnceLock;
@@ -1266,146 +1242,183 @@ mod tests {
         assert!(headers.iter().any(|h| h.contains("ANN")));
     }
 
+    /// An intronic annotation, or one whose edit covers a canonical
+    /// splice-site base, is classified from its typed call and typed offsets on
+    /// a coding and a non-coding transcript alike (#2304). The converter's call
+    /// decides whether a canonical base is changed; the offset of the base that
+    /// stands for the edit places the rest on VEP's splice-region ladder.
     #[test]
-    fn test_determine_consequence_intronic_insertion_and_identity_use_the_typed_consequence() {
+    fn test_determine_consequence_intronic_classes() {
         use crate::hgvs::parser::parse_hgvs;
+        use Consequence::{Intronic, SpliceRegion, SpliceSite};
+        use IntronicConsequence::*;
 
-        let ann = |hgvs: &str, typed: Option<IntronicConsequence>| HgvsAnnotation {
-            variant: parse_hgvs(hgvs).unwrap(),
-            gene_symbol: None,
-            transcript_accession: Some("NM_000088.3".to_string()),
-            is_coding: true,
-            is_intronic: true,
-            mane_status: ManeStatus::None,
-            intron_number: Some(1),
-            intron_position: None,
-            intronic_consequence: typed,
-        };
-        // Between +2 and +3: the GT is intact, although the string holds `+2`.
-        assert!(matches!(
-            determine_consequence(&ann(
-                "NM_000088.3:c.100+2_100+3insT",
-                Some(IntronicConsequence::SpliceDonorRegionVariant)
-            )),
-            Consequence::Intronic
-        ));
-        // Between +1 and +2: inside the donor dinucleotide.
-        assert!(matches!(
-            determine_consequence(&ann(
+        // (HGVS, is_intronic, typed call, expected)
+        let cases: &[(&str, bool, Option<IntronicConsequence>, Consequence)] = &[
+            (
+                "NM_000088.3:c.100+1A>G",
+                true,
+                Some(SpliceDonorVariant),
+                SpliceSite,
+            ),
+            (
+                "NM_000088.3:c.100+5A>G",
+                true,
+                Some(SpliceDonorRegionVariant),
+                SpliceRegion,
+            ),
+            // `0+1` in the string; past VEP's splice region.
+            (
+                "NM_000088.3:c.100+10A>G",
+                true,
+                Some(SpliceRegionVariant),
+                Intronic,
+            ),
+            (
+                "NM_000088.3:c.101-12A>G",
+                true,
+                Some(SpliceAcceptorRegionVariant),
+                Intronic,
+            ),
+            (
+                "NM_000088.3:c.-12+5A>G",
+                true,
+                Some(SpliceDonorRegionVariant),
+                SpliceRegion,
+            ),
+            (
+                "NM_000088.3:c.*1-8A>G",
+                true,
+                Some(SpliceAcceptorRegionVariant),
+                SpliceRegion,
+            ),
+            // The typed call, not the offset, says whether a canonical base
+            // is changed.
+            (
+                "NM_000088.3:c.10+12A>G",
+                true,
+                Some(SpliceDonorVariant),
+                SpliceSite,
+            ),
+            // Insertions: between +1 and +2, inside the dinucleotide; between
+            // +2 and +3 or the exon's last base and +1, the dinucleotide is
+            // intact; between +8 and +9, the flank farther from the exon is
+            // past the region.
+            (
                 "NM_000088.3:c.100+1_100+2insT",
-                Some(IntronicConsequence::SpliceDonorVariant)
-            )),
-            Consequence::SpliceSite
-        ));
-        // Between the exon's last base and +1: the splice region.
-        assert!(matches!(
-            determine_consequence(&ann(
+                true,
+                Some(SpliceDonorVariant),
+                SpliceSite,
+            ),
+            (
+                "NM_000088.3:c.100+2_100+3insT",
+                true,
+                Some(SpliceDonorRegionVariant),
+                SpliceRegion,
+            ),
+            (
                 "NM_000088.3:c.100_100+1insT",
-                Some(IntronicConsequence::SpliceRegionVariant)
-            )),
-            Consequence::SpliceRegion
-        ));
-        // An identity changes nothing.
-        assert!(matches!(
-            determine_consequence(&ann("NM_000088.3:c.100+1A=", None)),
-            Consequence::Intronic
-        ));
-    }
-
-    /// A deletion from an exon deep into the intron removes the +1 base; the
-    /// converter calls it a donor variant from its genomic interval, and that
-    /// call is read rather than the `-400` in the string.
-    #[test]
-    fn test_determine_consequence_intronic_deletion_uses_the_canonical_call() {
-        use crate::hgvs::parser::parse_hgvs;
-
-        let ann = |hgvs: &str, typed: Option<IntronicConsequence>| HgvsAnnotation {
-            variant: parse_hgvs(hgvs).unwrap(),
-            gene_symbol: None,
-            transcript_accession: Some("NM_000088.3".to_string()),
-            is_coding: true,
-            is_intronic: true,
-            mane_status: ManeStatus::None,
-            intron_number: Some(1),
-            intron_position: None,
-            intronic_consequence: typed,
-        };
-        for (hgvs, typed) in [
+                true,
+                Some(SpliceRegionVariant),
+                SpliceRegion,
+            ),
+            (
+                "NM_000088.3:c.100+8_100+9insT",
+                true,
+                Some(SpliceRegionVariant),
+                Intronic,
+            ),
+            // An identity changes nothing, so it has no call.
+            ("NM_000088.3:c.100+1A=", true, None, Intronic),
+            // Ranges: one covering a canonical base, whichever end it names;
+            // one with both ends exonic that deletes a whole intron; others by
+            // the end nearest the exon.
             (
                 "NM_000088.3:c.51_52-400del",
-                IntronicConsequence::SpliceDonorVariant,
+                true,
+                Some(SpliceDonorVariant),
+                SpliceSite,
             ),
             (
                 "NM_000088.3:c.52-400_52delinsA",
-                IntronicConsequence::SpliceAcceptorVariant,
+                true,
+                Some(SpliceAcceptorVariant),
+                SpliceSite,
             ),
-        ] {
+            (
+                "NM_000088.3:c.51_52del",
+                false,
+                Some(SpliceDonorVariant),
+                SpliceSite,
+            ),
+            (
+                "NM_000088.3:c.51+5_51+30del",
+                true,
+                Some(SpliceDonorRegionVariant),
+                SpliceRegion,
+            ),
+            (
+                "NM_000088.3:c.52-30_52-3del",
+                true,
+                Some(SpliceAcceptorRegionVariant),
+                SpliceRegion,
+            ),
+            (
+                "NM_000088.3:c.51+9_51+12del",
+                true,
+                Some(SpliceRegionVariant),
+                Intronic,
+            ),
+            (
+                "NM_000088.3:c.51+400_51+410del",
+                true,
+                Some(IntronVariant),
+                Intronic,
+            ),
+            // Non-coding transcripts have splice sites too.
+            (
+                "NR_000001.1:n.100+1A>G",
+                true,
+                Some(SpliceDonorVariant),
+                SpliceSite,
+            ),
+            (
+                "NR_000001.1:n.100+5A>G",
+                true,
+                Some(SpliceDonorRegionVariant),
+                SpliceRegion,
+            ),
+            (
+                "NR_000001.1:n.100+120A>G",
+                true,
+                Some(IntronVariant),
+                Intronic,
+            ),
+            (
+                "NR_000001.1:n.99_101del",
+                false,
+                Some(SpliceDonorVariant),
+                SpliceSite,
+            ),
+        ];
+        for &(hgvs, is_intronic, typed, expected) in cases {
+            let ann = HgvsAnnotation {
+                variant: parse_hgvs(hgvs).unwrap(),
+                gene_symbol: None,
+                transcript_accession: None,
+                is_coding: hgvs.contains(":c."),
+                is_intronic,
+                mane_status: ManeStatus::None,
+                intron_number: Some(1),
+                intron_position: None,
+                intronic_consequence: typed,
+            };
             assert_eq!(
-                determine_consequence(&ann(hgvs, Some(typed))),
-                Consequence::SpliceSite,
-                "{hgvs}"
+                determine_consequence(&ann),
+                expected,
+                "{hgvs} with {typed:?}"
             );
         }
-        // Both ends exonic: a whole intron with its flanking bases.
-        let mut whole = ann(
-            "NM_000088.3:c.51_52del",
-            Some(IntronicConsequence::SpliceDonorVariant),
-        );
-        whole.is_intronic = false;
-        assert_eq!(determine_consequence(&whole), Consequence::SpliceSite);
-        // Other calls keep the string match (#2304).
-        assert_eq!(
-            determine_consequence(&ann(
-                "NM_000088.3:c.51+400_51+410del",
-                Some(IntronicConsequence::IntronVariant)
-            )),
-            Consequence::Intronic
-        );
-    }
-
-    #[test]
-    fn test_determine_consequence_intronic() {
-        use crate::hgvs::parser::parse_hgvs;
-
-        // Create annotation for intronic variant
-        let variant = parse_hgvs("NM_000088.3:c.100+5A>G").unwrap();
-        let ann = HgvsAnnotation {
-            variant,
-            gene_symbol: Some("COL1A1".to_string()),
-            transcript_accession: Some("NM_000088.3".to_string()),
-            is_coding: true,
-            is_intronic: true,
-            mane_status: ManeStatus::Select,
-            intron_number: Some(1),
-            intron_position: None,
-            intronic_consequence: None,
-        };
-
-        let consequence = determine_consequence(&ann);
-        // Intronic variants with +5 offset should be splice site (5 is outside +1/+2)
-        assert!(matches!(consequence, Consequence::Intronic));
-    }
-
-    #[test]
-    fn test_determine_consequence_splice_site() {
-        use crate::hgvs::parser::parse_hgvs;
-
-        // Create annotation for splice site variant (+1)
-        let variant = parse_hgvs("NM_000088.3:c.100+1A>G").unwrap();
-        let ann = HgvsAnnotation {
-            variant,
-            gene_symbol: Some("COL1A1".to_string()),
-            transcript_accession: Some("NM_000088.3".to_string()),
-            is_coding: true,
-            is_intronic: true,
-            mane_status: ManeStatus::Select,
-            intron_number: Some(1),
-            intron_position: None,
-            intronic_consequence: None,
-        };
-
-        let consequence = determine_consequence(&ann);
-        assert_eq!(consequence, Consequence::SpliceSite);
     }
 
     #[test]
@@ -1469,27 +1482,6 @@ mod tests {
 
         let consequence = determine_consequence(&ann);
         assert_eq!(consequence, Consequence::NonCoding);
-    }
-
-    #[test]
-    fn test_determine_consequence_noncoding_intronic() {
-        use crate::hgvs::parser::parse_hgvs;
-
-        let variant = parse_hgvs("NR_000001.1:n.100+5A>G").unwrap();
-        let ann = HgvsAnnotation {
-            variant,
-            gene_symbol: Some("TEST".to_string()),
-            transcript_accession: Some("NR_000001.1".to_string()),
-            is_coding: false,
-            is_intronic: true,
-            mane_status: ManeStatus::None,
-            intron_number: Some(1),
-            intron_position: None,
-            intronic_consequence: None,
-        };
-
-        let consequence = determine_consequence(&ann);
-        assert_eq!(consequence, Consequence::Intronic);
     }
 
     #[test]
