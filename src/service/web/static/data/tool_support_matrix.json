@@ -190,6 +190,10 @@
         {
           "marker": "**",
           "text": "mutalyzer intronic support is enabled by default via genomic-context rewriting; disable with --no-rewrite-intronic."
+        },
+        {
+          "marker": "***",
+          "text": "hgvs-rs (v0.20.0+) normalizes a c./n. variant that lies within one intron through a genomic round trip in its AssemblyMapper; a variant that crosses an exon boundary, or a failed round trip, comes back unchanged with only a logged warning. Its low-level Normalizer, which ferro's hgvs-rs adapter calls, rejects intronic variants outright, so the benchmark harness counts hgvs-rs intronic rows as failures and ferro-web's health check marks them N/A (#2284)."
         }
       ],
       "id": "coordinate_types",
@@ -353,8 +357,8 @@
               "glyph": "V"
             },
             {
-              "footnote": "",
-              "glyph": "V"
+              "footnote": "***",
+              "glyph": "V/N"
             }
           ],
           "example": "c.100+5G>A",

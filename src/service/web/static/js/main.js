@@ -31,7 +31,7 @@ class HelpSystem {
                 <dl>
                     <dt><strong>ferro</strong> <a href="https://github.com/fulcrumgenomics/ferro-hgvs" target="_blank" rel="noopener">[GitHub]</a></dt>
                     <dd>Native Rust implementation of HGVS parsing and normalization. Fast, local-only processing
-                    with no external dependencies. Most comprehensive normalization support including intronic variants (c.117-2del) that other tools cannot normalize.</dd>
+                    with no external dependencies. Most comprehensive normalization support; in this service it is the only tool that normalizes intronic variants such as c.117-2del.</dd>
 
                     <dt><strong>mutalyzer</strong> <a href="https://mutalyzer.nl/" target="_blank" rel="noopener">[Website]</a> <a href="https://github.com/mutalyzer/mutalyzer" target="_blank" rel="noopener">[GitHub]</a></dt>
                     <dd>Uses the Mutalyzer service (via API or local Python subprocess). Supports extensive
@@ -223,13 +223,13 @@ Content-Type: application/json
                     <tr><td>Deletion</td><td><code>NM_007294.4:c.68_69delAG</code></td><td>BRCA1 185delAG founder mutation</td></tr>
                     <tr><td>Duplication</td><td><code>NM_007294.4:c.5266dupC</code></td><td>BRCA1 5382insC founder mutation</td></tr>
                 </table>
-                <h4>Intronic Variants (ferro only)</h4>
+                <h4>Intronic Variants (only ferro in this service)</h4>
                 <table>
                     <tr><th>Type</th><th>Example</th><th>Description</th></tr>
                     <tr><td>Intronic</td><td><code>NM_000249.4:c.117-2del</code></td><td>Splice acceptor deletion (MLH1)</td></tr>
                     <tr><td>Intronic</td><td><code>NM_000249.4:c.116+1G>A</code></td><td>Splice donor substitution (MLH1)</td></tr>
                 </table>
-                <p><em>Note: Only ferro supports intronic variant normalization. Other tools require genomic coordinates.</em></p>
+                <p><em>Note: In this service only ferro normalizes intronic variants. mutalyzer gets no genomic-context rewrite here, and biocommons and the hgvs-rs adapter reject them. hgvs-rs itself can normalize them through its AssemblyMapper; see the support matrix footnotes.</em></p>
                 <h4>Normalization Example</h4>
                 <p>Input: <code>NM_000249.4:c.1852_1853delAA</code></p>
                 <p>Normalized: <code>NM_000249.4:c.1852_1853del</code></p>
