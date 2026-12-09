@@ -36,11 +36,21 @@ pub struct MappingInfo {
     pub transcript_id: Option<String>,
     /// Exon number(s) involved.
     pub exon_numbers: Vec<u32>,
-    /// Whether the variant is in the CDS.
+    /// Whether the variant is in an exonic CDS base. `false` for an intronic
+    /// position, even one whose flanking exons are coding; read
+    /// [`Self::is_intronic`] for that.
     pub in_cds: bool,
-    /// Whether the variant is in the 5' UTR.
+    /// Whether the variant is in the 5' UTR. From
+    /// [`CoordinateMapper::genome_to_cds`] this includes an intron whose
+    /// anchoring exon base is in the 5' UTR;
+    /// [`CoordinateMapper::cds_to_genome`] does not set it for intronic
+    /// positions.
     pub in_5utr: bool,
-    /// Whether the variant is in the 3' UTR.
+    /// Whether the variant is in the 3' UTR. From
+    /// [`CoordinateMapper::genome_to_cds`] this includes an intron whose
+    /// anchoring exon base is in the 3' UTR;
+    /// [`CoordinateMapper::cds_to_genome`] does not set it for intronic
+    /// positions.
     pub in_3utr: bool,
     /// Whether the variant is intronic.
     pub is_intronic: bool,
