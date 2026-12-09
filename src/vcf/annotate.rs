@@ -3,6 +3,9 @@
 //! This module provides functionality to add HGVS annotations as VCF INFO fields,
 //! following conventions similar to VEP and SnpEff.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use crate::effect::SpliceRegionBin;
 use crate::error::FerroError;
 use crate::hgvs::edit::{NaEdit, ProteinEdit};
@@ -11,10 +14,10 @@ use crate::hgvs::variant::HgvsVariant;
 use crate::reference::loader::TranscriptDb;
 
 use super::annotator::{AlleleFailure, MultiIsoformAnnotator};
-use super::record::{percent_encode_info_value, InfoValue, VcfRecord};
+use super::record::{encode_bare_percent, percent_encode_info_value, InfoValue, VcfRecord};
 use super::to_hgvs::{variant_splice_anchor, HgvsAnnotation, SpliceAnchor};
 
-/// The `##fileformat` line `annotate-vcf` writes.
+/// The minimum `##fileformat` line `annotate-vcf` writes; newer input versions are retained.
 ///
 /// Version 4.3 is the first that lets an INFO value carry a reserved
 /// character as a `%XX` escape, and HGVS needs one: an identity such as
@@ -797,19 +800,258 @@ impl<'a> VcfAnnotator<'a> {
 /// same ID makes the header invalid (noodles rejects it as
 /// `DuplicateInfoId`).
 pub fn is_annotation_info_header_line(line: &str) -> bool {
-    line.strip_prefix("##INFO=<ID=")
-        .and_then(|rest| rest.split([',', '>']).next())
-        .is_some_and(|id| {
-            [
-                INFO_HGVS_C,
-                INFO_HGVS_P,
-                INFO_GENE,
-                INFO_CONSEQUENCE,
-                INFO_TRANSCRIPT,
-                INFO_ANN,
-            ]
-            .contains(&id)
+    structured_header_id(line, "##INFO=<").is_some_and(|id| ANNOTATION_INFO_KEYS.contains(&id))
+}
+
+/// Read the ID attribute without mistaking quoted description text for an ID.
+fn structured_header_id<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let attributes = line.strip_prefix(prefix)?.strip_suffix('>')?;
+    // A comma or an apparent ID inside a quoted description is not an attribute.
+    let (mut quoted, mut escaped, mut start) = (false, false, 0);
+    for (end, c) in attributes
+        .char_indices()
+        .chain(std::iter::once((attributes.len(), ',')))
+    {
+        if escaped {
+            escaped = false;
+        } else if quoted && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if c == ',' && !quoted {
+            if let Some(id) = attributes[start..end].trim().strip_prefix("ID=") {
+                return Some(id.trim_matches('"'));
+            }
+            start = end + 1;
+        }
+    }
+    None
+}
+
+/// GP changed from Phred-scaled posteriors (VCF 4.2, Genotype fields) to
+/// probabilities in [0, 1] (VCF 4.3, Genotype fields). Refuse rather than relabel
+/// or transform those values when upgrading a declared pre-4.3 input.
+const UNSUPPORTED_GP_UPGRADE: &str =
+    "cannot upgrade pre-4.3 VCF with FORMAT GP to VCF 4.3+: GP changed from Phred-scaled posteriors to probabilities; convert the input explicitly first";
+
+/// Prepare a data line for annotation under a VCF 4.3+ output header.
+///
+/// Refuses FORMAT `GP` in declared pre-4.3 input, even if its values are missing
+/// or undeclared in the header. Call before parsing or applying a skip/fallback
+/// policy: an incompatible upgrade is not a failed annotation to skip.
+/// Pads short rows with `.` to `columns` (at least eight), without truncating
+/// wider rows. Pass the input `#CHROM` width, or eight for headerless input.
+/// Lines whose first five columns are malformed still need the caller's usual
+/// parse-error handling; this helper does not validate those columns.
+///
+/// Use [`write_annotated_vcf_header`] too: it rejects old GP declarations even
+/// without data records. Neither helper transforms genotype probabilities.
+/// Headerless input uses [`super::input_vcf_version`]'s 4.3 default.
+pub fn prepare_vcf_annotation_line(
+    line: &str,
+    input_version: (u32, u32),
+    columns: usize,
+) -> Result<Cow<'_, str>, FerroError> {
+    if input_version < (4, 3)
+        && line
+            .split('\t')
+            .nth(8)
+            .is_some_and(|format| format.split(':').any(|key| key == "GP"))
+    {
+        return Err(FerroError::ConversionError {
+            msg: UNSUPPORTED_GP_UPGRADE.to_string(),
+        });
+    }
+    let missing = columns.max(8).saturating_sub(line.split('\t').count());
+    if missing == 0 {
+        Ok(Cow::Borrowed(line))
+    } else {
+        Ok(Cow::Owned(format!("{line}{}", "\t.".repeat(missing))))
+    }
+}
+
+/// Reject a data line wider than an explicit `#CHROM` header.
+///
+/// `columns` is the header's width, or `None` for headerless input, whose rows
+/// may have different widths. Short rows are accepted for later padding by
+/// [`prepare_vcf_annotation_line`]. A mismatch is a parse error for the caller's
+/// malformed-row policy, not an incompatible-version upgrade.
+pub fn validate_vcf_header_width(line: &str, columns: Option<usize>) -> Result<(), FerroError> {
+    if let Some(columns) = columns {
+        let actual = line.split('\t').count();
+        if actual > columns.max(8) {
+            return Err(FerroError::Parse {
+                msg: format!("VCF row has {actual} columns but #CHROM declares {columns}"),
+                pos: 0,
+                diagnostic: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The INFO keys the annotator writes, which [`generate_info_header_lines`]
+/// defines: a writer that adds the generated definitions treats every one of
+/// these keys in its input as its own.
+pub(crate) const ANNOTATION_INFO_KEYS: [&str; 6] = [
+    INFO_HGVS_C,
+    INFO_HGVS_P,
+    INFO_GENE,
+    INFO_CONSEQUENCE,
+    INFO_TRANSCRIPT,
+    INFO_ANN,
+];
+
+/// Whether `annotate-vcf` and
+/// [`BatchProcessor::process_stream`](super::BatchProcessor::process_stream)
+/// copy an input header line to their output.
+///
+/// The input's `##fileformat=` line is replaced by the selected output version,
+/// and its definitions of the annotation INFO fields by
+/// [`generate_info_header_lines`], rather than repeated.
+fn is_passthrough_header_line(line: &str) -> bool {
+    !line.starts_with("##fileformat=") && !is_annotation_info_header_line(line)
+}
+
+/// Write the header of an annotated VCF: its selected fileformat first, as
+/// VCF requires, then the annotation INFO definitions
+/// ([`generate_info_header_lines`]), then the input's `header_lines` (the
+/// lines [`read_header_lines`](super::read_header_lines) returns), its
+/// `#CHROM` line included, less its own `##fileformat=` line and any definition of
+/// the annotation INFO fields.
+///
+/// The output is at least VCF 4.3 because annotation values are percent-encoded.
+/// A newer input version is retained so its genotype syntax remains valid.
+/// Rejects declared pre-4.3 input defining FORMAT `GP` before writing anything,
+/// because GP's scale changed in 4.3. Attribute order and quoted IDs are accepted;
+/// apparent IDs inside descriptions are ignored. Also prepare each data line with
+/// [`prepare_vcf_annotation_line`] to reject undeclared old GP and pad samples.
+/// Header-less input gets no `#CHROM` line: the number of sample columns is
+/// not known until the first data line, and the header is written before it.
+pub fn write_annotated_vcf_header<W: std::io::Write + ?Sized, S: AsRef<str>>(
+    writer: &mut W,
+    header_lines: &[S],
+) -> std::io::Result<()> {
+    let input_version = super::parser::input_vcf_version(header_lines);
+    if input_version < (4, 3)
+        && header_lines
+            .iter()
+            .any(|line| structured_header_id(line.as_ref(), "##FORMAT=<") == Some("GP"))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            UNSUPPORTED_GP_UPGRADE,
+        ));
+    }
+    let (major, minor) = input_version.max((4, 3));
+    writeln!(writer, "##fileformat=VCFv{major}.{minor}")?;
+    for line in generate_info_header_lines() {
+        writeln!(writer, "{}", line)?;
+    }
+    for line in header_lines {
+        let line = line.as_ref();
+        if is_passthrough_header_line(line) {
+            writeln!(writer, "{}", line)?;
+        }
+    }
+    Ok(())
+}
+
+/// Add `annotations` to the INFO column of the VCF data line `line`, keeping
+/// the rest of the line as written.
+///
+/// `annotations` are INFO entries such as those
+/// [`VcfAnnotator::annotate_into_with_failures`] adds to a record read with
+/// [`parse_vcf_line_with_build`](super::parse_vcf_line_with_build) (which
+/// leaves the record's INFO empty). They are written in key order, each as
+/// `KEY=value` (a [`InfoValue::Flag`] as `KEY`), after the input's INFO
+/// entries.
+///
+/// The output is a data line of a VCF whose header
+/// [`write_annotated_vcf_header`] wrote, so the line is changed only where
+/// that header requires it:
+///
+/// - Every input INFO entry with an annotation key (one that
+///   [`generate_info_header_lines`] defines, such as `GENE` or `ANN`, or one
+///   of `annotations`) is removed, whether or not this run writes that key:
+///   the header defines those keys as this annotator's, so a value from an
+///   earlier run, or from another tool, is not kept under that definition.
+///   This holds with no annotations too.
+/// - An empty INFO entry (`DP=3;`) is removed, and an INFO column left with
+///   no entries is `.`.
+/// - A `%` in an INFO entry or a sample column that does not start a `%XX`
+///   escape is written as `%25`, since the header declares VCF 4.3 (see
+///   [`VCF_FILEFORMAT_LINE`]).
+/// - Literal `=` characters after a retained INFO key's delimiter become `%3D`;
+///   the key delimiter, flags and list delimiters remain literal.
+/// - A line with fewer than eight columns gets `.` QUAL, FILTER and INFO
+///   columns as needed, and an empty QUAL or FILTER column becomes `.`, so
+///   every record has the eight fixed columns.
+///
+/// Every other byte, the FORMAT column and the order of the kept INFO
+/// entries included, is written back as read. This helper assumes 4.3-style
+/// escapes; use [`annotate_info_column_with_version`] when the input declares
+/// an older version.
+pub fn annotate_info_column(line: &str, annotations: &HashMap<String, InfoValue>) -> String {
+    annotate_info_column_with_version(line, annotations, (4, 3))
+}
+
+/// Like [`annotate_info_column`], but interprets percent signs using the
+/// input's `(major, minor)` VCF version. Before 4.3 every percent sign is
+/// literal; in 4.3+ existing `%XX` escapes are retained. Annotation values
+/// are already encoded and are never encoded again. For header-aware stream
+/// output, first use [`prepare_vcf_annotation_line`] to pad to the header width
+/// and refuse incompatible old GP data; this text-only helper cannot report
+/// upgrade errors.
+pub fn annotate_info_column_with_version(
+    line: &str,
+    annotations: &HashMap<String, InfoValue>,
+    input_version: (u32, u32),
+) -> String {
+    let mut keys: Vec<&String> = annotations.keys().collect();
+    keys.sort();
+    let added = keys.into_iter().map(|key| match &annotations[key] {
+        InfoValue::Flag => key.clone(),
+        value => format!("{key}={value}"),
+    });
+
+    let mut columns: Vec<Cow<'_, str>> = line.split('\t').map(Cow::Borrowed).collect();
+    while columns.len() < 8 {
+        columns.push(Cow::Borrowed("."));
+    }
+    for column in &mut columns[5..7] {
+        if column.is_empty() {
+            *column = Cow::Borrowed(".");
+        }
+    }
+    let info: Vec<String> = columns[7]
+        .split(';')
+        .filter(|entry| {
+            let key = entry.split_once('=').map_or(*entry, |(key, _)| key);
+            !matches!(*entry, "" | ".")
+                && !ANNOTATION_INFO_KEYS.contains(&key)
+                && !annotations.contains_key(key)
         })
+        .map(|entry| match entry.split_once('=') {
+            Some((key, value)) => format!(
+                "{key}={}",
+                super::record::encode_retained_info_value(value, input_version)
+            ),
+            None => encode_bare_percent(entry, input_version).into_owned(),
+        })
+        .chain(added)
+        .collect();
+    columns[7] = if info.is_empty() {
+        Cow::Borrowed(".")
+    } else {
+        Cow::Owned(info.join(";"))
+    };
+    for column in columns.iter_mut().skip(9) {
+        if let Cow::Owned(encoded) = encode_bare_percent(column, input_version) {
+            *column = Cow::Owned(encoded);
+        }
+    }
+    columns.join("\t")
 }
 
 /// Generate VCF header lines for HGVS INFO fields
@@ -844,6 +1086,15 @@ pub fn generate_info_header_lines() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_annotation_header_id_can_follow_quoted_attributes() {
+        assert!(is_annotation_info_header_line(
+            "##INFO=<Number=1,Description=\"old, ID=OTHER and \\\"quote\\\"\",ID=ANN,Type=String>"
+        ));
+        assert!(!is_annotation_info_header_line(
+            "##INFO=<Number=1,Description=\"old,ID=ANN\",ID=OTHER,Type=String>"
+        ));
+    }
     use super::*;
     use crate::convert::noncoding::IntronicConsequence;
     use crate::reference::transcript::{Exon, GenomeBuild, ManeStatus, Strand, Transcript};
@@ -1232,6 +1483,94 @@ mod tests {
         ] {
             assert!(!is_annotation_info_header_line(other), "{other}");
         }
+    }
+
+    /// The annotation goes into the INFO column and every other byte of the
+    /// line is kept: a missing INFO is replaced, an existing one is appended
+    /// to, every annotation key of an earlier run is removed, and a short line
+    /// gets the QUAL, FILTER and INFO columns it needs.
+    #[test]
+    fn test_annotate_info_column() {
+        let mut annotations: HashMap<String, InfoValue> =
+            [(INFO_HGVS_C, "NM_1.1:c.1A>G"), (INFO_GENE, "G1")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), InfoValue::String(v.to_string())))
+                .collect();
+        annotations.insert("FLAGK".to_string(), InfoValue::Flag);
+        let added = "FLAGK;GENE=G1;HGVS_C=NM_1.1:c.1A>G";
+        for (line, expected) in [
+            (
+                "c\t1\t.\tA\tG\t30\tq10\t.\tGT:AD\t0/1:3,4\t./.:.",
+                format!("c\t1\t.\tA\tG\t30\tq10\t{added}\tGT:AD\t0/1:3,4\t./.:."),
+            ),
+            (
+                "c\t1\t.\tA\tG\t0.50\tPASS\tAF=0.1,.;DP=.;X\tGT\t0/1",
+                format!("c\t1\t.\tA\tG\t0.50\tPASS\tAF=0.1,.;DP=.;X;{added}\tGT\t0/1"),
+            ),
+            (
+                "c\t1\t.\tA\tG\t.\t.\tHGVS_C=old;DP=3;GENE=old;HGVS_P=p;ANN=a|b\tGT\t0/1",
+                format!("c\t1\t.\tA\tG\t.\t.\tDP=3;{added}\tGT\t0/1"),
+            ),
+            // A bare flag with an annotation key, and an empty entry.
+            (
+                "c\t1\t.\tA\tG\t.\t.\tHGVS_C;FLAGK;DP=1;;",
+                format!("c\t1\t.\tA\tG\t.\t.\tDP=1;{added}"),
+            ),
+            ("c\t1\t.\tA\tG", format!("c\t1\t.\tA\tG\t.\t.\t{added}")),
+            (
+                "c\t1\t.\tA\tG\t30",
+                format!("c\t1\t.\tA\tG\t30\t.\t{added}"),
+            ),
+            // An empty QUAL is a missing one.
+            ("c\t1\t.\tA\tG\t", format!("c\t1\t.\tA\tG\t.\t.\t{added}")),
+            // A bare `%` is encoded; an escape is kept.
+            (
+                "c\t1\t.\tA\tG\t.\t.\tN=5%;E=%7C\tGT:X\t0/1:a%b",
+                format!("c\t1\t.\tA\tG\t.\t.\tN=5%25;E=%7C;{added}\tGT:X\t0/1:a%25b"),
+            ),
+        ] {
+            assert_eq!(annotate_info_column(line, &annotations), expected);
+            // Annotating the output again changes nothing.
+            assert_eq!(annotate_info_column(&expected, &annotations), expected);
+        }
+
+        // With no annotations, a well-formed line with no annotation keys is
+        // unchanged; otherwise the line is still made well-formed.
+        let none = HashMap::new();
+        for (line, expected) in [
+            (
+                "c\t1\t.\tA\tG\t30\tq10\tDP=3\tGT\t0/1",
+                "c\t1\t.\tA\tG\t30\tq10\tDP=3\tGT\t0/1",
+            ),
+            ("c\t1\t.\tA\tG\t30\tq10\t.", "c\t1\t.\tA\tG\t30\tq10\t."),
+            ("c\t1\t.\tA\tG", "c\t1\t.\tA\tG\t.\t.\t."),
+            ("c\t1\t.\tA\tG\t30", "c\t1\t.\tA\tG\t30\t.\t."),
+            (
+                "c\t1\t.\tA\tG\t.\t.\tGENE=X;HGVS_C=y\tGT\t0/1",
+                "c\t1\t.\tA\tG\t.\t.\t.\tGT\t0/1",
+            ),
+        ] {
+            assert_eq!(annotate_info_column(line, &none), expected, "{line}");
+        }
+    }
+
+    /// The header writer puts `##fileformat` first, then the annotation INFO
+    /// definitions, then the input's header lines less its own
+    /// `##fileformat` and annotation INFO definitions.
+    #[test]
+    fn test_write_annotated_vcf_header() {
+        let input = [
+            "##fileformat=VCFv4.2",
+            "##INFO=<ID=HGVS_C,Number=1,Type=String,Description=\"old\">",
+            "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"depth\">",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1",
+        ];
+        let mut out = Vec::new();
+        write_annotated_vcf_header(&mut out, &input).unwrap();
+        let mut expected = vec![VCF_FILEFORMAT_LINE.to_string()];
+        expected.extend(generate_info_header_lines());
+        expected.extend([input[2].to_string(), input[3].to_string()]);
+        assert_eq!(String::from_utf8(out).unwrap(), expected.join("\n") + "\n");
     }
 
     #[test]

@@ -25,9 +25,9 @@
 //!
 //! All tests run without a reference, so they need no external data.
 
+use crate::common::cli::run_ferro;
 use ferro_hgvs::sequence::reverse_complement;
 use std::io::Write;
-use std::process::{Command, Output, Stdio};
 use tempfile::NamedTempFile;
 
 /// A single chr1 SNV, as a VCF data line.
@@ -50,30 +50,6 @@ fn write_vcf(record: &str) -> NamedTempFile {
     writeln!(tf, "{record}").unwrap();
     tf.flush().unwrap();
     tf
-}
-
-/// Run `ferro <args>`, feeding `stdin` if given, and return the raw output.
-fn run_ferro(args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ferro"))
-        .args(args)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ferro");
-    if let Some(input) = stdin {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-    }
-    child.wait_with_output().expect("run ferro")
 }
 
 /// Run `ferro <args>` and return stdout. Panics with stderr if the command fails.
@@ -366,9 +342,8 @@ fn annotate_vcf_build_flag_leaves_annotation_unchanged_on_mismatched_contig() {
     assert_eq!(grch37, annotate_vcf(path, None, "GRCh38"));
 }
 
-/// A stdin line `annotate-vcf` cannot parse is still passed through verbatim, so
-/// the output keeps every input line and the run succeeds, but it is now named on
-/// stderr instead of looking like a record with no overlapping transcript.
+/// A stdin line `annotate-vcf` cannot parse is still passed through verbatim,
+/// but the command reports it on stderr and fails after flushing the output.
 #[test]
 fn annotate_vcf_stdin_warns_about_a_line_it_passes_through() {
     let out = run_ferro(
@@ -376,7 +351,7 @@ fn annotate_vcf_stdin_warns_about_a_line_it_passes_through() {
         Some(&format!("{CHR21_RECORD}\nbad\tline\n")),
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(out.status.success(), "annotate-vcf failed:\n{stderr}");
+    assert!(!out.status.success(), "malformed input must fail the run");
     let stdout = String::from_utf8(out.stdout).unwrap();
     let body: Vec<&str> = stdout.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(body, [chr21_annotated().as_str(), "bad\tline"]);
@@ -384,7 +359,8 @@ fn annotate_vcf_stdin_warns_about_a_line_it_passes_through() {
         stderr.lines().collect::<Vec<_>>(),
         [
             "WARNING (line 2): passed through unannotated: bad\tline - Parse error at \
-          position 0: Invalid VCF line: expected at least 5 fields, got 2"
+          position 0: Invalid VCF line: expected at least 5 fields, got 2",
+            r#"Error: "1 VCF record(s) could not be parsed""#,
         ]
     );
 }

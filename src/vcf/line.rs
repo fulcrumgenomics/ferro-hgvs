@@ -167,7 +167,7 @@ pub fn parse_vcf_line_extended_with_build(
     }
 
     // Parse FILTER if present
-    if fields.len() > 6 && fields[6] != "." {
+    if fields.len() > 6 && !matches!(fields[6], "" | ".") {
         record.filter = Some(fields[6].to_string());
     }
 

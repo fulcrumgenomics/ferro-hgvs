@@ -54,7 +54,9 @@ pub struct VcfRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<f32>,
 
-    /// Filter status: None means PASS, Some contains filter name(s)
+    /// FILTER column: `None` is a missing FILTER (`.`, filters not applied),
+    /// `Some("PASS")` a record that passed them, and any other `Some` the
+    /// failed filter name(s), `;`-separated
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
 
@@ -150,6 +152,39 @@ pub fn percent_encode_info_value(value: &str) -> String {
         }
     }
     out
+}
+
+/// Encode literal percent signs for VCF 4.3+ output, keeping existing
+/// `%XX` escapes only when the input version defines them (4.3 or newer).
+/// Earlier inputs treat even `%3A` as literal text, so it becomes `%253A`.
+pub(crate) fn encode_bare_percent(
+    text: &str,
+    input_version: (u32, u32),
+) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut start = 0;
+    for (i, _) in text.match_indices('%') {
+        let is_escape = input_version >= (4, 3)
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit);
+        if !is_escape {
+            out.push_str(&text[start..i]);
+            out.push_str("%25");
+            start = i + 1;
+        }
+    }
+    if start == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[start..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Encode retained INFO text, keeping list delimiters and version-valid escapes.
+/// Literal equals signs are forbidden in INFO values (VCF 4.3, section 1.6.1).
+pub(crate) fn encode_retained_info_value(text: &str, input_version: (u32, u32)) -> String {
+    encode_bare_percent(text, input_version).replace('=', "%3D")
 }
 
 /// Decode `%XX` escapes in one INFO value.
@@ -341,7 +376,8 @@ impl VcfRecord {
         self.info.get(key).map(|v| v.to_string())
     }
 
-    /// Check if the variant passes all filters
+    /// Check if the variant passes all filters. A missing FILTER (`None`)
+    /// counts as passing.
     pub fn passes_filters(&self) -> bool {
         self.filter.is_none() || self.filter.as_deref() == Some("PASS")
     }
@@ -379,7 +415,9 @@ impl fmt::Display for VcfRecord {
                 self.alternate.join(",")
             },
             self.quality.map_or(".".to_string(), |q| q.to_string()),
-            self.filter.as_deref().unwrap_or("PASS"),
+            // A missing FILTER stays `.`: writing it as `PASS` would claim the
+            // record passed filters that were never applied (#2300).
+            self.filter.as_deref().unwrap_or("."),
         )?;
 
         // INFO field
@@ -640,6 +678,22 @@ mod tests {
         assert!(s.contains("rs123"));
         assert!(s.contains("A"));
         assert!(s.contains("G"));
+    }
+
+    /// A missing FILTER is written as `.`, not `PASS` (#2300): `PASS` would
+    /// claim the record passed filters that were never applied.
+    #[test]
+    fn test_display_writes_missing_filter_as_dot() {
+        let record = VcfRecord::snv("chr1", 100, 'A', 'G');
+        assert_eq!(record.to_string(), "chr1\t100\t.\tA\tG\t.\t.\t.");
+        assert_eq!(
+            record.clone().with_filter("PASS").to_string(),
+            "chr1\t100\t.\tA\tG\t.\tPASS\t."
+        );
+        assert_eq!(
+            record.with_filter("q10;s50").to_string(),
+            "chr1\t100\t.\tA\tG\t.\tq10;s50\t."
+        );
     }
 
     #[test]

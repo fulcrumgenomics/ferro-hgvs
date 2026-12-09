@@ -408,6 +408,64 @@ fn a_defaulted_build_on_chr_style_contigs_warns_once() {
     }
 }
 
+/// The shared line pipeline reports the default-build warning once in input
+/// order, identically for stdin/file and serial/parallel annotation.
+#[test]
+fn annotate_build_warning_survives_the_shared_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let gff = write_gff3(dir.path(), "chr1", ROWS);
+    // Cache hits do not replay parse-time loader diagnostics; compare runs
+    // with the same cache state, not the first parse against a later cache hit.
+    ferro_hgvs::reference::annotation::load_annotations(
+        &gff,
+        &ferro_hgvs::reference::annotation::LoaderConfig::new(),
+    )
+    .unwrap();
+    let vcf = write_three_record_vcf(dir.path(), "chr1");
+    let input = std::fs::read_to_string(&vcf).unwrap();
+    let mut baseline = None;
+    for from_stdin in [false, true] {
+        for workers in ["1", "2"] {
+            let mut args = vec![
+                "annotate-vcf",
+                "-i",
+                if from_stdin {
+                    "-"
+                } else {
+                    vcf.to_str().unwrap()
+                },
+                "--gff",
+                gff.to_str().unwrap(),
+                "-j",
+                workers,
+            ];
+            let output = crate::common::cli::run_ferro(&args, from_stdin.then_some(input.as_str()));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{stderr}");
+            assert_eq!(
+                stderr.matches(DEFAULTED_BUILD_WARNING).count(),
+                1,
+                "{stderr}"
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("NC_000001.11("), "{stdout}");
+            if let Some(expected) = &baseline {
+                assert_eq!(&(stdout.clone(), stderr.clone()), expected);
+            } else {
+                baseline = Some((stdout.clone(), stderr));
+            }
+            args.extend(["--build", "GRCh38"]);
+            let explicit =
+                crate::common::cli::run_ferro(&args, from_stdin.then_some(input.as_str()));
+            assert!(explicit.status.success());
+            assert_eq!(explicit.stdout, stdout.as_bytes());
+            assert!(!String::from_utf8(explicit.stderr)
+                .unwrap()
+                .contains(DEFAULTED_BUILD_WARNING));
+        }
+    }
+}
+
 /// Contigs that are already `NC_` accessions are named as they are, so a
 /// defaulted `--build` resolves nothing and there is no warning.
 #[test]

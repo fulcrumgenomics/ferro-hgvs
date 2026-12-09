@@ -600,6 +600,83 @@ fn annotate_vcf_writes_vcf_4_3_with_percent_encoded_info_values() {
     }
 }
 
+/// Retained scalar/list INFO values encode literal equals without changing
+/// delimiters or flags; the meaning of percent triplets follows the input version.
+#[test]
+fn review_retained_info_equals_are_encoded_on_raw_and_typed_paths() {
+    use ferro_hgvs::reference::transcript::GenomeBuild;
+    use ferro_hgvs::vcf::{BatchConfig, BatchProcessor, VcfLineParser};
+
+    let (gff, gtf) = two_exon_coding_transcript_files();
+    for version in ["4.2", "4.3", "4.4"] {
+        let escaped = if version == "4.2" { "a%253Db" } else { "a%3Db" };
+        let vcf = format!(
+            "##fileformat=VCFv{version}\n\
+            ##INFO=<ID=NOTE,Number=1,Type=String,Description=\"note\">\n\
+            ##INFO=<ID=LIST,Number=.,Type=String,Description=\"list\">\n\
+            ##INFO=<ID=FLAG,Number=0,Type=Flag,Description=\"flag\">\n\
+            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+            chr1\t151\t.\tA\tA\t.\tPASS\tNOTE=a=b;LIST=x=y,a%3Db;UNKNOWN=z=w;FLAG\n"
+        );
+        let header = vcf
+            .lines()
+            .filter(|line| line.starts_with('#'))
+            .collect::<Vec<_>>();
+        let record = VcfLineParser::new(&header, GenomeBuild::GRCh38)
+            .parse_line(vcf.lines().last().unwrap())
+            .unwrap();
+        assert_eq!(record.info["NOTE"].to_string(), "a%3Db");
+        assert_eq!(record.info["LIST"].to_string(), format!("x%3Dy,{escaped}"));
+        assert_eq!(record.info["UNKNOWN"].to_string(), "z%3Dw");
+        for annotation in [gff.path(), gtf.path()] {
+            let (db, _) = load_annotations(annotation, &LoaderConfig::new()).unwrap();
+            let mut outputs = Vec::new();
+            for input in [vcf.clone(), vcf.replace("\t.\tPASS\t", "\tq30\tPASS\t")] {
+                let mut bytes = Vec::new();
+                BatchProcessor::new(&db)
+                    .with_config(BatchConfig::new())
+                    .process_stream(input.as_bytes(), &mut bytes)
+                    .unwrap();
+                outputs.push(String::from_utf8(bytes).unwrap());
+            }
+            for from_stdin in [false, true] {
+                outputs.push(run_annotate_vcf(annotation, &vcf, from_stdin, false));
+            }
+            for output in outputs {
+                let info = output
+                    .lines()
+                    .find(|line| !line.starts_with('#'))
+                    .unwrap()
+                    .split('\t')
+                    .nth(7)
+                    .unwrap()
+                    .split(';')
+                    .collect::<Vec<_>>();
+                let mut retained = info
+                    .into_iter()
+                    .filter(|entry| {
+                        matches!(
+                            entry.split('=').next(),
+                            Some("NOTE" | "LIST" | "UNKNOWN" | "FLAG")
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                retained.sort_unstable();
+                assert_eq!(
+                    retained,
+                    [
+                        "FLAG".to_string(),
+                        format!("LIST=x%3Dy,{escaped}"),
+                        "NOTE=a%3Db".to_string(),
+                        "UNKNOWN=z%3Dw".to_string(),
+                    ],
+                    "{output}"
+                );
+            }
+        }
+    }
+}
+
 /// `extract-hgvs` reads back what `annotate-vcf --ann-format` writes: the
 /// literal `:` and the decoded `=` of an identity (#2305).
 #[test]
@@ -734,9 +811,10 @@ fn minus_strand_insertion_converts_beside_its_sibling_alt() {
     assert_eq!(per_format[0], per_format[1], "GFF3 and GTF disagree");
 }
 
-/// Re-annotating a file keeps an existing ANN value as written: a `%7C`
-/// inside one ANN subfield stays escaped, so it does not become a `|` that
-/// shifts the subfields after it.
+/// Reading an annotated file back keeps an existing ANN value as written: a
+/// `%7C` inside one ANN subfield stays escaped, so it does not become a `|`
+/// that shifts the subfields after it. Re-annotating the file removes that
+/// ANN, since the output header defines ANN as the annotator's (#2300).
 #[test]
 fn annotate_vcf_keeps_escaped_pipes_in_an_existing_ann_value() {
     let (gff, _gtf) = two_exon_coding_transcript_files();
@@ -747,18 +825,22 @@ fn annotate_vcf_keeps_escaped_pipes_in_an_existing_ann_value() {
          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
          chr1\t151\t.\tA\tG\t.\tPASS\tANN={ann}\n"
     );
+    let record = ferro_hgvs::vcf::parse_vcf_string(&vcf)
+        .unwrap()
+        .read_record()
+        .unwrap()
+        .unwrap();
+    let read = record.to_string();
+    let info = read.split('\t').nth(7).unwrap();
+    assert_eq!(info, format!("ANN={ann}"));
+
     let out = run_annotate_vcf(gff.path(), &vcf, false, false);
     let record = out
         .lines()
         .find(|l| !l.starts_with('#'))
         .unwrap_or_else(|| panic!("no record in {out}"));
     let info = record.split('\t').nth(7).unwrap();
-    let written = info
-        .split(';')
-        .find_map(|f| f.strip_prefix("ANN="))
-        .unwrap_or_else(|| panic!("no ANN in {info}"));
-    assert_eq!(written, ann);
-    assert_eq!(written.split('|').count(), ann.split('|').count());
+    assert!(!info.contains("ANN="), "{info}");
 }
 
 /// The minus-strand mirror of [`two_exon_coding_transcript_files`]:

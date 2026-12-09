@@ -3,6 +3,7 @@
 //! This module provides efficient batch processing of VCF records,
 //! supporting streaming, parallel processing, and memory-efficient operations.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
@@ -10,9 +11,11 @@ use crate::error::FerroError;
 use crate::reference::loader::TranscriptDb;
 
 use super::annotate::{
-    generate_info_header_lines, is_annotation_info_header_line, VcfAnnotator, VCF_FILEFORMAT_LINE,
+    annotate_info_column_with_version, prepare_vcf_annotation_line, validate_vcf_header_width,
+    write_annotated_vcf_header, VcfAnnotator, ANNOTATION_INFO_KEYS,
 };
 use super::line::parse_vcf_line_with_build;
+use super::parser::{input_vcf_version, read_header_lines, VcfLineParser};
 use super::record::VcfRecord;
 
 /// Statistics from batch processing
@@ -24,7 +27,7 @@ use super::record::VcfRecord;
 pub struct BatchStats {
     /// Total records processed, including data lines
     /// [`process_stream`](BatchProcessor::process_stream) skipped because they
-    /// failed to parse
+    /// failed to parse or were header lines after the header
     pub total: usize,
     /// Successfully annotated records
     pub annotated: usize,
@@ -189,48 +192,106 @@ impl<'a> BatchProcessor<'a> {
 
     /// Stream process from reader to writer
     ///
-    /// The output starts with [`VCF_FILEFORMAT_LINE`] and the annotation INFO
-    /// definitions, followed by the input's other header lines. An input
-    /// definition of one of the annotation INFO fields is replaced by the
-    /// generated one rather than repeated.
+    /// The header is read by [`read_header_lines`], which skips blank lines,
+    /// and written by [`write_annotated_vcf_header`]: it starts with
+    /// the input version (at least VCF 4.3) and the annotation
+    /// INFO definitions, followed by the input's other header lines, its
+    /// `#CHROM` line included. An input definition of one of the annotation
+    /// INFO fields is replaced by the generated one rather than repeated.
+    ///
+    /// Each data line is read into a typed [`VcfRecord`] by a
+    /// [`VcfLineParser`] built from the input's header lines, annotated, and
+    /// written through `VcfRecord`'s `Display`, so every column is kept
+    /// (#2300). The typed columns keep their meaning rather than their text:
+    /// INFO is written in key order, QUAL as an `f32` and a typed number in
+    /// its shortest form, as [`VcfLineParser`] describes. When the header
+    /// does not parse as a VCF header, or a line does not match its
+    /// definitions, the line is read untyped. A line the parser rejects but
+    /// whose first five columns parse (a QUAL that is not a number, POS 0, a
+    /// `.` FORMAT with sample columns) is annotated from those five columns
+    /// and written back as read, with the annotation added to its INFO column
+    /// ([`annotate_info_column_with_version`]), rather than lose its other columns.
+    ///
+    /// Short rows are padded with `.` to the input `#CHROM` width (at least
+    /// eight columns). A declared pre-4.3 input defining FORMAT `GP`, or using
+    /// `GP` in any record's FORMAT, is rejected regardless of `skip_failed`:
+    /// GP's scale changed in 4.3 and this writer does not convert it.
+    /// A row wider than an explicit `#CHROM` header follows the malformed-row
+    /// policy below. Headerless input can have rows of different widths.
+    ///
+    /// Every input INFO entry with one of the annotation keys is removed
+    /// before annotating, whether or not this run writes that key: the
+    /// header defines those keys as the annotator's.
+    ///
+    /// A trailing `\r` (CRLF input) is removed from every line, and blank
+    /// data lines are skipped. A line that does not parse, or a header line
+    /// (`#...`) after the header, is an error; with
+    /// [`skip_failed`](BatchConfig::skip_failed) it is dropped and counted in
+    /// the stats as a failed record.
     pub fn process_stream<R: Read, W: Write>(
         &mut self,
         reader: R,
         writer: W,
     ) -> Result<BatchStats, FerroError> {
-        let buf_reader = BufReader::new(reader);
+        let mut buf_reader = BufReader::new(reader);
         let mut buf_writer = BufWriter::new(writer);
 
-        let mut batch = Vec::with_capacity(self.config.batch_size);
+        // The records of a batch, and for each the line it was read from when
+        // only its first five columns were parsed.
+        let mut records = Vec::with_capacity(self.config.batch_size);
+        let mut lines = Vec::with_capacity(self.config.batch_size);
 
-        // The output declares VCF 4.3 because the INFO values the annotator
-        // writes are percent-encoded, and defines the fields it adds. The
-        // input's own `##fileformat=` line is replaced rather than repeated.
-        writeln!(buf_writer, "{}", VCF_FILEFORMAT_LINE)?;
-        for header in generate_info_header_lines() {
-            writeln!(buf_writer, "{}", header)?;
-        }
+        let (header_lines, _) = read_header_lines(&mut buf_reader)?;
+        write_annotated_vcf_header(&mut buf_writer, &header_lines)?;
+        let parser = self.line_parser(&header_lines);
+        let input_version = input_vcf_version(&header_lines);
+        let header_columns = header_lines
+            .iter()
+            .find(|line| line.starts_with("#CHROM\t"))
+            .map(|line| line.split('\t').count().max(8));
+        let columns = header_columns.unwrap_or(8);
+        let mut input_error = None;
 
         for line in buf_reader.lines() {
-            let line = line?;
-
-            if line.starts_with('#') {
-                // Pass through the other header lines
-                if !line.starts_with("##fileformat=") && !is_annotation_info_header_line(&line) {
-                    writeln!(buf_writer, "{}", line)?;
+            let mut line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    input_error = Some(error);
+                    break;
                 }
-                continue;
+            };
+            if line.ends_with('\r') {
+                line.pop();
             }
 
-            // Empty lines are valid in VCF files and are silently skipped.
-            // This matches the behavior of most VCF parsers (bcftools, htslib).
+            // Empty lines are skipped, as htslib skips them.
             if line.is_empty() {
                 continue;
             }
 
-            // Parse record
-            let record = match self.parse_line(&line) {
-                Ok(r) => r,
+            let parsed = if line.starts_with('#') {
+                // Writing it would put a header line among the data lines.
+                Err(FerroError::Parse {
+                    msg: format!("header line after the first data line: {line}"),
+                    pos: 0,
+                    diagnostic: None,
+                })
+            } else {
+                // Refuse before typed parsing, raw fallback and skip_failed. Parse
+                // the original row: typed parsing would expand padded samples to
+                // one dot per FORMAT key instead of keeping a single missing dot.
+                let prepared = prepare_vcf_annotation_line(&line, input_version, columns)?;
+                validate_vcf_header_width(&line, header_columns).and_then(|()| {
+                    match parser.parse_line(&line) {
+                        Ok(record) => Ok((record, None)),
+                        // The five-column parse's error names the column at fault.
+                        Err(_) => parse_vcf_line_with_build(&line, self.db.genome_build)
+                            .map(|record| (record, Some(prepared.into_owned()))),
+                    }
+                })
+            };
+            let (mut record, line) = match parsed {
+                Ok(parsed) => parsed,
                 Err(e) => {
                     if !self.config.skip_failed {
                         return Err(e);
@@ -242,61 +303,84 @@ impl<'a> BatchProcessor<'a> {
                     continue;
                 }
             };
-
-            batch.push(record);
+            record
+                .info
+                .retain(|key, _| !ANNOTATION_INFO_KEYS.contains(&key.as_str()));
+            records.push(record);
+            lines.push(line);
 
             // Process batch when full
-            if batch.len() >= self.config.batch_size {
-                self.write_batch(&batch, &mut buf_writer)?;
+            if records.len() >= self.config.batch_size {
+                self.write_batch(&records, &lines, &mut buf_writer, input_version, columns)?;
 
                 // Report progress
                 if let Some(ref callback) = self.config.progress {
                     callback(self.stats.total, 0); // 0 = unknown total
                 }
 
-                batch.clear();
+                records.clear();
+                lines.clear();
             }
         }
 
         // Process remaining records
-        if !batch.is_empty() {
-            self.write_batch(&batch, &mut buf_writer)?;
+        if !records.is_empty() {
+            self.write_batch(&records, &lines, &mut buf_writer, input_version, columns)?;
         }
 
         buf_writer.flush()?;
+        if let Some(error) = input_error {
+            return Err(error.into());
+        }
         Ok(self.stats.clone())
     }
 
-    /// Parse one VCF data line, tagging the record with the database's build.
+    /// The parser for the data lines that follow `header_lines`, tagging each
+    /// record with the database's build.
     ///
     /// The build comes from the [`TranscriptDb`] rather than from
     /// [`BatchConfig`]: the records are only ever resolved against this
     /// database's coordinates, so a separate setting could only disagree with
     /// it.
-    fn parse_line(&self, line: &str) -> Result<VcfRecord, FerroError> {
-        parse_vcf_line_with_build(line, self.db.genome_build)
+    fn line_parser(&self, header_lines: &[String]) -> VcfLineParser {
+        VcfLineParser::new(header_lines, self.db.genome_build)
     }
 
-    /// Write a batch of records to the writer
+    /// Write a batch of records to the writer.
+    ///
+    /// `lines` holds, for each record, the line it was read from when only
+    /// its first five columns were parsed: that line is written back through
+    /// [`annotate_info_column_with_version`], with the annotation (if any) added to its
+    /// INFO column, rather than the record.
     fn write_batch<W: Write>(
         &mut self,
         records: &[VcfRecord],
+        lines: &[Option<String>],
         writer: &mut W,
+        input_version: (u32, u32),
+        columns: usize,
     ) -> Result<(), FerroError> {
         let results = self.process_batch(records);
+        let no_annotations = HashMap::new();
 
-        for (result, original) in results.iter().zip(records.iter()) {
-            match result {
-                Ok(annotated) => {
-                    writeln!(writer, "{}", annotated)?;
+        for ((result, original), line) in results.iter().zip(records).zip(lines) {
+            let text = match (result, line) {
+                (Ok(annotated), None) => annotated.to_string(),
+                (Ok(annotated), Some(line)) => {
+                    annotate_info_column_with_version(line, &annotated.info, input_version)
                 }
-                Err(_) => {
-                    if !self.config.skip_failed {
-                        // Write original if not skipping failed
-                        writeln!(writer, "{}", original)?;
-                    }
+                (Err(_), _) if self.config.skip_failed => continue,
+                // Write original if not skipping failed.
+                (Err(_), None) => original.to_string(),
+                (Err(_), Some(line)) => {
+                    annotate_info_column_with_version(line, &no_annotations, input_version)
                 }
-            }
+            };
+            writeln!(
+                writer,
+                "{}",
+                prepare_vcf_annotation_line(&text, input_version, columns)?
+            )?;
         }
 
         Ok(())
@@ -318,6 +402,7 @@ impl<'a> BatchProcessor<'a> {
 mod tests {
     use super::*;
     use crate::reference::transcript::{Exon, GenomeBuild, ManeStatus, Strand, Transcript};
+    use crate::vcf::{generate_info_header_lines, VCF_FILEFORMAT_LINE};
     use std::sync::OnceLock;
 
     fn create_test_db() -> TranscriptDb {
@@ -363,7 +448,10 @@ mod tests {
             GenomeBuild::Unknown,
         ] {
             let db = TranscriptDb::with_build(build);
-            let record = BatchProcessor::new(&db).parse_line(line).unwrap();
+            let record = BatchProcessor::new(&db)
+                .line_parser(&[])
+                .parse_line(line)
+                .unwrap();
             assert_eq!(record.genome_build, build);
         }
     }
@@ -377,6 +465,7 @@ mod tests {
 
         let db = TranscriptDb::with_build(GenomeBuild::Unknown);
         let record = BatchProcessor::new(&db)
+            .line_parser(&[])
             .parse_line("chr1\t12345\t.\tA\tG")
             .unwrap();
         let result = vcf_to_genomic_hgvs(&record, 0);
@@ -397,25 +486,31 @@ mod tests {
     #[test]
     fn process_stream_reports_parse_errors_from_the_shared_parser() {
         let db = TranscriptDb::with_build(GenomeBuild::GRCh37);
-        let line = "chr1\tnotanumber\t.\tA\tG";
-        let expected = parse_vcf_line_with_build(line, GenomeBuild::GRCh37)
-            .unwrap_err()
-            .to_string();
-        assert!(expected.contains("Invalid position 'notanumber': not a valid integer"));
+        // Five columns, and the eight a typical VCF line has: the error is
+        // the shared parser's either way.
+        for line in [
+            "chr1\tnotanumber\t.\tA\tG",
+            "chr1\tnotanumber\t.\tA\tG\t.\t.\t.",
+        ] {
+            let expected = parse_vcf_line_with_build(line, GenomeBuild::GRCh37)
+                .unwrap_err()
+                .to_string();
+            assert!(expected.contains("Invalid position 'notanumber': not a valid integer"));
 
-        let mut skipping =
-            BatchProcessor::new(&db).with_config(BatchConfig::new().skip_failed(true));
-        let stats = skipping
-            .process_stream(format!("{line}\n").as_bytes(), Vec::new())
-            .unwrap();
-        assert_eq!(stats.errors, vec![expected.clone()]);
+            let mut skipping =
+                BatchProcessor::new(&db).with_config(BatchConfig::new().skip_failed(true));
+            let stats = skipping
+                .process_stream(format!("{line}\n").as_bytes(), Vec::new())
+                .unwrap();
+            assert_eq!(stats.errors, vec![expected.clone()], "{line}");
 
-        let mut strict =
-            BatchProcessor::new(&db).with_config(BatchConfig::new().skip_failed(false));
-        let err = strict
-            .process_stream(format!("{line}\n").as_bytes(), Vec::new())
-            .unwrap_err();
-        assert_eq!(err.to_string(), expected);
+            let mut strict =
+                BatchProcessor::new(&db).with_config(BatchConfig::new().skip_failed(false));
+            let err = strict
+                .process_stream(format!("{line}\n").as_bytes(), Vec::new())
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected, "{line}");
+        }
     }
 
     /// A data line dropped for failing to parse is counted in `total` as well
