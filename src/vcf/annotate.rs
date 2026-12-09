@@ -77,9 +77,6 @@ pub enum Consequence {
     InframeDeletion,
     /// Splice site variant
     SpliceSite,
-    /// Splice region variant that leaves the donor and acceptor dinucleotides
-    /// intact, such as an insertion between an exon's last base and +1
-    SpliceRegion,
     /// Intronic variant
     Intronic,
     /// 5' UTR variant
@@ -96,6 +93,12 @@ pub enum Consequence {
     Intergenic,
     /// Unknown consequence
     Unknown,
+    /// Splice region variant that leaves the donor and acceptor dinucleotides
+    /// intact, such as an insertion between an exon's last base and +1
+    ///
+    /// Added after v1.0.0. It is the last variant so that every variant that
+    /// existed in v1.0.0 keeps its implicit discriminant.
+    SpliceRegion,
 }
 
 impl Consequence {
@@ -870,6 +873,34 @@ mod tests {
     use crate::reference::transcript::{Exon, GenomeBuild, ManeStatus, Strand, Transcript};
     use crate::vcf::test_support::record_with_alts;
     use std::sync::OnceLock;
+
+    /// Variants released in v1.0.0 keep their implicit discriminants, so a
+    /// caller that casts a `Consequence` with `as` reads the same number after
+    /// upgrading. A new variant goes at the end of the enum.
+    #[test]
+    fn v1_0_0_consequence_discriminants_are_stable() {
+        let released = [
+            Consequence::Synonymous,
+            Consequence::Missense,
+            Consequence::Nonsense,
+            Consequence::Frameshift,
+            Consequence::InframeInsertion,
+            Consequence::InframeDeletion,
+            Consequence::SpliceSite,
+            Consequence::Intronic,
+            Consequence::FivePrimeUtr,
+            Consequence::ThreePrimeUtr,
+            Consequence::StartLoss,
+            Consequence::StopLoss,
+            Consequence::NonCoding,
+            Consequence::Intergenic,
+            Consequence::Unknown,
+        ];
+        for (expected, consequence) in released.into_iter().enumerate() {
+            assert_eq!(consequence as usize, expected, "{consequence:?}");
+        }
+        assert_eq!(Consequence::SpliceRegion as usize, released.len());
+    }
 
     fn create_test_db() -> TranscriptDb {
         let mut db = TranscriptDb::with_build(GenomeBuild::GRCh38);
