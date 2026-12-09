@@ -1257,10 +1257,11 @@ fn reads_back_as_compound(wrapped: &Accession) -> bool {
 
 /// One VCF allele described as an HGVS edit on the genomic plus strand.
 ///
-/// This is the edit/interval builder behind [`vcf_to_genomic_hgvs`], which
-/// wraps it in a `g.` interval, and [`VcfToHgvsConverter`], which maps `start`
-/// and `end` onto a transcript. Sharing one builder is what stops those two
-/// paths from disagreeing about the same record (#2289, #2295).
+/// This is the edit/interval builder behind [`genomic_loc_edit`], which wraps
+/// it in a `g.` interval for [`vcf_to_genomic_hgvs`] and the web service's
+/// `vcf-to-hgvs` endpoint, and behind [`VcfToHgvsConverter`], which maps
+/// `start` and `end` onto a transcript. Sharing one builder is what stops
+/// those paths from disagreeing about the same record (#2289, #2295).
 ///
 /// Everything here is in genomic orientation: the edit's bases are the
 /// plus-strand REF/ALT bases, and `start <= end`. [`VcfToHgvsConverter`]
@@ -1522,10 +1523,9 @@ pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVa
             ),
         })?;
 
-    let GenomicEdit { edit, start, end } =
-        genomic_edit_from_alleles(&vcf.chrom, vcf.pos, &vcf.reference, alt)?;
-
-    let interval = genome_interval(start, end);
+    // Build the edit first, so a record that cannot be described reports that
+    // before an unknown contig does.
+    let loc_edit = genomic_loc_edit(&vcf.chrom, vcf.pos, &vcf.reference, alt)?;
 
     // Build the genomic accession from the chromosome name and the record's
     // genome build, e.g. chr1 + GRCh38 → NC_000001.11 (#804).
@@ -1534,8 +1534,24 @@ pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVa
     Ok(GenomeVariant {
         accession,
         gene_symbol: None,
-        loc_edit: LocEdit::new(interval, edit),
+        loc_edit,
     })
+}
+
+/// The `g.` interval and edit [`vcf_to_genomic_hgvs`] gives one VCF allele,
+/// without choosing an accession.
+///
+/// For a caller that names the genomic reference itself, such as the web
+/// service's `vcf-to-hgvs` endpoint, which keeps its own contig table (#2303).
+/// `chrom` is used only in error messages.
+pub(crate) fn genomic_loc_edit(
+    chrom: &str,
+    pos: u64,
+    reference: &str,
+    alt: &str,
+) -> Result<LocEdit<GenomeInterval, NaEdit>, FerroError> {
+    let GenomicEdit { edit, start, end } = genomic_edit_from_alleles(chrom, pos, reference, alt)?;
+    Ok(LocEdit::new(genome_interval(start, end), edit))
 }
 
 #[cfg(test)]

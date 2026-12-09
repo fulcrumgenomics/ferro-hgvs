@@ -1343,7 +1343,58 @@ impl Exon {
     }
 }
 
+/// A cdot record's flat exon table and CDS bounds on
+/// [`crate::reference::Transcript`]'s 1-based inclusive axes.
+///
+/// cdot exons are `[genome_start (1-based incl), genome_end (1-based excl),
+/// tx_start (0-based incl), tx_end (0-based excl)]` and its CDS bounds are
+/// 0-based half-open on the same flat transcript axis (#742, #1619). This is
+/// a basis shift only: it applies no CIGAR and makes no decision about gaps.
+#[derive(Debug, Clone)]
+pub(crate) struct FlatCoordinates {
+    /// One exon per cdot exon, numbered from 1 in cdot's (transcript) order.
+    pub(crate) exons: Vec<crate::reference::transcript::Exon>,
+    /// First CDS base, 1-based inclusive.
+    pub(crate) cds_start: Option<u64>,
+    /// Last CDS base, 1-based inclusive.
+    pub(crate) cds_end: Option<u64>,
+    /// Lowest exon genomic start, 1-based inclusive. `None` with no exons.
+    pub(crate) genomic_start: Option<u64>,
+    /// Highest exon genomic end, 1-based inclusive. `None` with no exons.
+    pub(crate) genomic_end: Option<u64>,
+}
+
 impl CdotTranscript {
+    /// This record's exon table and CDS bounds in the 1-based inclusive
+    /// coordinates [`crate::reference::Transcript`] uses. Shared by the
+    /// FASTA-backed `MultiFastaProvider` path and the web service, so both
+    /// read a cdot record the same way.
+    pub(crate) fn flat_coordinates(&self) -> FlatCoordinates {
+        let exons: Vec<crate::reference::transcript::Exon> = self
+            .exons
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                crate::reference::transcript::Exon::with_genomic(
+                    (i + 1) as u32,
+                    e[2] + 1,               // tx_start: 0-based incl → 1-based incl
+                    e[3],                   // tx_end: 0-based excl = 1-based incl
+                    e[0],                   // genome_start: already 1-based incl
+                    e[1].saturating_sub(1), // genome_end: 1-based excl → incl
+                )
+            })
+            .collect();
+        let genomic_start = exons.iter().filter_map(|e| e.genomic_start).min();
+        let genomic_end = exons.iter().filter_map(|e| e.genomic_end).max();
+        FlatCoordinates {
+            exons,
+            cds_start: self.cds_start.map(|s| s + 1), // 0-based → 1-based
+            cds_end: self.cds_end,                    // 0-based excl = 1-based incl
+            genomic_start,
+            genomic_end,
+        }
+    }
+
     /// Get exons as structured objects.
     pub fn get_exons(&self) -> Vec<Exon> {
         self.exons

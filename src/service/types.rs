@@ -1091,6 +1091,14 @@ impl GenomeBuild {
             GenomeBuild::GRCh38 => "GRCh38",
         }
     }
+
+    /// The library's genome build for this one.
+    pub(crate) fn library_build(&self) -> crate::reference::transcript::GenomeBuild {
+        match self {
+            GenomeBuild::GRCh37 => crate::reference::transcript::GenomeBuild::GRCh37,
+            GenomeBuild::GRCh38 => crate::reference::transcript::GenomeBuild::GRCh38,
+        }
+    }
 }
 
 impl std::fmt::Display for GenomeBuild {
