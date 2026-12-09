@@ -27,6 +27,22 @@ slow the start of a real (or timed) run:
 ferro check --reference ferro-reference --build-cache
 ```
 
+A cdot cache (`.rkyv` or `.bin`) written by a ferro version with another cache format is refused
+with a message to rebuild it: re-run `ferro prepare`, or delete the cache so it is regenerated from
+the cdot JSON.
+
+### Genome build of cdot rows
+
+A cdot transcript normally nests its alignments under `genome_builds`, keyed by build, and each is
+used only for its own build. A flat row (`contig`, `strand` and `exons` at the top level) may name
+its build with `"genome_build"` (`GRCh37` or `GRCh38`; `hg19` and `hg38` are read as those). In the
+primary cdot file, a flat row that does not name one is loaded under the loader's build, but that
+build is a default, not evidence: the service maps such a row only when its `contig` is the exact
+versioned `NC_` accession of the requested chromosome, and refuses a chromosome alias such as `chr7`
+(the g. description is still returned). In a cdot file layered as a secondary build, whether
+loaded at startup or deferred until first use, a flat row that does not name a build is on that
+build; a row that names a build is on the build it names.
+
 ## Optional data
 
 Two opt-in flags provision more than RefSeq. Pass them at prepare time; both are incremental, so
