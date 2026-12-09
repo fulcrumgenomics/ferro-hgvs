@@ -42,6 +42,8 @@
 //!   fixture on demand so tests that read it work on a fresh checkout.
 //! - `spec_enumeration`: same, for the gitignored exhaustive spec test
 //!   enumeration (`hgvs_spec_enumeration.json`).
+//! - `vcf_gff`: writes a GFF3 transcript database from compact rows and reads
+//!   back the INFO values `VcfAnnotator` writes for one record against it.
 //!
 //! `#![allow(dead_code)]`: each integration test binary that does
 //! `mod common;` compiles the full common tree into its binary and the
@@ -62,3 +64,4 @@ pub mod rulings;
 pub mod spec_enumeration;
 pub mod spec_fixture;
 pub mod synthetic;
+pub mod vcf_gff;

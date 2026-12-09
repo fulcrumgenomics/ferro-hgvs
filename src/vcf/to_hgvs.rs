@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use crate::convert::mapper::CoordinateMapper;
 use crate::convert::noncoding::IntronicConsequence;
 use crate::error::FerroError;
+use crate::hgvs::bare_transcript_introns::names_intronic_position;
 use crate::hgvs::edit::{Base, InsertedSequence, NaEdit, Sequence};
 use crate::hgvs::interval::{CdsInterval, GenomeInterval, TxInterval};
 use crate::hgvs::location::{CdsPos, GenomePos, TxPos};
@@ -183,6 +184,24 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// into an intron names its exonic and its intronic end on either strand
     /// (`c.50_51+2del`, #2291). A g. fallback (no genomic coordinates)
     /// stays on the genomic plus strand.
+    ///
+    /// A c./n. description with an intronic position is written on the
+    /// genomic sequence the transcript is placed on
+    /// (`NC_000017.11(NM_000088.3):c.51+1A>G`), since a transcript reference
+    /// has no introns (#2302). That sequence is the RefSeq accession of the
+    /// transcript's chromosome on the transcript's genome build, or the
+    /// contig itself when it is already a versioned `NC_`/`NT_`/`NW_`
+    /// accession. The record's contig is only compared with it, and
+    /// suppresses the wrapper when it does not resolve to the same accession.
+    /// This applies to every transcript namespace (RefSeq on `c.` or `n.`,
+    /// Ensembl, custom IDs) whose wrapped form reads back with the transcript
+    /// as the reference (in practice, a versioned ID), except LRG, whose
+    /// transcripts are annotated on their own LRG genomic sequence
+    /// (`LRG_199t1:c.357+1G>A`). A description with no intronic position
+    /// keeps the bare transcript reference, and so does an intronic one when
+    /// no genomic accession is known, when the record is not shown to be on
+    /// the transcript's sequence, or when the wrapped form would not read
+    /// back with the transcript as the reference (an unversioned ID).
     pub fn convert(&self, vcf: &VcfRecord) -> Result<Vec<HgvsAnnotation>, FerroError> {
         let mut annotations = Vec::new();
 
@@ -235,7 +254,9 @@ impl<'a> VcfToHgvsConverter<'a> {
         // Try to map to transcript coordinates
         if self.transcript.has_genomic_coords() {
             let edit = self.drop_stated_bases_over_an_intron(edit, genomic_start, genomic_end);
-            self.convert_with_transcript(genomic_start, genomic_end, edit)
+            let mut annotation = self.convert_with_transcript(genomic_start, genomic_end, edit)?;
+            annotation.variant = self.on_genomic_reference_if_intronic(annotation.variant, vcf);
+            Ok(annotation)
         } else {
             // Fall back to genomic-only representation
             self.convert_genomic_only(vcf, genomic_start, genomic_end, edit)
@@ -711,6 +732,91 @@ impl<'a> VcfToHgvsConverter<'a> {
         None
     }
 
+    /// `variant` re-expressed on the genomic sequence the transcript is placed
+    /// on when it names an intronic position, and `variant` unchanged
+    /// otherwise (#2302).
+    ///
+    /// A transcript reference contains no introns, so the spec gives an
+    /// intronic `c.`/`n.` position on a genomic reference: "intronic sequences
+    /// ... may only be used to describe a variant when a genomic reference
+    /// sequence identifier is provided, e.g., `NC_000023.11(NM_004006.2):c.93+1G>T`"
+    /// (`background/refseq.md:47`; for `n.`, `consultation/SVD-WG002.md:23`).
+    /// The decided `bare-transcript-intronic-position` ruling keeps the bare
+    /// form a *user* wrote (strict refuses it as W4007, lenient accepts it),
+    /// but ferro's own output must not manufacture one; the normalizer
+    /// re-parents an intronic offset it creates for the same reason (#1704).
+    ///
+    /// The rule is wider than W4007's: any transcript namespace is wrapped,
+    /// including Ensembl and an `NM_` described on `n.`, because none of them
+    /// contains introns. LRG is the exception: an `LRG_…t…` transcript is
+    /// annotated on its own LRG genomic sequence, and the spec lists
+    /// `LRG_199t1:c.357+1G>A` as correct (`background/refseq.md:49`). W4007
+    /// still refuses that bare LRG form under strict parsing; #2340 tracks
+    /// exempting it.
+    ///
+    /// The genomic reference is the transcript's placement, the sequence the
+    /// offsets were computed on (see [`Self::genomic_reference`]). The bare
+    /// form is kept rather than the annotation dropped (that is the pre-#2302
+    /// string, which lenient parsing accepts) when there is no such reference,
+    /// or when the wrapped reference would not read back with the transcript
+    /// as its reference accession (see [`reads_back_as_compound`]).
+    fn on_genomic_reference_if_intronic(
+        &self,
+        variant: HgvsVariant,
+        vcf: &VcfRecord,
+    ) -> HgvsVariant {
+        if !names_intronic_position(&variant) {
+            return variant;
+        }
+        let wrap = |accession: &Accession| -> Option<Accession> {
+            if accession.is_lrg() {
+                return None;
+            }
+            let wrapped = accession
+                .clone()
+                .with_genomic_context(self.genomic_reference(vcf)?);
+            reads_back_as_compound(&wrapped).then_some(wrapped)
+        };
+        match variant {
+            HgvsVariant::Cds(mut v) => {
+                if let Some(wrapped) = wrap(&v.accession) {
+                    v.accession = wrapped;
+                }
+                HgvsVariant::Cds(v)
+            }
+            HgvsVariant::Tx(mut v) => {
+                if let Some(wrapped) = wrap(&v.accession) {
+                    v.accession = wrapped;
+                }
+                HgvsVariant::Tx(v)
+            }
+            other => other,
+        }
+    }
+
+    /// The genomic accession of the sequence the transcript is placed on, or
+    /// `None` when there is none to name.
+    ///
+    /// It is the transcript's chromosome resolved on the **transcript's**
+    /// genome build: the intronic offsets were computed from the transcript's
+    /// exon coordinates, so a record whose build label differs does not move
+    /// them onto another assembly. `None` when that contig has no genomic
+    /// accession (see [`genomic_accession_for`]), or when the record's contig
+    /// does not resolve to the same accession on that build: another
+    /// chromosome, the other build's `NC_` version, or a contig with no
+    /// accession of its own (an alt or unplaced scaffold name). The record is
+    /// then not shown to be on the sequence the offsets describe, and naming a
+    /// genomic reference would assert a placement the conversion did not use.
+    fn genomic_reference(&self, vcf: &VcfRecord) -> Option<Accession> {
+        let build = self.transcript.genome_build;
+        // Always set here: only a transcript with genomic coordinates
+        // (`has_genomic_coords`, which requires a chromosome) is mapped.
+        let placed = self.transcript.chromosome.as_deref()?;
+        let genomic = genomic_accession_for(placed, build).ok()?;
+        let record = genomic_accession_for(&vcf.chrom, build).ok()?;
+        (record == genomic).then_some(genomic)
+    }
+
     /// Build an accession from the transcript ID
     fn build_accession(&self) -> Accession {
         // Parse transcript ID to extract prefix, number, and version
@@ -1090,15 +1196,62 @@ fn trim_common_bases<'a>(reference: &'a str, alt: &'a str) -> (&'a str, &'a str,
 /// a normalization concern handled by `normalize()`, consistent with how the
 /// rest of the crate treats mitochondrial genomic variants.
 ///
-/// Declines (`Err`) for any contig the human alias table does not cover
-/// (unplaced/alt scaffolds, unknown names) rather than emitting a malformed
-/// `NC_<name>` accession.
+/// A contig the table does not list is used as-is when its name is already a
+/// versioned RefSeq chromosome or scaffold accession (`NC_`, `NT_`, `NW_`,
+/// e.g. a non-human `NC_007112.7`, the other build's `NC_000001.10`, or
+/// `NW_025791756.1`). Any other contig (UCSC alt or unplaced names, an
+/// unversioned accession, unknown names) declines (`Err`) rather than
+/// emitting a malformed `NC_<name>` accession.
 fn genomic_accession_for(chrom: &str, build: GenomeBuild) -> Result<Accession, FerroError> {
-    match default_human_aliases().resolve_to_refseq(chrom, build) {
-        Some(refseq) => Ok(parse_accession(refseq)),
-        None => Err(FerroError::ConversionError {
-            msg: format!("no RefSeq genomic accession for contig '{chrom}' on {build}"),
-        }),
+    if let Some(refseq) = default_human_aliases().resolve_to_refseq(chrom, build) {
+        return Ok(parse_accession(refseq));
+    }
+    if is_versioned_refseq_genomic(chrom) {
+        return Ok(parse_accession(chrom));
+    }
+    Err(FerroError::ConversionError {
+        msg: format!("no RefSeq genomic accession for contig '{chrom}' on {build}"),
+    })
+}
+
+/// Whether `name` is a versioned RefSeq chromosome or scaffold accession
+/// (`NC_`, `NT_` or `NW_`, digits, `.`, a version) that ferro's own parser
+/// reads back verbatim. A version that does not fit `u32` or is zero-padded
+/// is refused, since the parser would rename it (`NC_000001.011` as
+/// `NC_000001.11`) or not read it as a version at all.
+///
+/// `NG_` (RefSeqGene) is left out on purpose: its coordinates are a gene
+/// region's, not a chromosome's, so a contig named for one is not the
+/// chromosome-level placement this resolver names (the `g.` path uses it
+/// too).
+fn is_versioned_refseq_genomic(name: &str) -> bool {
+    // Parsed with a `:g.` suffix, as `parse_accession` expects an accession
+    // to be followed by its separator.
+    let probe = format!("{name}:g.");
+    let Ok((":g.", accession)) = crate::hgvs::parser::accession::parse_accession(&probe) else {
+        return false;
+    };
+    matches!(&*accession.prefix, "NC" | "NT" | "NW")
+        && accession.genomic_context.is_none()
+        && accession.version.is_some()
+        && !accession.number.is_empty()
+        && accession.number.bytes().all(|b| b.is_ascii_digit())
+        && accession.full() == name
+}
+
+/// Whether the compound reference `wrapped` (`NC_…(transcript)`) reads back
+/// through ferro's own parser as itself: the transcript as the reference
+/// accession and the outer one as its genomic context.
+///
+/// An unversioned transcript ID inside parentheses (`NC_000001.11(CUSTOM_TX)`)
+/// is read as a gene selector on the chromosome instead, so the transcript
+/// would be lost as the reference; such an ID keeps the bare form.
+fn reads_back_as_compound(wrapped: &Accession) -> bool {
+    let rendered = wrapped.full();
+    let probe = format!("{rendered}:c.");
+    match crate::hgvs::parser::accession::parse_accession(&probe) {
+        Ok((":c.", parsed)) => parsed.genomic_context.is_some() && parsed.full() == rendered,
+        _ => false,
     }
 }
 
@@ -1353,8 +1506,10 @@ fn genome_interval(start: u64, end: u64) -> GenomeInterval {
 ///
 /// Returns `ConversionError` when the record cannot be described: an
 /// out-of-range `alt_index`, an empty REF, POS 0, a position that would
-/// overflow, an insertion before the first base, an unknown contig, or a
-/// base other than `A`, `C`, `G`, `T` or `N` (any case) in REF or ALT.
+/// overflow, an insertion before the first base, a contig with no RefSeq
+/// genomic accession (one the human alias table does not list and whose name
+/// is not itself a versioned `NC_`/`NT_`/`NW_` accession), or a base other
+/// than `A`, `C`, `G`, `T` or `N` (any case) in REF or ALT.
 pub fn vcf_to_genomic_hgvs(vcf: &VcfRecord, alt_index: usize) -> Result<GenomeVariant, FerroError> {
     let alt = vcf
         .alternate
@@ -1958,11 +2113,9 @@ mod tests {
     /// `parse_hgvs` is lenient on some malformed shapes (`c.3delins` with no
     /// sequence), so it would not catch a malformed emission.
     ///
-    /// One strict rule is relaxed: W4007 (an intronic offset on a bare `c.`/`n.`
-    /// transcript accession, `checklist.md:20`). The converter annotates
-    /// intronic positions on the bare transcript accession for every edit kind;
-    /// that is independent of how the edit and interval are built, which is
-    /// what these tests pin. `ferro parse` does not apply this rule.
+    /// No strict rule is relaxed: an intronic position is written on the
+    /// record's genomic reference (`NC_…(NM_…):c.`), which W4007 accepts
+    /// (#2302).
     fn assert_converted(
         transcript: &Transcript,
         pos: u64,
@@ -1970,29 +2123,57 @@ mod tests {
         alt: &str,
         expected: &str,
     ) {
-        use crate::error_handling::{ErrorConfig, ErrorOverride, ErrorType};
+        assert_converted_record(transcript, &chr1_record(pos, reference, alt), expected);
+    }
+
+    /// [`assert_converted`] for a record on any contig and build.
+    fn assert_converted_record(transcript: &Transcript, vcf: &VcfRecord, expected: &str) {
+        use crate::error_handling::ErrorConfig;
         use crate::hgvs::parser::parse_hgvs_with_config;
 
+        let (pos, reference) = (vcf.pos, &vcf.reference);
+        let alt = &vcf.alternate[0];
         let converter = VcfToHgvsConverter::new(transcript);
-        let vcf = chr1_record(pos, reference, alt);
         let annotations = converter
-            .convert(&vcf)
+            .convert(vcf)
             .unwrap_or_else(|e| panic!("{pos} {reference}>{alt}: conversion failed: {e}"));
         assert_eq!(annotations.len(), 1);
         let emitted = annotations[0].hgvs_string();
-        assert_eq!(emitted, expected, "{pos} {reference}>{alt}");
+        assert_eq!(emitted, expected, "{} {pos} {reference}>{alt}", vcf.chrom);
 
-        let config = ErrorConfig::strict()
-            .with_override(ErrorType::IntronicOnBareTranscript, ErrorOverride::Accept);
-        let reparsed = parse_hgvs_with_config(&emitted, config).unwrap_or_else(|e| {
-            panic!("emitted {emitted:?} is rejected by the strict parser: {e}")
-        });
+        let reparsed =
+            parse_hgvs_with_config(&emitted, ErrorConfig::strict()).unwrap_or_else(|e| {
+                panic!("emitted {emitted:?} is rejected by the strict parser: {e}")
+            });
         assert!(
             reparsed.warnings.is_empty(),
             "emitted {emitted:?} parsed with warnings: {:?}",
             reparsed.warnings
         );
         assert_eq!(reparsed.result.to_string(), emitted);
+        // The reference reads back as the same entity: the transcript stays
+        // the reference (a wrapper's inner is not taken for a gene selector)
+        // and the genomic context is the one emitted.
+        assert_same_reference(&annotations[0].variant, &reparsed.result);
+    }
+
+    /// `reparsed` names the same reference as `emitted`: the same primary
+    /// accession, the same genomic context, and no gene selector.
+    fn assert_same_reference(emitted: &HgvsVariant, reparsed: &HgvsVariant) {
+        let (Some(want), Some(got)) = (emitted.accession(), reparsed.accession()) else {
+            panic!("{emitted} or {reparsed} has no accession");
+        };
+        assert_eq!(
+            got.transcript_accession(),
+            want.transcript_accession(),
+            "{emitted}"
+        );
+        assert_eq!(
+            got.genomic_context.as_deref().map(Accession::full),
+            want.genomic_context.as_deref().map(Accession::full),
+            "{emitted}"
+        );
+        assert_eq!(reparsed.gene_symbol(), None, "{emitted}");
     }
 
     /// Assert the converter refuses the record with a `ConversionError`
@@ -2053,7 +2234,13 @@ mod tests {
         assert_converted(&nc, 1099, &reference, &reference, "NM_000088.3:n.100_101=");
         // An identity ending inside the intron names it with an offset and
         // keeps its bases.
-        assert_converted(&tx, 1098, "ACG", "ACG", "NM_000088.3:c.50_51+1ACG=");
+        assert_converted(
+            &tx,
+            1098,
+            "ACG",
+            "ACG",
+            "NC_000001.11(NM_000088.3):c.50_51+1ACG=",
+        );
     }
 
     #[test]
@@ -2147,12 +2334,30 @@ mod tests {
     #[test]
     fn test_converter_insertion_intronic() {
         let tx = create_test_transcript();
-        assert_converted(&tx, 1500, "A", "AT", "NM_000088.3:c.51+401_51+402insT");
+        assert_converted(
+            &tx,
+            1500,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000088.3):c.51+401_51+402insT",
+        );
         // 3' half of the intron: offsets count back from the next exon.
-        assert_converted(&tx, 1900, "A", "AT", "NM_000088.3:c.52-100_52-99insT");
+        assert_converted(
+            &tx,
+            1900,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000088.3):c.52-100_52-99insT",
+        );
 
         let nc = create_noncoding_test_transcript();
-        assert_converted(&nc, 1500, "A", "AT", "NM_000088.3:n.100+401_100+402insT");
+        assert_converted(
+            &nc,
+            1500,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000088.3):n.100+401_100+402insT",
+        );
     }
 
     #[test]
@@ -2160,13 +2365,37 @@ mod tests {
         let tx = create_test_transcript();
         // After the last base of exon 1: the second flank is intronic, and
         // both flanks are mapped.
-        assert_converted(&tx, 1099, "A", "AT", "NM_000088.3:c.51_51+1insT");
+        assert_converted(
+            &tx,
+            1099,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000088.3):c.51_51+1insT",
+        );
         // Before the first base of exon 2: the first flank is intronic.
-        assert_converted(&tx, 1999, "A", "AT", "NM_000088.3:c.52-1_52insT");
+        assert_converted(
+            &tx,
+            1999,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000088.3):c.52-1_52insT",
+        );
 
         let nc = create_noncoding_test_transcript();
-        assert_converted(&nc, 1099, "A", "AT", "NM_000088.3:n.100_100+1insT");
-        assert_converted(&nc, 1999, "A", "AT", "NM_000088.3:n.101-1_101insT");
+        assert_converted(
+            &nc,
+            1099,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000088.3):n.100_100+1insT",
+        );
+        assert_converted(
+            &nc,
+            1999,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000088.3):n.101-1_101insT",
+        );
     }
 
     /// Convert a single-ALT chr1 record and return its one annotation.
@@ -2249,7 +2478,13 @@ mod tests {
         }
         // Fully intronic and fully exonic identities convert.
         let tx = create_test_transcript();
-        assert_converted(&tx, 1997, "ACG", "ACG", "NM_000088.3:c.52-3_52-1ACG=");
+        assert_converted(
+            &tx,
+            1997,
+            "ACG",
+            "ACG",
+            "NC_000001.11(NM_000088.3):c.52-3_52-1ACG=",
+        );
         assert_converted(&tx, 3097, "ACG", "ACG", "NM_000088.3:c.*48_*50ACG=");
     }
 
@@ -2259,13 +2494,37 @@ mod tests {
         // intron-aware mapper, whichever direction it crosses the edge.
         let tx = create_test_transcript();
         // Exon 1 into intron 1 (g.1098-1100).
-        assert_converted(&tx, 1098, "ACG", "ACG", "NM_000088.3:c.50_51+1ACG=");
+        assert_converted(
+            &tx,
+            1098,
+            "ACG",
+            "ACG",
+            "NC_000001.11(NM_000088.3):c.50_51+1ACG=",
+        );
         // Intron 1 into exon 2 (g.1999-2001).
-        assert_converted(&tx, 1999, "ACG", "ACG", "NM_000088.3:c.52-1_53ACG=");
+        assert_converted(
+            &tx,
+            1999,
+            "ACG",
+            "ACG",
+            "NC_000001.11(NM_000088.3):c.52-1_53ACG=",
+        );
 
         let nc = create_noncoding_test_transcript();
-        assert_converted(&nc, 1098, "ACG", "ACG", "NM_000088.3:n.99_100+1ACG=");
-        assert_converted(&nc, 1999, "ACG", "ACG", "NM_000088.3:n.101-1_102ACG=");
+        assert_converted(
+            &nc,
+            1098,
+            "ACG",
+            "ACG",
+            "NC_000001.11(NM_000088.3):n.99_100+1ACG=",
+        );
+        assert_converted(
+            &nc,
+            1999,
+            "ACG",
+            "ACG",
+            "NC_000001.11(NM_000088.3):n.101-1_102ACG=",
+        );
     }
 
     #[test]
@@ -2315,7 +2574,7 @@ mod tests {
         let tx = create_test_transcript();
         assert_converted(&tx, 1050, "A", "G", "NM_000088.3:c.2A>G");
         assert_converted(&tx, 1050, "ACG", "TTT", "NM_000088.3:c.2_4delinsTTT");
-        assert_converted(&tx, 1500, "A", "G", "NM_000088.3:c.51+401A>G");
+        assert_converted(&tx, 1500, "A", "G", "NC_000001.11(NM_000088.3):c.51+401A>G");
     }
 
     #[test]
@@ -2329,7 +2588,13 @@ mod tests {
         assert_converted(&tx, 1050, "ACGTACGTACG", "A", "NM_000088.3:c.3_12del");
         assert_converted(&tx, 1050, "ACGTACGTACGT", "A", "NM_000088.3:c.3_13del");
         // Intronic.
-        assert_converted(&tx, 1500, "ACG", "A", "NM_000088.3:c.51+402_51+403del");
+        assert_converted(
+            &tx,
+            1500,
+            "ACG",
+            "A",
+            "NC_000001.11(NM_000088.3):c.51+402_51+403del",
+        );
 
         let nc = create_noncoding_test_transcript();
         assert_converted(&nc, 1050, "ACG", "A", "NM_000088.3:n.52_53del");
@@ -2380,7 +2645,7 @@ mod tests {
         let mut tx = create_test_transcript();
         // Fill the transcript cache while g.1100 is intronic (c.51+1).
         assert_eq!(tx.introns()[0].genomic_start, Some(1100));
-        assert_converted(&tx, 1100, "A", "G", "NM_000088.3:c.51+1A>G");
+        assert_converted(&tx, 1100, "A", "G", "NC_000001.11(NM_000088.3):c.51+1A>G");
         tx.exons[0] = Exon::with_genomic(1, 1, 101, 1000, 1100);
         tx.exons[1] = Exon::with_genomic(2, 102, 201, 2000, 2099);
         tx.exons[2] = Exon::with_genomic(3, 202, 301, 3000, 3099);
@@ -2398,7 +2663,7 @@ mod tests {
         // Deletes g.1099-1101: c.51, c.52 and c.52+1 under the edited exons
         // (the stale cache read g.1101 as c.51+2).
         let ann = convert_one(&tx, 1098, "AAAA", "A");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52+1del");
+        assert_eq!(ann.hgvs_string(), "NC_000001.11(NM_000088.3):c.51_52+1del");
         assert_eq!(
             ann.intronic_consequence,
             Some(IntronicConsequence::SpliceDonorVariant)
@@ -2407,7 +2672,7 @@ mod tests {
         assert_eq!(position.offset, 1);
         assert_eq!(position.tx_boundary_pos, 101);
         let ann = convert_one(&tx, 1101, "A", "G");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.52+1A>G");
+        assert_eq!(ann.hgvs_string(), "NC_000001.11(NM_000088.3):c.52+1A>G");
         let HgvsVariant::Cds(v) = ann.variant else {
             panic!("expected coding annotation")
         };
@@ -2462,12 +2727,18 @@ mod tests {
         assert_converted(&tx, 3050, "A", "G", "NM_000099.1:c.1T>C");
         assert_converted(&tx, 3051, "c", "t", "NM_000099.1:c.-1G>A");
         assert_converted(&tx, 1049, "G", "T", "NM_000099.1:c.*1C>A");
-        assert_converted(&tx, 2500, "A", "G", "NM_000099.1:c.52-401T>C");
-        assert_converted(&tx, 2999, "C", "A", "NM_000099.1:c.51+1G>T");
+        assert_converted(&tx, 2500, "A", "G", "NC_000001.11(NM_000099.1):c.52-401T>C");
+        assert_converted(&tx, 2999, "C", "A", "NC_000001.11(NM_000099.1):c.51+1G>T");
 
         let nc = create_minus_strand_noncoding_test_transcript();
         assert_converted(&nc, 3050, "A", "G", "NM_000099.1:n.50T>C");
-        assert_converted(&nc, 2500, "A", "G", "NM_000099.1:n.101-401T>C");
+        assert_converted(
+            &nc,
+            2500,
+            "A",
+            "G",
+            "NC_000001.11(NM_000099.1):n.101-401T>C",
+        );
     }
 
     #[test]
@@ -2476,15 +2747,33 @@ mod tests {
         // Deletes g.3051-3052 (c.-1, c.-2); listed 5' to 3' on the transcript.
         assert_converted(&tx, 3050, "ACG", "A", "NM_000099.1:c.-2_-1del");
         // Intronic: g.2501-2502 are c.52-402 and c.52-403.
-        assert_converted(&tx, 2500, "AAA", "A", "NM_000099.1:c.52-403_52-402del");
+        assert_converted(
+            &tx,
+            2500,
+            "AAA",
+            "A",
+            "NC_000001.11(NM_000099.1):c.52-403_52-402del",
+        );
         // From exon 1 into intron 1: g.2996-3002 are c.51+4 .. c.49.
-        assert_converted(&tx, 2995, "AAAAAAAC", "A", "NM_000099.1:c.49_51+4del");
+        assert_converted(
+            &tx,
+            2995,
+            "AAAAAAAC",
+            "A",
+            "NC_000001.11(NM_000099.1):c.49_51+4del",
+        );
         // g.3040-3050 are c.1 .. c.11.
         assert_converted(&tx, 3039, "AACGTACGTACG", "A", "NM_000099.1:c.1_11del");
 
         let nc = create_minus_strand_noncoding_test_transcript();
         assert_converted(&nc, 3050, "ACG", "A", "NM_000099.1:n.48_49del");
-        assert_converted(&nc, 2500, "AAA", "A", "NM_000099.1:n.101-403_101-402del");
+        assert_converted(
+            &nc,
+            2500,
+            "AAA",
+            "A",
+            "NC_000001.11(NM_000099.1):n.101-403_101-402del",
+        );
         assert_converted(&nc, 3039, "AACGTACGTACG", "A", "NM_000099.1:n.50_60del");
     }
 
@@ -2511,14 +2800,44 @@ mod tests {
         // Between the stop codon's last base (c.201, g.1050) and c.*1.
         assert_converted(&tx, 1049, "A", "AGT", "NM_000099.1:c.201_*1insAC");
         // Intronic, and at both exon edges.
-        assert_converted(&tx, 2500, "A", "AT", "NM_000099.1:c.52-402_52-401insA");
-        assert_converted(&tx, 2999, "A", "AT", "NM_000099.1:c.51_51+1insA");
-        assert_converted(&tx, 2099, "A", "AT", "NM_000099.1:c.52-1_52insA");
+        assert_converted(
+            &tx,
+            2500,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000099.1):c.52-402_52-401insA",
+        );
+        assert_converted(
+            &tx,
+            2999,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000099.1):c.51_51+1insA",
+        );
+        assert_converted(
+            &tx,
+            2099,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000099.1):c.52-1_52insA",
+        );
 
         let nc = create_minus_strand_noncoding_test_transcript();
         assert_converted(&nc, 3050, "A", "ATG", "NM_000099.1:n.49_50insCA");
-        assert_converted(&nc, 2999, "A", "AT", "NM_000099.1:n.100_100+1insA");
-        assert_converted(&nc, 2099, "A", "AT", "NM_000099.1:n.101-1_101insA");
+        assert_converted(
+            &nc,
+            2999,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000099.1):n.100_100+1insA",
+        );
+        assert_converted(
+            &nc,
+            2099,
+            "A",
+            "AT",
+            "NC_000001.11(NM_000099.1):n.101-1_101insA",
+        );
     }
 
     #[test]
@@ -2541,7 +2860,7 @@ mod tests {
         for (pos, suffix, offset, expected) in cases {
             let ann = convert_one(&tx, pos, "A", "AT");
             let hgvs = ann.hgvs_string();
-            assert_eq!(hgvs, format!("NM_000099.1:{suffix}"));
+            assert_eq!(hgvs, format!("NC_000001.11(NM_000099.1):{suffix}"));
             assert!(ann.is_intronic, "{hgvs}");
             assert_eq!(ann.intron_number, Some(1), "{hgvs}");
             assert_eq!(
@@ -2560,7 +2879,13 @@ mod tests {
         assert_converted(&tx, 3050, "A", "A", "NM_000099.1:c.1T=");
         assert_converted(&tx, 3050, "ACG", "acg", "NM_000099.1:c.-2_1CGT=");
         // Across the exon 1 / intron 1 edge: g.2999-3001 are c.51+1 .. c.50.
-        assert_converted(&tx, 2999, "ACG", "ACG", "NM_000099.1:c.50_51+1CGT=");
+        assert_converted(
+            &tx,
+            2999,
+            "ACG",
+            "ACG",
+            "NC_000001.11(NM_000099.1):c.50_51+1CGT=",
+        );
         // Over the whole of intron 1 (g.2100-2999): c.51 is g.3000 and c.52 is
         // g.2099, so the interval holds none of the intronic bases and they are
         // dropped after re-orientation as on the plus strand (#2305).
@@ -3107,15 +3432,45 @@ mod tests {
         // `c.51delinsGT`), which parses as a shorter variant.
         let tx = create_test_transcript();
         // g.1098-1101: c.50, c.51, c.51+1, c.51+2.
-        assert_converted(&tx, 1097, "AAAAA", "A", "NM_000088.3:c.50_51+2del");
+        assert_converted(
+            &tx,
+            1097,
+            "AAAAA",
+            "A",
+            "NC_000001.11(NM_000088.3):c.50_51+2del",
+        );
         // g.1099-1100: c.51, c.51+1.
-        assert_converted(&tx, 1099, "AA", "GT", "NM_000088.3:c.51_51+1delinsGT");
+        assert_converted(
+            &tx,
+            1099,
+            "AA",
+            "GT",
+            "NC_000001.11(NM_000088.3):c.51_51+1delinsGT",
+        );
         // g.1090-1100.
-        assert_converted(&tx, 1089, "AAAAAAAAAAAA", "A", "NM_000088.3:c.42_51+1del");
+        assert_converted(
+            &tx,
+            1089,
+            "AAAAAAAAAAAA",
+            "A",
+            "NC_000001.11(NM_000088.3):c.42_51+1del",
+        );
 
         let nc = create_noncoding_test_transcript();
-        assert_converted(&nc, 1097, "AAAAA", "A", "NM_000088.3:n.99_100+2del");
-        assert_converted(&nc, 1099, "AA", "GT", "NM_000088.3:n.100_100+1delinsGT");
+        assert_converted(
+            &nc,
+            1097,
+            "AAAAA",
+            "A",
+            "NC_000001.11(NM_000088.3):n.99_100+2del",
+        );
+        assert_converted(
+            &nc,
+            1099,
+            "AA",
+            "GT",
+            "NC_000001.11(NM_000088.3):n.100_100+1delinsGT",
+        );
     }
 
     #[test]
@@ -3123,11 +3478,29 @@ mod tests {
         // The direction that already worked before #2291 keeps working.
         let tx = create_test_transcript();
         // g.1996-2002: c.52-4 .. c.54.
-        assert_converted(&tx, 1995, "AAAAAAAA", "A", "NM_000088.3:c.52-4_54del");
-        assert_converted(&tx, 1998, "AAA", "GT", "NM_000088.3:c.52-2_52delinsGT");
+        assert_converted(
+            &tx,
+            1995,
+            "AAAAAAAA",
+            "A",
+            "NC_000001.11(NM_000088.3):c.52-4_54del",
+        );
+        assert_converted(
+            &tx,
+            1998,
+            "AAA",
+            "GT",
+            "NC_000001.11(NM_000088.3):c.52-2_52delinsGT",
+        );
 
         let nc = create_noncoding_test_transcript();
-        assert_converted(&nc, 1995, "AAAAAAAA", "A", "NM_000088.3:n.101-4_103del");
+        assert_converted(
+            &nc,
+            1995,
+            "AAAAAAAA",
+            "A",
+            "NC_000001.11(NM_000088.3):n.101-4_103del",
+        );
     }
 
     #[test]
@@ -3136,15 +3509,45 @@ mod tests {
         // entering exon 2 from the low side is exonic and its end intronic.
         let tx = create_minus_strand_test_transcript();
         // g.2098-2101 are c.53, c.52, c.52-1, c.52-2.
-        assert_converted(&tx, 2097, "AAAAA", "A", "NM_000099.1:c.52-2_53del");
+        assert_converted(
+            &tx,
+            2097,
+            "AAAAA",
+            "A",
+            "NC_000001.11(NM_000099.1):c.52-2_53del",
+        );
         // g.2099-2100 are c.52, c.52-1; `GT` reads `AC` on the transcript.
-        assert_converted(&tx, 2099, "AA", "GT", "NM_000099.1:c.52-1_52delinsAC");
+        assert_converted(
+            &tx,
+            2099,
+            "AA",
+            "GT",
+            "NC_000001.11(NM_000099.1):c.52-1_52delinsAC",
+        );
         // g.2999-3000 are c.51+1, c.51 (exon 1 into intron 1, genomic start intronic).
-        assert_converted(&tx, 2999, "AA", "GT", "NM_000099.1:c.51_51+1delinsAC");
+        assert_converted(
+            &tx,
+            2999,
+            "AA",
+            "GT",
+            "NC_000001.11(NM_000099.1):c.51_51+1delinsAC",
+        );
 
         let nc = create_minus_strand_noncoding_test_transcript();
-        assert_converted(&nc, 2097, "AAAAA", "A", "NM_000099.1:n.101-2_102del");
-        assert_converted(&nc, 2099, "AA", "GT", "NM_000099.1:n.101-1_101delinsAC");
+        assert_converted(
+            &nc,
+            2097,
+            "AAAAA",
+            "A",
+            "NC_000001.11(NM_000099.1):n.101-2_102del",
+        );
+        assert_converted(
+            &nc,
+            2099,
+            "AA",
+            "GT",
+            "NC_000001.11(NM_000099.1):n.101-1_101delinsAC",
+        );
     }
 
     #[test]
@@ -3155,11 +3558,29 @@ mod tests {
         tx.cds_start = Some(101);
         tx.cds_end = Some(200);
         // g.1098-1101: c.-2, c.-1 (n.99, n.100), then c.-1+1, c.-1+2.
-        assert_converted(&tx, 1097, "AAAAA", "A", "NM_000088.3:c.-2_-1+2del");
+        assert_converted(
+            &tx,
+            1097,
+            "AAAAA",
+            "A",
+            "NC_000001.11(NM_000088.3):c.-2_-1+2del",
+        );
         // g.2098-2101: c.99, c.100, c.100+1, c.100+2.
-        assert_converted(&tx, 2097, "AAAAA", "A", "NM_000088.3:c.99_100+2del");
+        assert_converted(
+            &tx,
+            2097,
+            "AAAAA",
+            "A",
+            "NC_000001.11(NM_000088.3):c.99_100+2del",
+        );
         // g.2998-3001: c.*1-2, c.*1-1, c.*1, c.*2 (intron 2 counts back from c.*1).
-        assert_converted(&tx, 2997, "AAAAA", "A", "NM_000088.3:c.*1-2_*2del");
+        assert_converted(
+            &tx,
+            2997,
+            "AAAAA",
+            "A",
+            "NC_000001.11(NM_000088.3):c.*1-2_*2del",
+        );
     }
 
     #[test]
@@ -3240,7 +3661,13 @@ mod tests {
         let tx = create_test_transcript();
         // Exactly intron 1 (g.1100-1999): both ends intronic.
         let intron = "A".repeat(901);
-        assert_converted(&tx, 1099, &intron, "A", "NM_000088.3:c.51+1_52-1del");
+        assert_converted(
+            &tx,
+            1099,
+            &intron,
+            "A",
+            "NC_000001.11(NM_000088.3):c.51+1_52-1del",
+        );
         // Intron 1 with its flanking exonic bases (g.1099-2000): both ends are
         // exonic, and the only names those two bases have are c.51 and c.52
         // (`background/numbering.md`: an exonic base carries no offset).
@@ -3263,7 +3690,13 @@ mod tests {
 
         let minus = create_minus_strand_test_transcript();
         // Intron 1 is g.2100-2999 on the minus strand.
-        assert_converted(&minus, 2099, &intron, "A", "NM_000099.1:c.51+1_52-1del");
+        assert_converted(
+            &minus,
+            2099,
+            &intron,
+            "A",
+            "NC_000001.11(NM_000099.1):c.51+1_52-1del",
+        );
         assert_converted(&minus, 2098, &with_flanks, "A", "NM_000099.1:c.51_52del");
         let ann = convert_one(&minus, 2098, &with_flanks, "A");
         assert_eq!(ann.intronic_consequence, Some(SpliceDonorVariant));
@@ -3309,7 +3742,10 @@ mod tests {
         let tx = create_test_transcript();
         for (pos, reference, alt, suffix, expected) in plus {
             let ann = convert_one(&tx, pos, reference, alt);
-            assert_eq!(ann.hgvs_string(), format!("NM_000088.3:{suffix}"));
+            assert_eq!(
+                ann.hgvs_string(),
+                format!("NC_000001.11(NM_000088.3):{suffix}")
+            );
             assert!(ann.is_intronic, "{suffix}");
             assert_eq!(ann.intron_number, Some(1), "{suffix}");
             assert_eq!(ann.intronic_consequence, Some(expected), "{suffix}");
@@ -3338,14 +3774,20 @@ mod tests {
         let tx = create_minus_strand_test_transcript();
         for (pos, reference, alt, suffix, expected) in minus {
             let ann = convert_one(&tx, pos, reference, alt);
-            assert_eq!(ann.hgvs_string(), format!("NM_000099.1:{suffix}"));
+            assert_eq!(
+                ann.hgvs_string(),
+                format!("NC_000001.11(NM_000099.1):{suffix}")
+            );
             assert_eq!(ann.intronic_consequence, Some(expected), "{suffix}");
         }
 
         // The n. path applies the same rule.
         let nc = create_noncoding_test_transcript();
         let ann = convert_one(&nc, 1996, "AAA", "A");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:n.101-3_101-2del");
+        assert_eq!(
+            ann.hgvs_string(),
+            "NC_000001.11(NM_000088.3):n.101-3_101-2del"
+        );
         assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
     }
 
@@ -3358,7 +3800,13 @@ mod tests {
         // reported, and the intron fields name the same intron.
         let reference = "A".repeat(105);
         let plus = create_test_transcript();
-        assert_converted(&plus, 1997, &reference, "A", "NM_000088.3:c.52-2_151+2del");
+        assert_converted(
+            &plus,
+            1997,
+            &reference,
+            "A",
+            "NC_000001.11(NM_000088.3):c.52-2_151+2del",
+        );
         let ann = convert_one(&plus, 1997, &reference, "A");
         assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
         assert_eq!(ann.intron_number, Some(1));
@@ -3368,7 +3816,13 @@ mod tests {
         // and g.2100-2101 intron 1's acceptor (c.52-1, c.52-2). Intron 1 is
         // still the 5'-most, although the genomic-first end lies in intron 2.
         let minus = create_minus_strand_test_transcript();
-        assert_converted(&minus, 1997, &reference, "A", "NM_000099.1:c.52-2_151+2del");
+        assert_converted(
+            &minus,
+            1997,
+            &reference,
+            "A",
+            "NC_000001.11(NM_000099.1):c.52-2_151+2del",
+        );
         let ann = convert_one(&minus, 1997, &reference, "A");
         assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
         assert_eq!(ann.intron_number, Some(1));
@@ -3382,7 +3836,10 @@ mod tests {
             &reference,
             "A",
         );
-        assert_eq!(ann.hgvs_string(), "NM_000099.1:n.101-2_200+2del");
+        assert_eq!(
+            ann.hgvs_string(),
+            "NC_000001.11(NM_000099.1):n.101-2_200+2del"
+        );
         assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
         assert_eq!(ann.intron_number, Some(1));
     }
@@ -3397,7 +3854,10 @@ mod tests {
         let tx = create_test_transcript();
         let reference = "A".repeat(503);
         let ann = convert_one(&tx, 1098, &reference, "A");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51_52-400del");
+        assert_eq!(
+            ann.hgvs_string(),
+            "NC_000001.11(NM_000088.3):c.51_52-400del"
+        );
         assert_eq!(ann.intronic_consequence, Some(SpliceDonorVariant));
         assert!(ann.affects_splice_site());
         assert!(ann.is_intronic);
@@ -3442,12 +3902,18 @@ mod tests {
         // and the 3' base -1 (acceptor), for a single base and for a range.
         let tx = create_short_intron_test_transcript(Strand::Plus);
         for (pos, reference, alt, expected, consequence) in [
-            (1100, "A", "G", "NM_000088.3:c.51+1A>G", SpliceDonorVariant),
+            (
+                1100,
+                "A",
+                "G",
+                "NC_000001.11(NM_000088.3):c.51+1A>G",
+                SpliceDonorVariant,
+            ),
             (
                 1101,
                 "A",
                 "G",
-                "NM_000088.3:c.52-1A>G",
+                "NC_000001.11(NM_000088.3):c.52-1A>G",
                 SpliceAcceptorVariant,
             ),
             // -1 and the first base of exon 2: only the acceptor is covered.
@@ -3455,7 +3921,7 @@ mod tests {
                 1100,
                 "AAA",
                 "A",
-                "NM_000088.3:c.52-1_52del",
+                "NC_000001.11(NM_000088.3):c.52-1_52del",
                 SpliceAcceptorVariant,
             ),
             // c.51 and +1: only the donor.
@@ -3463,7 +3929,7 @@ mod tests {
                 1098,
                 "AAA",
                 "A",
-                "NM_000088.3:c.51_51+1del",
+                "NC_000001.11(NM_000088.3):c.51_51+1del",
                 SpliceDonorVariant,
             ),
             // The whole intron: both sites, the 5'-most (donor) is reported.
@@ -3471,7 +3937,7 @@ mod tests {
                 1099,
                 "AAA",
                 "A",
-                "NM_000088.3:c.51+1_52-1del",
+                "NC_000001.11(NM_000088.3):c.51+1_52-1del",
                 SpliceDonorVariant,
             ),
         ] {
@@ -3499,10 +3965,10 @@ mod tests {
         // Minus strand: g.1101 is +1 and g.1100 is -1.
         let minus = create_short_intron_test_transcript(Strand::Minus);
         let ann = convert_one(&minus, 1100, "A", "G");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.52-1T>C");
+        assert_eq!(ann.hgvs_string(), "NC_000001.11(NM_000088.3):c.52-1T>C");
         assert_eq!(ann.intronic_consequence, Some(SpliceAcceptorVariant));
         let ann = convert_one(&minus, 1101, "A", "G");
-        assert_eq!(ann.hgvs_string(), "NM_000088.3:c.51+1T>C");
+        assert_eq!(ann.hgvs_string(), "NC_000001.11(NM_000088.3):c.51+1T>C");
         assert_eq!(ann.intronic_consequence, Some(SpliceDonorVariant));
     }
 
@@ -3582,5 +4048,239 @@ mod tests {
             "{}",
             msg(&inversion)
         );
+    }
+
+    // ----- #2302: which c./n. descriptions name a genomic reference -----
+
+    fn record_on(chrom: &str, pos: u64, reference: &str, alt: &str) -> VcfRecord {
+        VcfRecord::new(
+            chrom.to_string(),
+            pos,
+            reference.to_string(),
+            vec![alt.to_string()],
+        )
+    }
+
+    #[test]
+    fn test_ensembl_intronic_position_is_written_on_the_genomic_reference() {
+        let mut tx = create_test_transcript();
+        tx.id = "ENST00000000001.1".to_string();
+        assert_converted(
+            &tx,
+            1500,
+            "A",
+            "G",
+            "NC_000001.11(ENST00000000001.1):c.51+401A>G",
+        );
+        assert_converted(&tx, 1050, "A", "G", "ENST00000000001.1:c.2A>G");
+
+        let mut nc = create_noncoding_test_transcript();
+        nc.id = "ENST00000000001.1".to_string();
+        assert_converted(
+            &nc,
+            1500,
+            "A",
+            "G",
+            "NC_000001.11(ENST00000000001.1):n.100+401A>G",
+        );
+    }
+
+    #[test]
+    fn test_coding_transcript_on_the_n_axis_is_written_on_the_genomic_reference() {
+        // An NM_ transcript the converter describes on `n.` (no usable CDS,
+        // e.g. `cds_start_NF`) is outside W4007's scope, but its intronic
+        // positions still have no place on the bare transcript.
+        let nc = create_noncoding_test_transcript();
+        assert_converted(
+            &nc,
+            1500,
+            "A",
+            "G",
+            "NC_000001.11(NM_000088.3):n.100+401A>G",
+        );
+        assert_converted(&nc, 1050, "A", "G", "NM_000088.3:n.51A>G");
+    }
+
+    #[test]
+    fn test_lrg_transcript_keeps_its_own_genomic_reference() {
+        use crate::error_handling::{ErrorConfig, ErrorType};
+        use crate::hgvs::parser::parse_hgvs_with_config;
+
+        // An LRG transcript is annotated on its own LRG genomic sequence:
+        // `background/refseq.md:49` lists `LRG_199t1:c.357+1G>A` as correct.
+        // W4007 still refuses a bare intronic LRG position under strict
+        // parsing; #2340 tracks exempting LRG from it. Until then this pins
+        // the disagreement on purpose, on both axes, so the follow-up flips it
+        // here rather than finding it by accident.
+        let mut tx = create_test_transcript();
+        tx.id = "LRG_1t1".to_string();
+        let mut nc = create_noncoding_test_transcript();
+        nc.id = "LRG_1t1".to_string();
+        for (transcript, expected) in [(&tx, "LRG_1t1:c.51+401A>G"), (&nc, "LRG_1t1:n.100+401A>G")]
+        {
+            let emitted = convert_one(transcript, 1500, "A", "G").hgvs_string();
+            assert_eq!(emitted, expected);
+            let reparsed = parse_hgvs_with_config(&emitted, ErrorConfig::lenient())
+                .unwrap_or_else(|e| panic!("{emitted}: {e}"));
+            assert_eq!(reparsed.result.to_string(), emitted);
+            assert!(
+                reparsed
+                    .warnings
+                    .iter()
+                    .any(|w| w.error_type == ErrorType::IntronicOnBareTranscript),
+                "{emitted}: {:?}",
+                reparsed.warnings
+            );
+            let refused = parse_hgvs_with_config(&emitted, ErrorConfig::strict())
+                .expect_err("strict now accepts it; update this test for #2340");
+            let w4007 = format!("[{}]", ErrorType::IntronicOnBareTranscript.code());
+            assert!(
+                matches!(&refused, FerroError::Parse { msg, .. } if msg.contains(&w4007)),
+                "{emitted}: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_genomic_reference_comes_from_the_transcript_placement() {
+        // The offsets are computed on the transcript's exons, so the genomic
+        // reference is the transcript's build, whatever the record says.
+        let mut grch37 = create_test_transcript();
+        grch37.genome_build = GenomeBuild::GRCh37;
+        let record = record_on("chr1", 1500, "A", "G");
+        assert_converted_record(&grch37, &record, "NC_000001.10(NM_000088.3):c.51+401A>G");
+        let tx = create_test_transcript();
+        let record = record.with_genome_build(GenomeBuild::GRCh37);
+        assert_converted_record(&tx, &record, "NC_000001.11(NM_000088.3):c.51+401A>G");
+
+        // Any spelling of the same contig agrees with the transcript's.
+        for chrom in ["1", "NC_000001.11"] {
+            let record = record_on(chrom, 1500, "A", "G");
+            assert_converted_record(&tx, &record, "NC_000001.11(NM_000088.3):c.51+401A>G");
+        }
+    }
+
+    #[test]
+    fn test_record_on_another_sequence_keeps_the_bare_form() {
+        // A record on another chromosome than the transcript (or on the other
+        // build's NC_ version of it) is not on the sequence the offsets were
+        // computed on; no genomic reference is named for it.
+        let tx = create_test_transcript();
+        // A record contig with no accession of its own (an unplaced scaffold)
+        // cannot be shown to be the transcript's sequence either.
+        for chrom in ["chr2", "NC_000001.10", "chrUn_KI270302v1"] {
+            let converter = VcfToHgvsConverter::new(&tx);
+            let emitted = converter
+                .convert(&record_on(chrom, 1500, "A", "G"))
+                .unwrap()[0]
+                .hgvs_string();
+            assert_eq!(emitted, "NM_000088.3:c.51+401A>G", "{chrom}");
+        }
+    }
+
+    #[test]
+    fn test_refseq_genomic_contig_outside_the_alias_table_is_used_directly() {
+        for chrom in [
+            "NW_025791756.1",
+            "NT_187361.1",
+            "NC_007112.7",
+            "NC_000001.10",
+        ] {
+            let mut tx = create_test_transcript();
+            tx.chromosome = Some(chrom.to_string());
+            let record = record_on(chrom, 1500, "A", "G");
+            assert_converted_record(&tx, &record, &format!("{chrom}(NM_000088.3):c.51+401A>G"));
+            let genomic = vcf_to_genomic_hgvs(&record, 0).unwrap();
+            assert_eq!(genomic.to_string(), format!("{chrom}:g.1500A>G"));
+        }
+    }
+
+    #[test]
+    fn test_contig_without_a_genomic_accession_keeps_the_bare_form() {
+        // No RefSeq genomic accession: neither an unversioned NC_ nor an
+        // unknown name is invented into one.
+        for chrom in ["NC_000001", "chrUn_KI270302v1", "scaffold_1"] {
+            let mut tx = create_test_transcript();
+            tx.chromosome = Some(chrom.to_string());
+            let converter = VcfToHgvsConverter::new(&tx);
+            let emitted = converter
+                .convert(&record_on(chrom, 1500, "A", "G"))
+                .unwrap()[0]
+                .hgvs_string();
+            assert_eq!(emitted, "NM_000088.3:c.51+401A>G", "{chrom}");
+            let err = vcf_to_genomic_hgvs(&record_on(chrom, 1500, "A", "G"), 0).unwrap_err();
+            assert!(
+                matches!(&err, FerroError::ConversionError { msg }
+                    if msg.contains("no RefSeq genomic accession")),
+                "{chrom}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_transcript_on_an_unknown_build_keeps_the_bare_form() {
+        // A UCSC name says nothing about the assembly without a build, so no
+        // RefSeq accession is chosen for it; a contig that is itself a
+        // versioned accession needs no build.
+        let mut tx = create_test_transcript();
+        tx.chromosome = Some("chr1".to_string());
+        tx.genome_build = GenomeBuild::Unknown;
+        let record = record_on("chr1", 1500, "A", "G");
+        let emitted = VcfToHgvsConverter::new(&tx).convert(&record).unwrap()[0].hgvs_string();
+        assert_eq!(emitted, "NM_000088.3:c.51+401A>G");
+
+        tx.chromosome = Some("NC_000001.11".to_string());
+        let record = record_on("NC_000001.11", 1500, "A", "G");
+        assert_converted_record(&tx, &record, "NC_000001.11(NM_000088.3):c.51+401A>G");
+    }
+
+    #[test]
+    fn test_custom_transcript_id_is_wrapped_only_when_it_reads_back_as_the_reference() {
+        // An unversioned ID inside `NC_…(…)` parses back as a gene selector on
+        // the chromosome, so the transcript would be lost as the reference;
+        // it keeps the bare form. The trailing `_` some IDs get is the
+        // pre-existing ID rendering tracked in #2341, not this rule.
+        for id in ["CUSTOM_TX", "tx1", "gene1.t1", "ENST00000000001"] {
+            let mut tx = create_test_transcript();
+            tx.id = id.to_string();
+            let emitted = convert_one(&tx, 1500, "A", "G").hgvs_string();
+            // (The fixture's gene symbol still renders as a selector.)
+            assert!(!emitted.contains("NC_000001.11("), "{id}: {emitted}");
+            assert!(emitted.ends_with(":c.51+401A>G"), "{id}: {emitted}");
+        }
+        // A versioned custom ID is read back as the transcript in genomic
+        // context, so it is wrapped like any other. (An ID with no `_`, such
+        // as `MYTX.1`, is also wrapped but rendered `MYTX_.1`: #2341.)
+        let mut tx = create_test_transcript();
+        tx.id = "CUSTOM_TX.1".to_string();
+        assert_converted(&tx, 1500, "A", "G", "NC_000001.11(CUSTOM_TX.1):c.51+401A>G");
+    }
+
+    #[test]
+    fn test_versioned_refseq_genomic_names() {
+        for name in [
+            "NC_000001.11",
+            "NT_187361.1",
+            "NW_025791756.1",
+            "NC_007112.7",
+        ] {
+            assert!(is_versioned_refseq_genomic(name), "{name}");
+        }
+        for name in [
+            "NC_000001",
+            "NC_.1",
+            "NC_1.",
+            "NC_1.a",
+            "NG_012232.1",
+            "nc_000001.11",
+            "chr1",
+            "NC_000001.11.1",
+            // Versions the parser would not read back verbatim.
+            "NC_000001.4294967296",
+            "NC_000001.011",
+            "NC_000001.+1",
+        ] {
+            assert!(!is_versioned_refseq_genomic(name), "{name}");
+        }
     }
 }

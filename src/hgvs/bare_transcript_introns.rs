@@ -189,9 +189,7 @@ pub fn bare_transcript_intronic_axis(variant: &HgvsVariant) -> Option<&'static s
             if !is_bare_coding_transcript || v.accession.genomic_context.is_some() {
                 return None;
             }
-            let intronic = boundary_has_intronic(&v.loc_edit.location.start, CdsPos::is_intronic)
-                || boundary_has_intronic(&v.loc_edit.location.end, CdsPos::is_intronic);
-            intronic.then_some("c")
+            names_intronic_position(variant).then_some("c")
         }
         HgvsVariant::Tx(v) => {
             // Same rule on the non-coding axis: a bare `NR_`/`XR_` or LRG
@@ -202,9 +200,7 @@ pub fn bare_transcript_intronic_axis(variant: &HgvsVariant) -> Option<&'static s
             if !is_bare_noncoding_transcript || v.accession.genomic_context.is_some() {
                 return None;
             }
-            let intronic = boundary_has_intronic(&v.loc_edit.location.start, TxPos::is_intronic)
-                || boundary_has_intronic(&v.loc_edit.location.end, TxPos::is_intronic);
-            intronic.then_some("n")
+            names_intronic_position(variant).then_some("n")
         }
         // Enumerated rather than caught by `_`, to match the two rules that
         // share this seam (`genomic_offsets.rs`, `noncoding_zones.rs`) and for
@@ -224,6 +220,39 @@ pub fn bare_transcript_intronic_axis(variant: &HgvsVariant) -> Option<&'static s
         | HgvsVariant::Allele(_)
         | HgvsVariant::NullAllele
         | HgvsVariant::UnknownAllele => None,
+    }
+}
+
+/// True iff `variant` is a `c.` or `n.` leaf with an intronic position at
+/// either boundary, whatever its reference.
+///
+/// This is only the position half of [`bare_transcript_intronic_axis`], which
+/// adds the reference scope that strict parsing refuses on. The VCF converter
+/// uses it alone: ferro's own output names a genomic reference for an
+/// intronic position on any transcript namespace (#2302), a wider set than
+/// the inputs W4007 refuses.
+pub(crate) fn names_intronic_position(variant: &HgvsVariant) -> bool {
+    match variant {
+        HgvsVariant::Cds(v) => {
+            boundary_has_intronic(&v.loc_edit.location.start, CdsPos::is_intronic)
+                || boundary_has_intronic(&v.loc_edit.location.end, CdsPos::is_intronic)
+        }
+        HgvsVariant::Tx(v) => {
+            boundary_has_intronic(&v.loc_edit.location.start, TxPos::is_intronic)
+                || boundary_has_intronic(&v.loc_edit.location.end, TxPos::is_intronic)
+        }
+        // Enumerated for the reason `bare_transcript_intronic_axis` gives.
+        HgvsVariant::Genome(_)
+        | HgvsVariant::Rna(_)
+        | HgvsVariant::Protein(_)
+        | HgvsVariant::Mt(_)
+        | HgvsVariant::Circular(_)
+        | HgvsVariant::GenomeRing(_)
+        | HgvsVariant::RnaFusion(_)
+        | HgvsVariant::Supernumerary(_)
+        | HgvsVariant::Allele(_)
+        | HgvsVariant::NullAllele
+        | HgvsVariant::UnknownAllele => false,
     }
 }
 

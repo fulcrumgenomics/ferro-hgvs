@@ -293,7 +293,7 @@ fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
             300,
             "A",
             "AT",
-            "NM_000001.1:c.151_151+1insT",
+            "NC_000001.11(NM_000001.1):c.151_151+1insT",
             "splice_region_variant",
         ),
         // Between +1 and +2: inside the donor dinucleotide.
@@ -301,7 +301,7 @@ fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
             301,
             "A",
             "AT",
-            "NM_000001.1:c.151+1_151+2insT",
+            "NC_000001.11(NM_000001.1):c.151+1_151+2insT",
             "splice_region_variant",
         ),
         // Between +2 and +3: the dinucleotide is intact, in the splice region.
@@ -309,7 +309,7 @@ fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
             302,
             "A",
             "AT",
-            "NM_000001.1:c.151+2_151+3insT",
+            "NC_000001.11(NM_000001.1):c.151+2_151+3insT",
             "splice_region_variant",
         ),
         // Between +7 and +8: in the splice region, as a substitution at +7 or
@@ -318,7 +318,7 @@ fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
             307,
             "A",
             "AT",
-            "NM_000001.1:c.151+7_151+8insT",
+            "NC_000001.11(NM_000001.1):c.151+7_151+8insT",
             "splice_region_variant",
         ),
         // Between +30 and +31: past the splice region.
@@ -326,7 +326,7 @@ fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
             330,
             "A",
             "AT",
-            "NM_000001.1:c.151+30_151+31insT",
+            "NC_000001.11(NM_000001.1):c.151+30_151+31insT",
             "intron_variant",
         ),
         // Between +8 and +9: classified by the flank farther from the exon,
@@ -335,7 +335,7 @@ fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
             308,
             "A",
             "AT",
-            "NM_000001.1:c.151+8_151+9insT",
+            "NC_000001.11(NM_000001.1):c.151+8_151+9insT",
             "intron_variant",
         ),
         // The acceptor side: -8/-7 is in the splice region, -14/-13 is past
@@ -344,21 +344,21 @@ fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
             492,
             "A",
             "AT",
-            "NM_000001.1:c.152-8_152-7insT",
+            "NC_000001.11(NM_000001.1):c.152-8_152-7insT",
             "splice_region_variant",
         ),
         (
             486,
             "A",
             "AT",
-            "NM_000001.1:c.152-14_152-13insT",
+            "NC_000001.11(NM_000001.1):c.152-14_152-13insT",
             "intron_variant",
         ),
         (
             499,
             "A",
             "AT",
-            "NM_000001.1:c.152-1_152insT",
+            "NC_000001.11(NM_000001.1):c.152-1_152insT",
             "splice_region_variant",
         ),
         // After the stop codon's last base (c.302) and before c.*1: the coding
@@ -414,41 +414,61 @@ fn annotate_vcf_intronic_substitutions_are_classified_by_offset_across_formats()
     let cases = [
         (
             301,
-            "NM_000001.1:c.151+1A>G",
+            "NC_000001.11(NM_000001.1):c.151+1A>G",
             "splice_region_variant",
             "HIGH",
         ),
         (
             303,
-            "NM_000001.1:c.151+3A>G",
+            "NC_000001.11(NM_000001.1):c.151+3A>G",
             "splice_region_variant",
             "LOW",
         ),
         (
             308,
-            "NM_000001.1:c.151+8A>G",
+            "NC_000001.11(NM_000001.1):c.151+8A>G",
             "splice_region_variant",
             "LOW",
         ),
-        (310, "NM_000001.1:c.151+10A>G", "intron_variant", "MODIFIER"),
-        (321, "NM_000001.1:c.151+21A>G", "intron_variant", "MODIFIER"),
         (
-            400,
-            "NM_000001.1:c.151+100A>G",
+            310,
+            "NC_000001.11(NM_000001.1):c.151+10A>G",
             "intron_variant",
             "MODIFIER",
         ),
-        (488, "NM_000001.1:c.152-12A>G", "intron_variant", "MODIFIER"),
+        (
+            321,
+            "NC_000001.11(NM_000001.1):c.151+21A>G",
+            "intron_variant",
+            "MODIFIER",
+        ),
+        (
+            400,
+            "NC_000001.11(NM_000001.1):c.151+100A>G",
+            "intron_variant",
+            "MODIFIER",
+        ),
+        (
+            488,
+            "NC_000001.11(NM_000001.1):c.152-12A>G",
+            "intron_variant",
+            "MODIFIER",
+        ),
         (
             492,
-            "NM_000001.1:c.152-8A>G",
+            "NC_000001.11(NM_000001.1):c.152-8A>G",
             "splice_region_variant",
             "LOW",
         ),
-        (479, "NM_000001.1:c.152-21A>G", "intron_variant", "MODIFIER"),
+        (
+            479,
+            "NC_000001.11(NM_000001.1):c.152-21A>G",
+            "intron_variant",
+            "MODIFIER",
+        ),
         (
             498,
-            "NM_000001.1:c.152-2A>G",
+            "NC_000001.11(NM_000001.1):c.152-2A>G",
             "splice_region_variant",
             "HIGH",
         ),
@@ -607,6 +627,58 @@ fn extract_hgvs_reads_annotate_vcf_ann_output() {
     );
     let extracted = std::fs::read_to_string(patterns.path()).unwrap();
     assert_eq!(extracted.lines().collect::<Vec<_>>(), ["NM_000001.1:c.2A="]);
+}
+
+/// `extract-hgvs --search` matches the transcript inside a genomic-reference
+/// wrapper as well as the leading accession, so the intronic values
+/// `annotate-vcf` writes as `NC_…(NM_…):c.` (#2302) are not dropped by a
+/// transcript prefix.
+#[test]
+fn extract_hgvs_search_matches_the_transcript_inside_a_genomic_reference() {
+    use std::process::Command;
+
+    let (gff, _gtf) = two_exon_coding_transcript_files();
+    // g.151 is c.2 (exonic); g.400 is c.151+100 (intronic).
+    let vcf = "##fileformat=VCFv4.2\n\
+               #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+               chr1\t151\t.\tA\tG\t.\tPASS\t.\n\
+               chr1\t400\t.\tA\tG\t.\tPASS\t.\n";
+    let annotated = write_with_suffix(".vcf", &run_annotate_vcf(gff.path(), vcf, false, true));
+    let extract = |search: &str| -> Vec<String> {
+        let patterns = tempfile::Builder::new().suffix(".txt").tempfile().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_ferro"))
+            .arg("extract-hgvs")
+            .arg(annotated.path())
+            .arg(patterns.path())
+            .args(["--field", "ANN", "--hgvsc-idx", "8", "--hgvsp-idx", "9"])
+            .args(["--search", search])
+            .output()
+            .expect("run ferro extract-hgvs");
+        assert!(
+            out.status.success(),
+            "extract-hgvs failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(patterns.path())
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let both = [
+        "NM_000001.1:c.2A>G",
+        "NC_000001.11(NM_000001.1):c.151+100A>G",
+    ];
+    assert_eq!(extract("NM_000001"), both);
+    assert_eq!(extract("NM_"), both);
+    // A prefix past the accession matches the wrapped value with the wrapper
+    // removed, as it matches the bare one.
+    assert_eq!(extract("NM_000001.1:"), both);
+    assert_eq!(extract("NM_000001.1:c."), both);
+    assert_eq!(extract("NM_000001.1:c.151"), [both[1]]);
+    assert!(extract("NM_000001.1)").is_empty());
+    assert_eq!(extract("NC_000001.11"), [both[1]]);
+    assert!(extract("NR_").is_empty());
 }
 
 /// On a minus-strand transcript an insertion converts, re-oriented to the
@@ -812,11 +884,14 @@ fn annotate_vcf_minus_strand_agrees_across_formats() {
 }
 
 /// #2301: `BatchProcessor` reads records with the database's genome build
-/// rather than a fixed GRCh38. The annotation it writes must not depend on
-/// that build, from either annotation format: a GRCh37 and an `Unknown`
-/// database (where a genomic-accession lookup fails) annotate exactly as a
-/// GRCh38 one does, and as the record parsed with the database's build and
-/// annotated directly. The tag itself is not visible through the public API
+/// rather than a fixed GRCh38. The annotation of an exonic record must not
+/// depend on that build, from either annotation format: a GRCh37 and an
+/// `Unknown` database (where a genomic-accession lookup fails) annotate
+/// exactly as a GRCh38 one does, and as the record parsed with the database's
+/// build and annotated directly. An intronic record is written on the genomic
+/// reference of the transcript's placement on the database's build (#2302),
+/// so it does depend on the build; that is pinned in
+/// `issue_2302_vcf_intronic_genomic_reference`. The tag itself is not visible through the public API
 /// (the annotator only maps through transcript coordinates); the unit tests
 /// in `src/vcf/batch.rs` pin it.
 #[test]
@@ -942,7 +1017,11 @@ fn annotate_vcf_range_deletion_across_an_exon_edge_agrees_across_formats() {
             Some(InfoValue::String(s)) => percent_decode_info_value(s),
             other => panic!("{format} {key}: got {other:?}"),
         };
-        assert_eq!(get(INFO_HGVS_C), "NM_000001.1:c.150_151+2del", "{format}");
+        assert_eq!(
+            get(INFO_HGVS_C),
+            "NC_000001.11(NM_000001.1):c.150_151+2del",
+            "{format}"
+        );
         assert_eq!(get(INFO_CONSEQUENCE), "splice_region_variant", "{format}");
         assert_high_ann_impact(db, &record, format);
     }
@@ -957,7 +1036,11 @@ fn annotate_vcf_range_deletion_across_an_exon_edge_agrees_across_formats() {
             Some(InfoValue::String(s)) => percent_decode_info_value(s),
             other => panic!("{format} {key}: got {other:?}"),
         };
-        assert_eq!(get(INFO_HGVS_C), "NM_000001.1:c.151_152-50del", "{format}");
+        assert_eq!(
+            get(INFO_HGVS_C),
+            "NC_000001.11(NM_000001.1):c.151_152-50del",
+            "{format}"
+        );
         assert_eq!(get(INFO_CONSEQUENCE), "splice_region_variant", "{format}");
         assert_high_ann_impact(db, &record, format);
     }
@@ -1043,7 +1126,10 @@ fn one_base_exon_intronic_deletion_round_trips_across_formats() {
             );
             let annotations = VcfToHgvsConverter::new(tx).convert(&record).unwrap();
             assert_eq!(annotations.len(), 1);
-            assert_eq!(annotations[0].hgvs_string(), "NR_000001.1:n.101_101+1del");
+            assert_eq!(
+                annotations[0].hgvs_string(),
+                "NC_000001.11(NR_000001.1):n.101_101+1del"
+            );
             let HgvsVariant::Tx(v) = &annotations[0].variant else {
                 panic!("expected n. annotation")
             };
