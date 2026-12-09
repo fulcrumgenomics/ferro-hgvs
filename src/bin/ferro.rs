@@ -20,14 +20,16 @@ use ferro_hgvs::liftover::ContigAliases;
 use ferro_hgvs::reference::transcript::GenomeBuild;
 use ferro_hgvs::reference::TranscriptDb;
 use ferro_hgvs::vcf::{
-    generate_info_header_lines, is_annotation_info_header_line, is_reserved_allele, open_vcf,
-    percent_decode_info_value, AlleleFailure, VcfAnnotator, VcfRecord, INFO_ANN, INFO_HGVS_C,
-    VCF_FILEFORMAT_LINE,
+    annotate_info_column_with_version, input_vcf_version, is_reserved_allele, open_vcf,
+    percent_decode_info_value, prepare_vcf_annotation_line, read_header_lines_with_eof,
+    validate_vcf_header_width, validate_vcf_required_fields, write_annotated_vcf_header,
+    AlleleFailure, VcfAnnotator, VcfRecord, INFO_ANN, INFO_HGVS_C,
 };
 use ferro_hgvs::{parse_hgvs, FerroError, NormalizeConfig, Normalizer};
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -84,7 +86,9 @@ enum Commands {
     /// is unversioned, and for LRG. The library's strict parse configuration
     /// refuses that bare form as W4007 (`ferro parse` does not).
     AnnotateVcf {
-        /// Input VCF file (use - for stdin)
+        /// Input VCF file (use - for stdin). Output is at least VCF 4.3;
+        /// declared older inputs defining or using FORMAT GP are rejected
+        /// rather than converting their Phred-scaled posterior values
         #[arg(short, long)]
         input: PathBuf,
 
@@ -118,8 +122,10 @@ enum Commands {
         #[arg(long, default_value = "true")]
         all_transcripts: bool,
 
-        /// Number of parallel workers for record annotation (default: 1).
-        /// Only applies to file input; stdin is always processed serially.
+        /// Number of parallel workers for record annotation (default: 1),
+        /// for stdin and file input alike. With more than one worker, data
+        /// lines are read and annotated in chunks of several thousand, so
+        /// output from a slow stdin producer appears a chunk at a time.
         #[arg(short = 'j', long, default_value = "1")]
         workers: usize,
     },
@@ -1176,133 +1182,281 @@ fn run_annotate_vcf(
     // to report per allele either.
     let mut diagnostics = AlleleDiagnostics::new(!db.is_empty());
 
-    // Read VCF and annotate
-    if input.to_string_lossy() == "-" {
-        // Read from stdin
-        let stdin = io::stdin();
-        let mut in_header = true;
-
-        // The output declares VCF 4.3 because the INFO values the annotator
-        // writes are percent-encoded. Write that line first, as VCF requires,
-        // then the INFO definitions; the input's own `##fileformat=` line, and
-        // any input definition of those INFO fields, is replaced rather than
-        // repeated.
-        writeln!(writer, "{}", VCF_FILEFORMAT_LINE)?;
-        for line in generate_info_header_lines() {
-            writeln!(writer, "{}", line)?;
-        }
-
-        for (line_num, line) in stdin.lock().lines().enumerate() {
-            let line = line?;
-            if line.starts_with('#') {
-                if in_header
-                    && !line.starts_with("##fileformat=")
-                    && !is_annotation_info_header_line(&line)
-                {
-                    // Pass through header lines
-                    writeln!(writer, "{}", line)?;
-                }
-            } else {
-                in_header = false;
-                // Parse and annotate in place (we own the parsed record). A line
-                // that does not parse is passed through unannotated, so the output
-                // keeps every input line; say so on stderr rather than leave an
-                // unannotated record indistinguishable from one with no overlap.
-                match parse_vcf_line_with_build(&line, genome_build) {
-                    Ok(mut record) => {
-                        let failures = annotator.annotate_into_with_failures(&mut record)?;
-                        diagnostics.record(&record, &failures, &[]);
-                        build_warning.note_annotated_record(&mut diagnostics.stderr, &record);
-                        writeln!(writer, "{}", record)?;
-                    }
-                    Err(e) => {
-                        // A blank line is not a record; pass it through quietly.
-                        // Written through `diagnostics` so it stays in order
-                        // with the per-allele warnings.
-                        if !line.is_empty() {
-                            let _ = writeln!(
-                                diagnostics.stderr,
-                                "WARNING (line {}): passed through unannotated: {} - {}",
-                                line_num + 1,
-                                line,
-                                e
-                            );
-                        }
-                        writeln!(writer, "{}", line)?;
-                    }
-                }
-            }
-        }
+    // Stdin and a file are read the same way, so they give byte-identical
+    // output (#2300).
+    let mut reader: Box<dyn BufRead> = if input.to_string_lossy() == "-" {
+        Box::new(io::stdin().lock())
     } else {
-        // Read from file using noodles
-        let reader = open_vcf(input)?.with_genome_build(genome_build);
-
-        // Write new header with INFO fields. VCF 4.3, because the INFO values
-        // the annotator writes are percent-encoded.
-        writeln!(writer, "{}", VCF_FILEFORMAT_LINE)?;
-        for line in generate_info_header_lines() {
-            writeln!(writer, "{}", line)?;
-        }
-        writeln!(writer, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")?;
-
-        // Process records. Annotation is independent per record, so with
-        // `workers > 1` we annotate fixed-size chunks across a rayon pool and
-        // write the results in input order — output is byte-identical to the
-        // serial path. The first per-record annotation error is propagated
-        // (matching the serial `?`).
-        if workers > 1 {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(workers)
-                .build()?;
-            const ANNOTATE_CHUNK: usize = 4096;
-            let mut records = reader.records();
-            let mut chunk: Vec<VcfRecord> = Vec::with_capacity(ANNOTATE_CHUNK);
-            loop {
-                chunk.clear();
-                for record in records.by_ref() {
-                    chunk.push(record?);
-                    if chunk.len() >= ANNOTATE_CHUNK {
-                        break;
-                    }
-                }
-                if chunk.is_empty() {
-                    break;
-                }
-                // Each record's allele failures travel with its line so the
-                // stderr warnings come out in input order, like the records.
-                type Annotated = Result<(String, Vec<AlleleFailure>), FerroError>;
-                let annotated: Vec<Annotated> = pool.install(|| {
-                    chunk
-                        .par_iter_mut()
-                        .map(|r| {
-                            annotator
-                                .annotate_into_with_failures(r)
-                                .map(|failures| (r.to_string(), failures))
-                        })
-                        .collect()
-                });
-                for (record, res) in chunk.iter().zip(annotated) {
-                    let (line, failures) = res?;
-                    diagnostics.record(record, &failures, &[]);
-                    build_warning.note_annotated_record(&mut diagnostics.stderr, record);
-                    writeln!(writer, "{}", line)?;
-                }
-            }
-        } else {
-            for record in reader.records() {
-                let mut record = record?;
-                let failures = annotator.annotate_into_with_failures(&mut record)?;
-                diagnostics.record(&record, &failures, &[]);
-                build_warning.note_annotated_record(&mut diagnostics.stderr, &record);
-                writeln!(writer, "{}", record)?;
-            }
-        }
-    }
+        let file = File::open(input).map_err(|e| FerroError::Io {
+            msg: format!("Failed to open --input VCF '{}': {}", input.display(), e),
+        })?;
+        Box::new(BufReader::new(file))
+    };
+    let result = annotate_vcf_lines(
+        &mut reader,
+        &mut writer,
+        &annotator,
+        genome_build,
+        workers,
+        &mut diagnostics,
+        &mut build_warning,
+    );
 
     // Flush the BufWriter explicitly so a write error surfaces here rather than
     // being silently swallowed by the drop-time flush.
     writer.flush()?;
     diagnostics.finish();
+    result
+}
+
+/// One data line of `annotate-vcf`'s input, after annotation.
+enum AnnotatedLine {
+    /// A record: the line to write, and the record and allele failures to
+    /// report.
+    Record(Box<(String, VcfRecord, Vec<AlleleFailure>)>),
+    /// A malformed line, retaining any padding already prepared for its columns.
+    Unparsed {
+        error: FerroError,
+        padded: Option<String>,
+    },
+    /// A header line (`#...`) after the header, which is dropped.
+    LateHeader,
+}
+
+/// Check GT syntax without typing or rewriting any sample values.
+///
+/// A first-allele phase marker is optional, as in VCF 4.4+. Missing trailing
+/// sample subfields and wholly empty sample columns retain the line-preserving
+/// policy; each present GT needs an allele after every separator, including a
+/// leading marker.
+fn validate_annotation_genotypes(line: &str) -> Result<(), FerroError> {
+    let mut columns = line.split('\t').skip(8);
+    let Some(format) = columns.next() else {
+        return Ok(());
+    };
+    for sample in columns.filter(|sample| !sample.is_empty()) {
+        for (key, gt) in format.split(':').zip(sample.split(':')) {
+            if key != "GT" {
+                continue;
+            }
+            let alleles = gt.strip_prefix(['|', '/']).unwrap_or(gt);
+            if alleles.split(['|', '/']).any(|allele| {
+                allele != "." && (allele.is_empty() || !allele.bytes().all(|b| b.is_ascii_digit()))
+            }) {
+                return Err(FerroError::Parse {
+                    msg: "Invalid VCF genotype syntax".to_string(),
+                    pos: 0,
+                    diagnostic: None,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Annotate one data line, keeping its text.
+///
+/// CHROM, POS, ID, REF and ALT are parsed for annotation; GT receives a syntax
+/// check without conversion. The annotation is added to the INFO column and
+/// the rest of the line is written back as read, but for what the output header
+/// requires (see [`annotate_info_column_with_version`]). Typing the other columns
+/// would change them: a value that does not match its header definition, a float
+/// such as `0.1`, a list without a header.
+fn annotate_vcf_line(
+    annotator: &VcfAnnotator,
+    line: &str,
+    genome_build: GenomeBuild,
+    input_version: (u32, u32),
+    columns: Option<usize>,
+) -> Result<AnnotatedLine, FerroError> {
+    if line.starts_with('#') {
+        return Ok(AnnotatedLine::LateHeader);
+    }
+    let prepared = prepare_vcf_annotation_line(line, input_version, columns.unwrap_or(8))?;
+    let valid_line_ending = if line.contains('\r') {
+        Err(FerroError::Parse {
+            msg: "Invalid VCF line ending: stray carriage return".to_string(),
+            pos: 0,
+            diagnostic: None,
+        })
+    } else {
+        Ok(())
+    };
+    match valid_line_ending
+        .and_then(|()| validate_vcf_header_width(line, columns))
+        .and_then(|()| validate_annotation_genotypes(line))
+        .and_then(|()| parse_vcf_line_with_build(line, genome_build))
+        .and_then(|record| validate_vcf_required_fields(line).map(|()| record))
+    {
+        Ok(mut record) => {
+            let failures = annotator.annotate_into_with_failures(&mut record)?;
+            Ok(AnnotatedLine::Record(Box::new((
+                annotate_info_column_with_version(&prepared, &record.info, input_version),
+                record,
+                failures,
+            ))))
+        }
+        Err(error) => {
+            let padded = if line.split('\t').take(5).count() == 5 {
+                match prepared {
+                    Cow::Owned(text) => Some(text),
+                    Cow::Borrowed(_) => None,
+                }
+            } else {
+                None
+            };
+            Ok(AnnotatedLine::Unparsed { error, padded })
+        }
+    }
+}
+
+/// `annotate-vcf`'s main loop: read the header lines and the data lines from
+/// `reader`, and write the annotated VCF to `writer`.
+///
+/// The header is read by [`read_header_lines_with_eof`] and written by
+/// [`write_annotated_vcf_header`]. Each data line is annotated by
+/// [`annotate_vcf_line`]. Exactly one LF or CRLF terminator is removed from each
+/// line, and blank lines are skipped, as htslib skips them. A remaining CR is
+/// malformed data. A line that does not parse is passed through unannotated. Rows retaining at least the five
+/// identity columns receive padding and the output-header-required INFO changes
+/// (see [`annotate_info_column_with_version`]); shorter fragments remain as read.
+/// Stderr distinguishes unannotated rows from records with no overlap. A header
+/// line after the header is not a header line: it is dropped, since writing
+/// it would put it among the data lines, and counts as an input failure. Its
+/// diagnostic omits the header text, which can contain sample identifiers. The
+/// warnings give the 1-based input line, blank lines counted. Empty CHROM, REF or ALT
+/// members, malformed GT syntax and rows wider than an explicit `#CHROM` header
+/// also count as unparsed; headerless
+/// input may have variable widths. Unparsed records cause failure only after
+/// later records have been processed and output flushed.
+///
+/// Annotation is independent per line, so with `workers > 1` fixed-size
+/// chunks are annotated across a rayon pool and written in input order: the
+/// output is byte-identical to the serial path. The first annotation error is
+/// propagated.
+fn annotate_vcf_lines(
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+    annotator: &VcfAnnotator,
+    genome_build: GenomeBuild,
+    workers: usize,
+    diagnostics: &mut AlleleDiagnostics,
+    build_warning: &mut DefaultedBuildWarning,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (header_lines, lines_read, mut at_eof) = read_header_lines_with_eof(reader)?;
+    let input_version = input_vcf_version(&header_lines);
+    let columns = header_lines
+        .iter()
+        .find(|line| line.starts_with("#CHROM\t"))
+        .map(|line| line.split('\t').count());
+    write_annotated_vcf_header(writer, &header_lines)?;
+
+    let pool = if workers > 1 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()?,
+        )
+    } else {
+        None
+    };
+    let chunk_size = if pool.is_some() { BATCH_CHUNK_LINES } else { 1 };
+
+    // 1-based input line numbers, for the diagnostics.
+    let mut lines = (lines_read + 1..).zip(reader.lines());
+    let mut chunk: Vec<(usize, String)> = Vec::with_capacity(chunk_size);
+    let mut annotated: Vec<Result<AnnotatedLine, FerroError>> = Vec::with_capacity(chunk_size);
+    let mut input_failures = 0;
+    while !at_eof {
+        chunk.clear();
+        // Set unless the chunk fills, so the reader is not read again after
+        // it reported end of input (a second Ctrl-D on a terminal).
+        at_eof = true;
+        let mut input_error = None;
+        for (line_num, line) in lines.by_ref() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    input_error = Some(error);
+                    break;
+                }
+            };
+            if line.is_empty() {
+                continue;
+            }
+            chunk.push((line_num, line));
+            if chunk.len() >= chunk_size {
+                at_eof = false;
+                break;
+            }
+        }
+        let annotate = |(_, line): &(usize, String)| {
+            annotate_vcf_line(annotator, line, genome_build, input_version, columns)
+        };
+        match &pool {
+            Some(pool) => pool.install(|| {
+                chunk
+                    .par_iter()
+                    .map(annotate)
+                    .collect_into_vec(&mut annotated)
+            }),
+            None => {
+                annotated.clear();
+                annotated.extend(chunk.iter().map(annotate));
+            }
+        }
+        for ((line_num, line), result) in chunk.iter().zip(annotated.drain(..)) {
+            // Written through `diagnostics` so the warnings stay in order with
+            // the per-allele ones.
+            match result? {
+                AnnotatedLine::Record(annotated) => {
+                    let (text, record, failures) = *annotated;
+                    diagnostics.record(&record, &failures, &[]);
+                    build_warning.note_annotated_record(&mut diagnostics.stderr, &record);
+                    writeln!(writer, "{}", text)?;
+                }
+                AnnotatedLine::Unparsed { error: e, padded } => {
+                    input_failures += 1;
+                    let _ = writeln!(
+                        diagnostics.stderr,
+                        "WARNING (line {}): passed through unannotated: {}",
+                        line_num, e
+                    );
+                    // Retained identity columns still sit under the output header;
+                    // isolated fragments remain unchanged for diagnosis.
+                    if line.split('\t').take(5).count() == 5 {
+                        writeln!(
+                            writer,
+                            "{}",
+                            annotate_info_column_with_version(
+                                padded.as_deref().unwrap_or(line),
+                                &HashMap::new(),
+                                input_version
+                            )
+                        )?;
+                    } else {
+                        writeln!(writer, "{}", line)?;
+                    }
+                }
+                AnnotatedLine::LateHeader => {
+                    input_failures += 1;
+                    let _ = writeln!(
+                        diagnostics.stderr,
+                        "WARNING (line {}): dropped a header line after the first data line",
+                        line_num
+                    );
+                }
+            }
+        }
+        if let Some(error) = input_error {
+            writer.flush()?;
+            return Err(error.into());
+        }
+    }
+    writer.flush()?;
+    if input_failures > 0 {
+        return Err(format!("{input_failures} invalid VCF input line(s) encountered").into());
+    }
     Ok(())
 }
 
@@ -4600,6 +4754,21 @@ fn run_build_transcript(
 
 #[cfg(test)]
 mod tests {
+    #[derive(Default)]
+    struct FlushWriter {
+        bytes: Vec<u8>,
+        last_flush: Option<Vec<u8>>,
+    }
+    impl Write for FlushWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.last_flush = Some(self.bytes.clone());
+            Ok(())
+        }
+    }
+
     /// Assembly-qualified genomic contexts contain an extra pair of
     /// parentheses before the transcript reference.
     #[test]
@@ -4666,6 +4835,158 @@ mod tests {
         assert!(!m("NC_000017.11(COL1A1):c.51+1A>G", "COL1A1:"));
     }
 
+    #[test]
+    fn review_round3_header_eof_is_not_read_again() {
+        struct EofOnceReader {
+            input: std::io::Cursor<Vec<u8>>,
+            eof_reads: usize,
+        }
+        impl std::io::Read for EofOnceReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let count = self.input.read(buf)?;
+                if count != 0 {
+                    return Ok(count);
+                }
+                self.eof_reads += 1;
+                if self.eof_reads == 1 {
+                    Ok(0)
+                } else {
+                    Err(io::Error::other("reader polled after EOF"))
+                }
+            }
+        }
+        let fixed = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+        let cases = [
+            String::new(),
+            "\n\r\n".to_string(),
+            format!("##fileformat=VCFv4.3\n{fixed}\n"),
+            format!("\r\n##fileformat=VCFv4.3\r\n{fixed}\r\n\r\n"),
+            format!("##fileformat=VCFv4.3\n{fixed}"),
+        ];
+        let db = TranscriptDb::new();
+        let annotator = VcfAnnotator::new(&db);
+        for input in cases {
+            for workers in [1, 2] {
+                for capacity in [1, input.len().max(1)] {
+                    let mut reader = BufReader::with_capacity(
+                        capacity,
+                        EofOnceReader {
+                            input: std::io::Cursor::new(input.as_bytes().to_vec()),
+                            eof_reads: 0,
+                        },
+                    );
+                    let mut output = Vec::new();
+                    let result = annotate_vcf_lines(
+                        &mut reader,
+                        &mut output,
+                        &annotator,
+                        GenomeBuild::GRCh38,
+                        workers,
+                        &mut AlleleDiagnostics::new(false),
+                        &mut DefaultedBuildWarning::new(
+                            Some(GenomeBuild::GRCh38),
+                            OutputFormat::Vcf,
+                        ),
+                    );
+                    assert!(
+                        result.is_ok(),
+                        "input={input:?} workers={workers} capacity={capacity}: {result:?}"
+                    );
+                    assert_eq!(reader.get_ref().eof_reads, 1);
+                    let output = String::from_utf8(output).unwrap();
+                    assert!(output.starts_with("##fileformat=VCFv4.3\n"));
+                    assert!(output.lines().all(|line| line.starts_with('#')));
+                    assert_eq!(
+                        output.lines().filter(|line| *line == fixed).count(),
+                        usize::from(input.contains(fixed))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_input_error_drains_the_same_valid_prefix_in_parallel() {
+        struct FailingReader(std::io::Cursor<Vec<u8>>);
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let count = self.0.read(buf)?;
+                if count == 0 {
+                    Err(io::Error::other("injected input failure"))
+                } else {
+                    Ok(count)
+                }
+            }
+        }
+        let db = TranscriptDb::new();
+        let annotator = VcfAnnotator::new(&db);
+        let mut outputs = Vec::new();
+        let mut results = Vec::new();
+        for workers in [1, 2] {
+            let mut reader = BufReader::new(FailingReader(std::io::Cursor::new(
+                b"chr1\t1\t.\tA\tG\t.\t.\t.\n".to_vec(),
+            )));
+            let mut output = FlushWriter::default();
+            let result = annotate_vcf_lines(
+                &mut reader,
+                &mut output,
+                &annotator,
+                GenomeBuild::GRCh38,
+                workers,
+                &mut AlleleDiagnostics::new(false),
+                &mut DefaultedBuildWarning::new(Some(GenomeBuild::GRCh38), OutputFormat::Vcf),
+            );
+            results.push((result, output));
+        }
+        for (result, output) in results {
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), "injected input failure");
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::Other
+            );
+            assert_eq!(output.last_flush.as_deref(), Some(output.bytes.as_slice()));
+            let output = String::from_utf8(output.bytes).unwrap();
+            assert!(output.ends_with("chr1\t1\t.\tA\tG\t.\t.\t.\n"), "{output}");
+            assert_eq!(
+                output
+                    .split_terminator('\n')
+                    .filter(|line| !line.starts_with('#'))
+                    .collect::<Vec<_>>(),
+                ["chr1\t1\t.\tA\tG\t.\t.\t."]
+            );
+            outputs.push(output);
+        }
+        assert_eq!(outputs[0], outputs[1]);
+    }
+
+    #[test]
+    fn review_round3_parse_failure_returns_only_after_flushing_later_rows() {
+        let db = TranscriptDb::new();
+        let annotator = VcfAnnotator::new(&db);
+        for workers in [1, 2] {
+            let mut reader = BufReader::new(&b"chr1\tabc\t.\tA\tG\nchr1\t1\t.\tA\tG\n"[..]);
+            let mut writer = FlushWriter::default();
+            let error = annotate_vcf_lines(
+                &mut reader,
+                &mut writer,
+                &annotator,
+                GenomeBuild::GRCh38,
+                workers,
+                &mut AlleleDiagnostics::new(false),
+                &mut DefaultedBuildWarning::new(Some(GenomeBuild::GRCh38), OutputFormat::Vcf),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "1 invalid VCF input line(s) encountered");
+            assert_eq!(writer.last_flush.as_deref(), Some(writer.bytes.as_slice()));
+            assert!(String::from_utf8(writer.bytes)
+                .unwrap()
+                .ends_with("chr1\t1\t.\tA\tG\t.\t.\t.\n"));
+        }
+    }
     /// `json_string` escapes every character JSON requires and leaves the rest
     /// alone (#2321). This covers all the `vcf-to-hgvs` JSON fields at once;
     /// the CLI tests in `tests/it/issue_2321_vcf_json_escape.rs` can reach
