@@ -4,8 +4,12 @@ use axum::{extract::State, http::StatusCode, response::Json};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::data::cdot::{CdotMapper, CdsPosition};
-use crate::reference::Strand;
+use crate::data::cdot::{CdotMapper, CdotTranscript, CigarOp};
+use crate::hgvs::edit::NaEdit;
+use crate::hgvs::variant::{CdsVariant, GenomeVariant, HgvsVariant};
+use crate::project::accession::parse_accession;
+use crate::reference::transcript::GenomeBuild as LibGenomeBuild;
+use crate::reference::{Strand, Transcript};
 use crate::service::handlers::tx_position::resolve_tx_start;
 use crate::service::{
     server::AppState,
@@ -15,6 +19,7 @@ use crate::service::{
     },
     validation::validate_hgvs,
 };
+use crate::vcf::{genomic_loc_edit, VcfRecord as LibVcfRecord, VcfToHgvsConverter};
 
 /// Convert VCF record to HGVS notation
 ///
@@ -50,16 +55,23 @@ pub async fn vcf_to_hgvs(
         build: request.build.as_str().to_string(),
     };
 
-    // Convert VCF to HGVS
-    let (hgvs_g, hgvs_c, hgvs_p, error) = convert_vcf_to_hgvs(
-        &request.chrom,
-        request.pos,
-        &request.ref_allele,
-        &request.alt,
-        &request.build,
-        request.transcript.as_deref(),
-        state.cdot.as_ref(),
-    );
+    // Convert VCF to HGVS. The work grows with the allele lengths and the
+    // transcript's exon count, so it runs off the async executor, as parsing
+    // does in `hgvs_to_vcf`.
+    let cdot = state.cdot.clone();
+    let (hgvs_g, hgvs_c, hgvs_p, error) = tokio::task::spawn_blocking(move || {
+        convert_vcf_to_hgvs(
+            &request.chrom,
+            request.pos,
+            &request.ref_allele,
+            &request.alt,
+            &request.build,
+            request.transcript.as_deref(),
+            cdot.as_ref(),
+        )
+    })
+    .await
+    .map_err(super::blocking_task_error)?;
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
@@ -96,10 +108,7 @@ pub async fn hgvs_to_vcf(
     let parse_result =
         tokio::task::spawn_blocking(move || crate::hgvs::parser::parse_hgvs_lenient(&hgvs_str))
             .await
-            .map_err(|e| {
-                let error = ServiceError::InternalError(format!("Task error: {}", e));
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(error.to_response()))
-            })?;
+            .map_err(super::blocking_task_error)?;
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
@@ -125,6 +134,15 @@ pub async fn hgvs_to_vcf(
 }
 
 /// Convert VCF fields to HGVS notation
+///
+/// The g. edit and interval come from the library's VCF edit builder (the one
+/// behind [`crate::vcf::vcf_to_genomic_hgvs`]), named with this service's own
+/// contig table. The c. comes from [`VcfToHgvsConverter`] on a [`Transcript`]
+/// built from the cdot record; see [`convert_to_transcript_notation`].
+///
+/// A record the library refuses (a reserved or symbolic ALT such as `*` or
+/// `<DEL>`, more than one ALT, a non-nucleotide base, a position that would
+/// overflow) comes back with no g. and the reason in the error.
 fn convert_vcf_to_hgvs(
     chrom: &str,
     pos: u64,
@@ -139,7 +157,9 @@ fn convert_vcf_to_hgvs(
     Option<String>,
     Option<String>,
 ) {
-    // Get RefSeq accession for the chromosome
+    // The service names the genomic reference from its own contig table, as it
+    // always has. The library's alias table does not accept every name this one
+    // does (`M`, `chrMT`), so it is not consulted for the accession.
     let accession = match get_refseq_accession(chrom, build) {
         Some(acc) => acc,
         None => {
@@ -152,17 +172,62 @@ fn convert_vcf_to_hgvs(
         }
     };
 
-    // Determine variant type and generate genomic HGVS
-    let (hgvs_g, variant_type) = match generate_genomic_hgvs(&accession, pos, ref_allele, alt) {
-        Ok(generated) => generated,
-        Err(msg) => return (None, None, None, Some(msg)),
+    // The request carries one ALT. A VCF-style list would otherwise reach the
+    // edit builder as one allele and be refused for its comma, after the
+    // builder had trimmed a base the alleles share.
+    if alt.contains(',') {
+        return (
+            None,
+            None,
+            None,
+            Some(format!(
+                "ALT '{alt}' lists more than one allele; send one ALT per request"
+            )),
+        );
+    }
+
+    // The edit and interval are the ones `vcf_to_genomic_hgvs` builds.
+    let loc_edit = match genomic_loc_edit(chrom, pos, ref_allele, alt) {
+        Ok(loc_edit) => loc_edit,
+        Err(e) => return (None, None, None, Some(e.to_string())),
     };
+    let span = (
+        loc_edit.location.start.inner().map(|p| p.base),
+        loc_edit.location.end.inner().map(|p| p.base),
+    );
+    let hgvs_g = GenomeVariant {
+        accession: parse_accession(&accession),
+        gene_symbol: None,
+        loc_edit,
+    }
+    .to_string();
 
     // c. and p. notation require transcript mapping
-    let (hgvs_c, hgvs_p, tx_error) = if let Some(tx_id) = transcript {
-        convert_to_transcript_notation(pos, ref_allele, alt, tx_id, cdot, &variant_type)
-    } else {
-        (None, None, None)
+    let (hgvs_c, hgvs_p, tx_error) = match (transcript, span) {
+        (Some(tx_id), (Some(start), Some(end))) => {
+            let record = LibVcfRecord::new(
+                accession.clone(),
+                pos,
+                ref_allele.to_string(),
+                vec![alt.to_string()],
+            )
+            .with_genome_build(build.library_build());
+            let request = TranscriptRequest {
+                record: &record,
+                accession: &accession,
+                build,
+                span: (start, end),
+            };
+            convert_to_transcript_notation(&request, tx_id, cdot)
+        }
+        (Some(tx_id), _) => (
+            None,
+            None,
+            Some(format!(
+                "The g. interval of this record has no plain position to map onto {tx_id}"
+            )),
+        ),
+        (None, _) => (None, None, None),
     };
 
     // Combine errors
@@ -172,205 +237,262 @@ fn convert_vcf_to_hgvs(
         None
     };
 
-    (hgvs_g, hgvs_c, hgvs_p, error)
+    (Some(hgvs_g), hgvs_c, hgvs_p, error)
 }
 
-/// Variant type for internal use
-#[derive(Debug, Clone)]
-enum VariantType {
-    Substitution,
-    Deletion,
-    Insertion,
-    Delins,
-    Unknown,
+/// A VCF record to describe on a transcript, with what the g. side already
+/// worked out for it.
+struct TranscriptRequest<'a> {
+    /// The record, holding exactly one ALT.
+    record: &'a LibVcfRecord,
+    /// The service's RefSeq accession for the record's contig.
+    accession: &'a str,
+    /// The record's genome build.
+    build: &'a GenomeBuild,
+    /// First and last base of the record's g. interval (the two flanks for an
+    /// insertion).
+    span: (u64, u64),
 }
 
-/// Generate genomic HGVS notation from VCF fields
-///
-/// Returns `Err` with a message for the response's `error` field when the
-/// description would need a position past `u64::MAX` (#2296): a REF whose last
-/// base is past it, or an insertion at `pos = u64::MAX`, whose right flank is.
-/// The REF end is checked once, before the arms, so every arm that consumes
-/// the REF span refuses an unrepresentable one the same way.
-fn generate_genomic_hgvs(
-    accession: &str,
-    pos: u64,
-    ref_allele: &str,
-    alt: &str,
-) -> Result<(Option<String>, VariantType), String> {
-    // The last REF base, `pos + len(REF) - 1`. An empty REF has no last base
-    // and is left to the arms below.
-    let ref_end = match ref_allele.len() as u64 {
-        0 => pos,
-        len => pos.checked_add(len - 1).ok_or_else(|| {
-            format!(
-                "POS {pos} with a {len}-base REF ends past the largest representable position ({})",
-                u64::MAX
-            )
-        })?,
-    };
-    if ref_allele.len() == 1 && alt.len() == 1 && ref_allele != alt {
-        // Simple substitution
-        let hgvs = format!("{}:g.{}{}>{}", accession, pos, ref_allele, alt);
-        Ok((Some(hgvs), VariantType::Substitution))
-    } else if ref_allele.len() > alt.len() && alt.len() == 1 && ref_allele.starts_with(alt) {
-        // Deletion (VCF style with padding base). REF has at least two bases,
-        // so `pos + 1 <= ref_end` and cannot overflow.
-        let del_start = pos + 1;
-        let del_end = ref_end;
-        let hgvs = if del_start == del_end {
-            format!("{}:g.{}del", accession, del_start)
-        } else {
-            format!("{}:g.{}_{}del", accession, del_start, del_end)
-        };
-        Ok((Some(hgvs), VariantType::Deletion))
-    } else if alt.len() > ref_allele.len() && ref_allele.len() == 1 && alt.starts_with(ref_allele) {
-        // Insertion (VCF style with padding base), between POS and the base after it.
-        let inserted = &alt[1..];
-        let right_flank = pos.checked_add(1).ok_or_else(|| {
-            format!(
-                "An insertion after POS {pos} needs the base after it, which is past the largest representable position ({})",
-                u64::MAX
-            )
-        })?;
-        let hgvs = format!("{}:g.{}_{}ins{}", accession, pos, right_flank, inserted);
-        Ok((Some(hgvs), VariantType::Insertion))
-    } else if ref_allele != alt {
-        // Delins. This emits a single-position span at `pos` whatever the REF
-        // length, and does not trim a shared anchor base; that is #2303.
-        let hgvs = format!("{}:g.{}delins{}", accession, pos, alt);
-        Ok((Some(hgvs), VariantType::Delins))
+/// Whether `id` ends in a numeric version, as in `NM_000088.3`.
+fn has_version(id: &str) -> bool {
+    id.rsplit_once('.')
+        .is_some_and(|(_, v)| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The RefSeq accession of a cdot contig name under `build`: an `NC_`
+/// accession as is, a chromosome name through the service's contig table.
+fn cdot_contig_accession(contig: &str, build: &GenomeBuild) -> Option<String> {
+    if contig.starts_with("NC_") {
+        Some(contig.to_string())
     } else {
-        Ok((None, VariantType::Unknown))
+        get_refseq_accession(contig, build)
     }
 }
 
-/// Convert genomic position to transcript (c.) and protein (p.) notation
-fn convert_to_transcript_notation(
-    genomic_pos: u64,
-    ref_allele: &str,
-    alt: &str,
-    transcript_id: &str,
-    cdot: Option<&Arc<CdotMapper>>,
-    variant_type: &VariantType,
-) -> (Option<String>, Option<String>, Option<String>) {
-    // Need cdot data for transcript lookups
-    let cdot = match cdot {
-        Some(c) => c,
-        None => {
-            return (
-                None,
-                None,
-                Some(
-                    "Transcript mapping requires cdot data. Configure 'data.cdot_path' in settings."
-                        .to_string(),
-                ),
-            );
-        }
-    };
-
-    // Get the transcript
-    let cdot_tx = match cdot.get_transcript(transcript_id) {
-        Some(tx) => tx,
-        None => {
-            return (
-                None,
-                None,
-                Some(format!(
-                    "Transcript {} not found in cdot data",
-                    transcript_id
-                )),
-            );
-        }
-    };
-
-    // Try to convert genomic position to transcript position
-    let tx_pos = match cdot_tx.genome_to_tx(genomic_pos) {
-        Some(pos) => pos,
-        None => {
-            return (
-                None,
-                None,
-                Some(format!(
-                    "Genomic position {} not found in transcript {} exons",
-                    genomic_pos, transcript_id
-                )),
-            );
-        }
-    };
-
-    // Convert to CDS position if available
-    let cds_pos = cdot_tx.tx_to_cds(tx_pos);
-
-    // Generate c. notation
-    let hgvs_c = generate_cds_hgvs(
-        transcript_id,
-        cds_pos.as_ref(),
-        variant_type,
-        ref_allele,
-        alt,
-    );
-
-    // Generate p. notation for coding variants (if applicable)
-    let hgvs_p = match &cds_pos {
-        Some(CdsPosition::Cds(base)) if *base > 0 => {
-            // Calculate protein position: (cds_pos - 1) / 3 + 1
-            let prot_position = ((*base - 1) / 3 + 1) as u64;
-            // Reaching this arm already proves the variant is in the CDS:
-            // `tx_to_cds` returns `Some(CdsPosition::Cds(_))` only for a
-            // transcript that has CDS bounds (`cds_start`/`cds_end` present) and
-            // a position inside them. A non-coding transcript (no `cds_start`)
-            // yields `None` and falls through to the `_ => None` arm below, so no
-            // prefix gate is needed to suppress its `p.`.
-            //
-            // Protein accession: the authoritative cdot value if present, else
-            // the transcript accession itself. We do NOT infer `NP_*`/`XP_*`
-            // from `NM_*`/`XM_*` by preserving the number — RefSeq does not
-            // guarantee the NM and NP numbers match, so that is frequently
-            // wrong (#808). Emitting unconditionally here also keeps the `p.`
-            // for coding `ENST_`/custom transcripts that have CDS bounds but no
-            // authoritative `cdot.protein`.
-            let prot_acc = cdot_tx
-                .protein
-                .clone()
-                .unwrap_or_else(|| transcript_id.to_string());
-            Some(format!("{}:p.{}", prot_acc, prot_position))
-        }
-        _ => None, // UTR, intronic, or non-coding (no CDS) variant
-    };
-
-    (hgvs_c, hgvs_p, None)
+/// The index of an exon of `tx` whose genomic span overlaps `start..=end` and
+/// whose alignment to the genome has a gap: a CIGAR with an insertion or
+/// deletion, or genome and transcript spans of different lengths.
+fn gapped_exon_overlapping(tx: &CdotTranscript, start: u64, end: u64) -> Option<usize> {
+    tx.exons.iter().enumerate().position(|(i, e)| {
+        // `e[1]` is exclusive.
+        let overlaps = start < e[1] && end >= e[0];
+        let cigar_gap = tx
+            .exon_cigars
+            .get(i)
+            .and_then(Option::as_ref)
+            .is_some_and(|ops| ops.iter().any(|op| !matches!(op, CigarOp::Match(_))));
+        let span_differs = e[1].saturating_sub(e[0]) != e[3].saturating_sub(e[2]);
+        overlaps && (cigar_gap || span_differs)
+    })
 }
 
-/// Generate c. HGVS notation from CDS position
-fn generate_cds_hgvs(
+/// A [`Transcript`] for [`VcfToHgvsConverter`] from a cdot record.
+///
+/// Only the coordinate tables are carried: cdot holds no sequence, and the
+/// converter needs none. The exon table and CDS bounds are cdot's flat ones,
+/// read by [`CdotTranscript::flat_coordinates`] as the FASTA-backed
+/// `MultiFastaProvider` path reads them. The converter maps a position by its
+/// offset into the exon and does not apply the exon CIGARs, so the caller
+/// refuses a record on a gapped exon before converting.
+fn transcript_from_cdot(id: &str, tx: &CdotTranscript, build: LibGenomeBuild) -> Transcript {
+    let flat = tx.flat_coordinates();
+    Transcript {
+        id: id.to_string(),
+        // The service names the c. reference without a gene selector.
+        gene_symbol: None,
+        strand: tx.strand,
+        sequence: None,
+        cds_start: flat.cds_start,
+        cds_end: flat.cds_end,
+        exons: flat.exons,
+        chromosome: Some(tx.contig.clone()),
+        genomic_start: flat.genomic_start,
+        genomic_end: flat.genomic_end,
+        genome_build: build,
+        protein_id: tx.protein.clone(),
+        cds_start_incomplete: tx.cds_start_incomplete,
+        ..Default::default()
+    }
+}
+
+/// Convert a VCF record to transcript (c.) and protein (p.) notation.
+///
+/// The c. description is [`VcfToHgvsConverter`]'s, so it names the changed
+/// bases on the transcript's strand, an intronic position with its offset,
+/// and an insertion by its two flanking positions. Its reference is
+/// `transcript_id` exactly as the client sent it, with no gene selector.
+///
+/// The transcript is refused, with the reason as the error, when cdot holds a
+/// different version of a versioned `transcript_id` (#714), when it has no
+/// exon alignment, when it lies on another contig or build than the record,
+/// when the record touches an exon whose alignment has a gap, and when the
+/// converter refuses the record (for example one outside the transcript).
+///
+/// A transcript the converter describes on n. (no CDS, or an incomplete CDS
+/// start, #972) gets neither c. nor p.; the error says why and carries the n.
+/// description.
+///
+/// The p. is `<protein>:p.<codon>`, the codon of the c. interval's
+/// transcript-5' position when that position is a CDS base. For an insertion
+/// that is the 5' flank. A record whose 5' position is in a UTR or an intron
+/// gets no p., even if it runs on into the CDS, and an identity gets none.
+fn convert_to_transcript_notation(
+    request: &TranscriptRequest<'_>,
     transcript_id: &str,
-    cds_pos: Option<&CdsPosition>,
-    variant_type: &VariantType,
-    ref_allele: &str,
-    alt: &str,
+    cdot: Option<&Arc<CdotMapper>>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let refuse = |msg: String| (None, None, Some(msg));
+
+    // Need cdot data for transcript lookups
+    let Some(cdot) = cdot else {
+        return refuse(
+            "Transcript mapping requires cdot data. Configure 'data.cdot_path' in settings."
+                .to_string(),
+        );
+    };
+
+    // A versioned identifier is described on that version only: another
+    // version's exons and CDS would give positions that do not hold on the
+    // named one (#714). An unversioned identifier takes the version cdot has.
+    let build = request.build.as_str();
+    let versioned = has_version(transcript_id);
+    let selected = if versioned {
+        cdot.get_transcript_on_build_exact(transcript_id, build)
+    } else {
+        cdot.get_transcript_on_build(transcript_id, build)
+    };
+    let Some(cdot_tx) = selected else {
+        if versioned && cdot.get_transcript_on_build(transcript_id, build).is_some() {
+            return refuse(format!(
+                "Transcript {transcript_id} not found in cdot data; it holds another version \
+                 of this transcript, whose positions may differ"
+            ));
+        }
+        return refuse(format!(
+            "Transcript {transcript_id} has no alignment on {build} in cdot data; available builds: {}",
+            cdot.available_builds_for(transcript_id).join(", ")
+        ));
+    };
+
+    if cdot_tx.exons.is_empty() {
+        return refuse(format!(
+            "Transcript {transcript_id} has no exon alignment in cdot data, so the record \
+             cannot be mapped onto it"
+        ));
+    }
+
+    // Legacy archives can lack build provenance. An exact NC accession can
+    // establish sequence identity below, but a chromosome alias cannot.
+    if cdot.primary_build().is_none() && !cdot_tx.contig.starts_with("NC_") {
+        return refuse(format!(
+            "Transcript {transcript_id} alignment build is unknown in cdot data; \
+             cannot resolve chromosome alias {} on {build}",
+            cdot_tx.contig
+        ));
+    }
+    let contig = cdot_contig_accession(&cdot_tx.contig, request.build);
+    if contig.as_deref() != Some(request.accession) {
+        let on = match contig.as_deref() {
+            Some(acc) if acc == cdot_tx.contig => acc.to_string(),
+            Some(acc) => format!("{} ({acc})", cdot_tx.contig),
+            None => format!(
+                "{}, which is not a {} contig",
+                cdot_tx.contig, request.build
+            ),
+        };
+        return refuse(format!(
+            "Transcript {transcript_id} is on {on}, not on the record's contig {} ({} on {})",
+            request.record.chrom, request.accession, request.build,
+        ));
+    }
+
+    let (start, end) = request.span;
+    if let Some(i) = gapped_exon_overlapping(cdot_tx, start, end) {
+        return refuse(format!(
+            "Transcript {transcript_id} exon {} aligns to the genome with a gap, which this \
+             endpoint does not apply; the record is not described on it",
+            i + 1
+        ));
+    }
+
+    let mut transcript = transcript_from_cdot(transcript_id, cdot_tx, request.record.genome_build);
+    // Both contigs have been validated against the service's table. Pass the
+    // canonical accession so library alias gaps cannot drop genomic context.
+    transcript.chromosome = Some(request.accession.to_string());
+    let Some(alt) = request.record.alternate.first() else {
+        return refuse("The record has no ALT".to_string());
+    };
+    let annotation = match VcfToHgvsConverter::new(&transcript).convert_allele(request.record, alt)
+    {
+        Ok(annotation) => annotation,
+        Err(e) => return refuse(e.to_string()),
+    };
+
+    // The reference is the identifier the client sent, as the old handler
+    // printed it, preserving any genomic context supplied by the converter.
+    // The converter rebuilds an accession from it, which would
+    // add a `_` to an identifier with none or drop a non-numeric version.
+    match annotation.variant {
+        HgvsVariant::Cds(mut variant) => {
+            let genomic_context = variant.accession.genomic_context.take();
+            variant.accession = parse_accession(transcript_id);
+            variant.accession.genomic_context = genomic_context;
+            variant.gene_symbol = None;
+            let hgvs_p = protein_position(&variant, cdot_tx, transcript_id);
+            (Some(variant.to_string()), hgvs_p, None)
+        }
+        HgvsVariant::Tx(mut variant) => {
+            // A transcript with no CDS, or with an incomplete CDS start (#972),
+            // is described on n.; there is no c. or p. to give. Say so, with
+            // the n. description, rather than return nothing.
+            let genomic_context = variant.accession.genomic_context.take();
+            variant.accession = parse_accession(transcript_id);
+            variant.accession.genomic_context = genomic_context;
+            variant.gene_symbol = None;
+            refuse(format!(
+                "Transcript {transcript_id} has no complete CDS, so there is no c. description; \
+                 on n. the variant is {variant}"
+            ))
+        }
+        // The transcript has exons, so the converter maps onto it; any other
+        // description is not one this endpoint can give.
+        other => refuse(format!(
+            "Transcript {transcript_id} gave a description that is not on c. or n.: {other}"
+        )),
+    }
+}
+
+/// `<protein>:p.<codon>` for a c. description whose transcript-5' position is
+/// a CDS base (not UTR, not intronic), and `None` otherwise or for an
+/// identity.
+fn protein_position(
+    variant: &CdsVariant,
+    cdot_tx: &CdotTranscript,
+    transcript_id: &str,
 ) -> Option<String> {
-    let pos_str = match cds_pos {
-        Some(CdsPosition::Cds(base)) => format!("{}", base),
-        Some(CdsPosition::FivePrimeUtr(offset)) => format!("-{}", offset),
-        Some(CdsPosition::ThreePrimeUtr(offset)) => format!("*{}", offset),
-        None => return None, // Can't generate c. without CDS info
-    };
-
-    let edit_str = match variant_type {
-        VariantType::Substitution => {
-            format!("{}>{}", ref_allele, alt)
-        }
-        VariantType::Deletion => "del".to_string(),
-        VariantType::Insertion => {
-            let inserted = if alt.len() > 1 { &alt[1..] } else { alt };
-            format!("ins{}", inserted)
-        }
-        VariantType::Delins => format!("delins{}", alt),
-        VariantType::Unknown => return None,
-    };
-
-    Some(format!("{}:c.{}{}", transcript_id, pos_str, edit_str))
+    if matches!(variant.loc_edit.edit.inner(), Some(NaEdit::Identity { .. })) {
+        return None;
+    }
+    let start = variant.loc_edit.location.start.inner()?;
+    if start.base <= 0 || start.offset.is_some() || start.utr3 {
+        return None;
+    }
+    // Calculate protein position: (cds_pos - 1) / 3 + 1
+    let prot_position = ((start.base - 1) / 3 + 1) as u64;
+    // Protein accession: the authoritative cdot value if present, else the
+    // transcript accession itself. We do NOT infer `NP_*`/`XP_*` from
+    // `NM_*`/`XM_*` by preserving the number — RefSeq does not guarantee the
+    // NM and NP numbers match, so that is frequently wrong (#808). Emitting
+    // unconditionally here also keeps the `p.` for coding `ENST_`/custom
+    // transcripts that have CDS bounds but no authoritative `cdot.protein`. A
+    // non-coding transcript never reaches here: the converter describes it on
+    // n.
+    let prot_acc = cdot_tx
+        .protein
+        .clone()
+        .unwrap_or_else(|| transcript_id.to_string());
+    Some(format!("{}:p.{}", prot_acc, prot_position))
 }
 
 /// Convert parsed HGVS to VCF record
@@ -379,8 +501,6 @@ fn convert_hgvs_to_vcf(
     build: &GenomeBuild,
     cdot: Option<&Arc<CdotMapper>>,
 ) -> (Option<VcfRecord>, Option<String>) {
-    use crate::hgvs::variant::HgvsVariant;
-
     match variant {
         HgvsVariant::Genome(v) => {
             // Extract chromosome from accession
@@ -933,92 +1053,105 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_generate_genomic_hgvs_substitution() {
-        let (hgvs, var_type) =
-            generate_genomic_hgvs("NC_000007.14", 117559593, "G", "A").expect("in range");
-        assert_eq!(hgvs, Some("NC_000007.14:g.117559593G>A".to_string()));
-        assert!(matches!(var_type, VariantType::Substitution));
-    }
-
-    #[test]
-    fn test_generate_genomic_hgvs_deletion() {
-        let (hgvs, var_type) =
-            generate_genomic_hgvs("NC_000007.14", 117559592, "AG", "A").expect("in range");
-        assert_eq!(hgvs, Some("NC_000007.14:g.117559593del".to_string()));
-        assert!(matches!(var_type, VariantType::Deletion));
-    }
-
-    #[test]
-    fn test_generate_genomic_hgvs_multi_deletion() {
-        let (hgvs, var_type) =
-            generate_genomic_hgvs("NC_000007.14", 117559592, "AGT", "A").expect("in range");
-        assert_eq!(
-            hgvs,
-            Some("NC_000007.14:g.117559593_117559594del".to_string())
-        );
-        assert!(matches!(var_type, VariantType::Deletion));
-    }
-
-    #[test]
-    fn test_generate_genomic_hgvs_insertion() {
-        let (hgvs, var_type) =
-            generate_genomic_hgvs("NC_000007.14", 117559593, "G", "GA").expect("in range");
-        assert_eq!(
-            hgvs,
-            Some("NC_000007.14:g.117559593_117559594insA".to_string())
-        );
-        assert!(matches!(var_type, VariantType::Insertion));
-    }
-
-    /// A multi-base REF or an insertion at `pos = u64::MAX` needs a position
-    /// past `u64::MAX`; it must be refused with a message, not panic (#2296).
-    /// This includes the delins arm, which never added to `pos` but whose REF
-    /// span is just as unrepresentable. A substitution there needs no arithmetic
-    /// and still converts.
-    #[test]
-    fn test_generate_genomic_hgvs_refuses_overflow_at_u64_max() {
-        const PAST_MAX: &str = "past the largest representable position";
-        for (reference, alt) in [("AG", "A"), ("AGT", "A"), ("G", "GA"), ("AT", "GC")] {
-            let err = generate_genomic_hgvs("NC_000007.14", u64::MAX, reference, alt)
-                .expect_err("a position past u64::MAX must be refused");
-            assert!(err.contains(PAST_MAX), "{reference}>{alt}: {err}");
-        }
-        let (hgvs, _) = generate_genomic_hgvs("NC_000007.14", u64::MAX, "G", "A")
-            .expect("a substitution at u64::MAX needs no arithmetic");
-        assert_eq!(hgvs, Some(format!("NC_000007.14:g.{}G>A", u64::MAX)));
-
-        // One below u64::MAX: only a REF ending past u64::MAX is refused, and
-        // the last positions that still fit are emitted exactly.
-        let below = u64::MAX - 1;
-        let err = generate_genomic_hgvs("NC_000007.14", below, "AGT", "A")
-            .expect_err("a 3-base REF at u64::MAX - 1 ends past u64::MAX");
-        assert!(err.contains(PAST_MAX), "AGT>A: {err}");
-        let (hgvs, _) = generate_genomic_hgvs("NC_000007.14", below, "AG", "A")
-            .expect("a 2-base REF at u64::MAX - 1 ends at u64::MAX");
-        assert_eq!(
-            hgvs.as_deref(),
-            Some("NC_000007.14:g.18446744073709551615del")
-        );
-        let (hgvs, _) = generate_genomic_hgvs("NC_000007.14", below, "G", "GA")
-            .expect("the insertion's right flank is u64::MAX");
-        assert_eq!(
-            hgvs.as_deref(),
-            Some("NC_000007.14:g.18446744073709551614_18446744073709551615insA")
-        );
-
-        // The refusal reaches the response's `error` field.
+    /// The g. description and error for a GRCh38 chr7 record with no transcript.
+    fn genomic(pos: u64, reference: &str, alt: &str) -> (Option<String>, Option<String>) {
         let (hgvs_g, hgvs_c, hgvs_p, error) = convert_vcf_to_hgvs(
             "chr7",
-            u64::MAX,
-            "AG",
-            "A",
+            pos,
+            reference,
+            alt,
             &GenomeBuild::GRCh38,
             None,
             None,
         );
-        assert_eq!((hgvs_g, hgvs_c, hgvs_p), (None, None, None));
-        assert!(error.is_some_and(|e| e.contains(PAST_MAX)));
+        assert_eq!((hgvs_c, hgvs_p), (None, None));
+        (hgvs_g, error)
+    }
+
+    #[test]
+    fn test_genomic_substitution_deletion_insertion() {
+        for (pos, reference, alt, expected) in [
+            (117559593, "G", "A", "NC_000007.14:g.117559593G>A"),
+            (117559592, "AG", "A", "NC_000007.14:g.117559593del"),
+            (
+                117559592,
+                "AGT",
+                "A",
+                "NC_000007.14:g.117559593_117559594del",
+            ),
+            (
+                117559593,
+                "G",
+                "GA",
+                "NC_000007.14:g.117559593_117559594insA",
+            ),
+        ] {
+            assert_eq!(
+                genomic(pos, reference, alt),
+                (Some(expected.to_string()), None),
+                "{pos} {reference}>{alt}"
+            );
+        }
+    }
+
+    /// A multi-base REF or an insertion at `pos = u64::MAX` needs a position
+    /// past `u64::MAX`; it must be refused with a message, not panic (#2296).
+    /// A substitution there needs no arithmetic and still converts.
+    #[test]
+    fn test_genomic_refuses_overflow_at_u64_max() {
+        const OVERFLOW: &str = "Position overflow";
+        for (reference, alt) in [("AG", "A"), ("AGT", "A"), ("G", "GA"), ("AT", "GC")] {
+            let (hgvs_g, error) = genomic(u64::MAX, reference, alt);
+            assert_eq!(hgvs_g, None, "{reference}>{alt}");
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains(OVERFLOW)),
+                "{reference}>{alt}: {error:?}"
+            );
+        }
+        assert_eq!(
+            genomic(u64::MAX, "G", "A"),
+            (Some(format!("NC_000007.14:g.{}G>A", u64::MAX)), None)
+        );
+
+        // One below u64::MAX: only a REF ending past u64::MAX is refused, and
+        // the last positions that still fit are emitted exactly.
+        let below = u64::MAX - 1;
+        let (hgvs_g, error) = genomic(below, "AGT", "A");
+        assert_eq!(hgvs_g, None);
+        assert!(error.is_some_and(|e| e.contains(OVERFLOW)));
+        assert_eq!(
+            genomic(below, "AG", "A").0.as_deref(),
+            Some("NC_000007.14:g.18446744073709551615del")
+        );
+        assert_eq!(
+            genomic(below, "G", "GA").0.as_deref(),
+            Some("NC_000007.14:g.18446744073709551614_18446744073709551615insA")
+        );
+    }
+
+    /// The g. accession is the service table's, not the library alias
+    /// table's, which refuses `M` and `chrMT`: every contig the table accepts
+    /// still converts, under the accession it names.
+    #[test]
+    fn accepted_contigs_keep_the_gates_accession() {
+        let names = (1..=22)
+            .map(|n| n.to_string())
+            .chain(["X", "Y", "M", "MT"].map(str::to_string));
+        for name in names {
+            for chrom in [name.clone(), format!("chr{name}")] {
+                for build in [GenomeBuild::GRCh37, GenomeBuild::GRCh38] {
+                    let expected = get_refseq_accession(&chrom, &build).expect("accepted");
+                    let (hgvs_g, _, _, error) =
+                        convert_vcf_to_hgvs(&chrom, 100, "G", "A", &build, None, None);
+                    assert_eq!(
+                        hgvs_g,
+                        Some(format!("{expected}:g.100G>A")),
+                        "{chrom} on {}: {error:?}",
+                        build.as_str()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1103,19 +1236,33 @@ mod tests {
         Arc::new(mapper)
     }
 
+    /// c./p./error for a GRCh38 `chr1:1003 C>A` record on `tx_id`.
+    fn transcript_notation_at_1003(
+        tx_id: &str,
+        cdot: &Arc<CdotMapper>,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let record = LibVcfRecord::new(
+            "chr1".to_string(),
+            1003,
+            "C".to_string(),
+            vec!["A".to_string()],
+        )
+        .with_genome_build(LibGenomeBuild::GRCh38);
+        let request = TranscriptRequest {
+            record: &record,
+            accession: "NC_000001.11",
+            build: &GenomeBuild::GRCh38,
+            span: (1003, 1003),
+        };
+        convert_to_transcript_notation(&request, tx_id, Some(cdot))
+    }
+
     #[test]
     fn vcf_convert_p_prefers_authoritative_protein() {
         // When cdot carries the authoritative protein accession, the p. uses
         // it (here NP_000068.1, whose number differs from the NM_).
         let cdot = coding_cdot("NM_000077.4", "chr1", Some("NP_000068.1"));
-        let (_c, p, err) = convert_to_transcript_notation(
-            1003,
-            "C",
-            "A",
-            "NM_000077.4",
-            Some(&cdot),
-            &VariantType::Substitution,
-        );
+        let (_c, p, err) = transcript_notation_at_1003("NM_000077.4", &cdot);
         assert!(err.is_none(), "unexpected error: {err:?}");
         assert_eq!(p.as_deref(), Some("NP_000068.1:p.2"));
     }
@@ -1127,14 +1274,7 @@ mod tests {
         // fabricated number-preserving NP_. The old prefix-proxy gate would
         // have emitted NP_000077.4; the rework must not.
         let cdot = coding_cdot("NM_000077.4", "chr1", None);
-        let (_c, p, err) = convert_to_transcript_notation(
-            1003,
-            "C",
-            "A",
-            "NM_000077.4",
-            Some(&cdot),
-            &VariantType::Substitution,
-        );
+        let (_c, p, err) = transcript_notation_at_1003("NM_000077.4", &cdot);
         assert!(err.is_none(), "unexpected error: {err:?}");
         assert_eq!(p.as_deref(), Some("NM_000077.4:p.2"));
         assert!(
@@ -1146,24 +1286,49 @@ mod tests {
     #[test]
     fn vcf_convert_p_noncoding_transcript_without_cds_drops_p() {
         // A non-coding transcript — modeled by the ABSENCE of CDS bounds, not by
-        // an accession prefix — has no protein product. `tx_to_cds` returns
-        // `None`, so no `p.` is emitted. The NR_ accession here is incidental;
-        // the suppression is driven by the missing CDS, which is the correct
-        // signal (#808).
+        // an accession prefix — has no protein product. The converter describes
+        // it on n., so neither c. nor p. is emitted, and the error carries the
+        // n. description instead of the record vanishing. The NR_ accession
+        // here is incidental; the suppression is driven by the missing CDS,
+        // which is the correct signal (#808).
         let cdot = noncoding_cdot("NR_000077.4", "chr1");
-        let (_c, p, err) = convert_to_transcript_notation(
-            1003,
-            "C",
-            "A",
-            "NR_000077.4",
-            Some(&cdot),
-            &VariantType::Substitution,
-        );
-        assert!(err.is_none(), "unexpected error: {err:?}");
+        let (c, p, err) = transcript_notation_at_1003("NR_000077.4", &cdot);
+        assert_eq!((c, p), (None, None));
         assert!(
-            p.is_none(),
-            "transcript without CDS bounds must not emit a p.: {p:?}"
+            err.as_deref()
+                .is_some_and(|e| e.ends_with("NR_000077.4:n.4C>A")),
+            "{err:?}"
         );
+    }
+
+    /// A transcript on a contig the service's table does not know (an alt
+    /// scaffold) is not on the record's contig, and the error names it.
+    #[test]
+    fn vcf_convert_refuses_a_transcript_on_an_unknown_contig() {
+        let cdot = coding_cdot("NM_000077.4", "NW_009646201.1", None);
+        let (c, p, err) = transcript_notation_at_1003("NM_000077.4", &cdot);
+        assert_eq!((c, p), (None, None));
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("NW_009646201.1")
+                && e.contains("not a GRCh38 contig")
+                && e.contains("NC_000001.11")),
+            "{err:?}"
+        );
+    }
+
+    /// A chromosome-style cdot contig resolves through the service's table,
+    /// so it matches the record's accession.
+    #[test]
+    fn vcf_convert_accepts_a_chromosome_style_cdot_contig() {
+        for contig in ["chr1", "1", "NC_000001.11"] {
+            let cdot = coding_cdot("NM_000077.4", contig, None);
+            let (c, _, err) = transcript_notation_at_1003("NM_000077.4", &cdot);
+            assert_eq!(
+                c.as_deref(),
+                Some("NM_000077.4:c.4C>A"),
+                "{contig}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1174,14 +1339,7 @@ mod tests {
         // transcript id. The old NM_/XM_ prefix gate wrongly dropped this valid
         // coding `p.` (#808); removing the gate restores it.
         let cdot = coding_cdot("ENST00000367770.5", "chr1", None);
-        let (_c, p, err) = convert_to_transcript_notation(
-            1003,
-            "C",
-            "A",
-            "ENST00000367770.5",
-            Some(&cdot),
-            &VariantType::Substitution,
-        );
+        let (_c, p, err) = transcript_notation_at_1003("ENST00000367770.5", &cdot);
         assert!(err.is_none(), "unexpected error: {err:?}");
         assert_eq!(p.as_deref(), Some("ENST00000367770.5:p.2"));
     }

@@ -3,7 +3,6 @@
 use axum::{extract::State, http::StatusCode, response::Json};
 use std::time::Instant;
 
-use crate::reference::transcript::GenomeBuild as ReferenceGenomeBuild;
 use crate::service::{
     server::AppState,
     types::{ErrorResponse, GenomeBuild, LiftoverRequest, LiftoverResponse},
@@ -43,8 +42,8 @@ pub async fn liftover(
             // Check if liftover engine is available
             if let Some(liftover) = &state.liftover {
                 // Perform actual liftover using chain files
-                let from = convert_genome_build(&request.from_build);
-                let to = convert_genome_build(&request.to_build);
+                let from = request.from_build.library_build();
+                let to = request.to_build.library_build();
 
                 match liftover.lift(from, to, &chrom, pos) {
                     Ok(result) => {
@@ -128,14 +127,6 @@ pub async fn liftover(
                 processing_time_ms: elapsed_ms,
             }))
         }
-    }
-}
-
-/// Convert service GenomeBuild to reference GenomeBuild
-fn convert_genome_build(build: &GenomeBuild) -> ReferenceGenomeBuild {
-    match build {
-        GenomeBuild::GRCh37 => ReferenceGenomeBuild::GRCh37,
-        GenomeBuild::GRCh38 => ReferenceGenomeBuild::GRCh38,
     }
 }
 

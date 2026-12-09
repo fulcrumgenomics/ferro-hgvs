@@ -34,4 +34,7 @@ pub use parser::{open_vcf, parse_vcf_string, split_multiallelic, VcfHeader, VcfR
 pub use record::{
     is_reserved_allele, percent_decode_info_value, percent_encode_info_value, InfoValue, VcfRecord,
 };
+// Only the web service names the g. reference itself, so only it needs this.
+#[cfg(feature = "web-service")]
+pub(crate) use to_hgvs::genomic_loc_edit;
 pub use to_hgvs::{vcf_to_genomic_hgvs, HgvsAnnotation, VcfToHgvsConverter};
