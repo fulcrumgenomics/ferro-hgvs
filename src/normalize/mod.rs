@@ -1210,15 +1210,18 @@ pub enum NormalizationWarning {
     },
 
     /// An intronic offset (`c.<N>±<M>` / `n.<N>±<M>`) appears on a bare
-    /// transcript reference (`NM_` c. / `NR_`/`XR_` n. with
-    /// `genomic_context: None`) — a spec-invalid description form. Code:
+    /// transcript reference with `genomic_context: None` (`NM_`/`XM_` c.,
+    /// `NR_`/`XR_` n., and a non-transcript LRG accession `LRG_<N>`/`LRG_<N>p<k>`
+    /// on either; an LRG transcript `LRG_<N>t<k>` is exempt, #2340; the scope
+    /// is defined in `crate::hgvs::bare_transcript_introns`) — a spec-invalid
+    /// description form. Code:
     /// `INTRONIC_ON_BARE_TRANSCRIPT` (W4007). Strict mode (or the errors-axis
     /// override) escalates this to `FerroError::IntronicVariant`; lenient
     /// surfaces it and returns the existing value unchanged. See #486.
     IntronicOnBareTranscript {
         /// Full variant Display, e.g. `"NM_003002.2:c.274+20C>T"`.
         variant: String,
-        /// Coordinate system: `"c"` (NM_ coding) or `"n"` (NR_/XR_ non-coding).
+        /// Coordinate system: `"c"` (coding) or `"n"` (non-coding).
         coordinate_system: String,
     },
 
@@ -1254,7 +1257,10 @@ pub enum NormalizationWarning {
     /// Emitted by both the formerly-silent exon/intron junction 3'-shuffle
     /// enhancement (`#670`/`#704`) and the formerly-erroring intronic /
     /// boundary-spanning genomic normalization paths — item 2 of the #1012
-    /// warn-and-degrade unification.
+    /// warn-and-degrade unification. Also emitted, with a genome-backed
+    /// provider, for an LRG transcript intronic position whose intron the
+    /// provider has no genomic placement for (#2340): there the genomic data
+    /// missing is that transcript's, not the whole provider's.
     ///
     /// Mode interaction: lenient/silent return the best-effort variant with
     /// this advisory; strict mode promotes it to
@@ -1299,9 +1305,10 @@ fn intronic_on_bare_transcript_warning(variant: &HgvsVariant) -> Option<Normaliz
 /// **A one-line re-export, kept as a named seam.** The predicate itself moved to
 /// [`crate::hgvs::bare_transcript_introns`] when #1630 put the strict-mode
 /// refusal at *parse*, where the parser needs it and cannot reach into
-/// `normalize`. The clause now has exactly one reading serving three callers —
-/// strict parse refusal, strict normalize refusal, and `#1704`'s output
-/// re-parenting — which is what makes them unable to drift.
+/// `normalize`. The clause now has exactly one reading serving every caller —
+/// strict parse refusal, strict normalize refusal, `#1704`'s output
+/// re-parenting, and the conformance census — which is what makes them unable
+/// to drift.
 ///
 /// The reason it is a separate function from `…_warning(v).is_some()` is cost,
 /// not taste. Every `normalize()` asks this question at least twice — once on
@@ -1312,6 +1319,91 @@ fn intronic_on_bare_transcript_warning(variant: &HgvsVariant) -> Option<Normaliz
 /// real per-call allocation on a path that wants a `bool`.
 fn intronic_on_bare_transcript_axis(variant: &HgvsVariant) -> Option<&'static str> {
     crate::hgvs::bare_transcript_introns::bare_transcript_intronic_axis(variant)
+}
+
+/// The reduced-capability degrade for an LRG transcript intronic position whose
+/// genomic sequence the provider cannot serve (#2340), or `None`.
+///
+/// `rulings[lrg-transcript-intronic-position]` takes `LRG_<N>t<k>` out of
+/// `checklist.md:20`'s scope, which also takes it off the `#682` W4007 echo in
+/// [`Normalizer::normalize_core`]. That echo was protecting two things at once:
+/// the W4007 signal, which no longer applies, and the fact that an intronic
+/// position cannot be normalized without the genomic sequence it lies on. The
+/// second still applies. When the intronic path fails because the transcript
+/// has no genomic placement — cdot has no alignment for it, an exon carries no
+/// genomic coordinates, or the provider does not serve the contig — the input
+/// is conformant and ferro simply could not check it. That is the
+/// [`NormalizationWarning::ReducedCapabilityNoGenome`] contract: lenient and
+/// silent return the input with the warning, and strict refuses with
+/// [`FerroError::ReducedReferenceCapability`] rather than hand back a
+/// knowingly-unnormalized result.
+///
+/// Only a failed genomic fetch is recovered here. `ConversionError` also covers
+/// invalid anchors, unresolvable CDS coordinates and malformed references, so
+/// missing placement is checked separately at the intronic dispatch seam by
+/// [`lrg_transcript_missing_placement`]. Per leaf, like the W4007 check: an allele
+/// member degrades on its own and its siblings still normalize.
+fn lrg_transcript_unavailable_genome(
+    variant: &HgvsVariant,
+    error: &FerroError,
+) -> Option<NormalizationWarning> {
+    if !matches!(error, FerroError::GenomicReferenceNotAvailable { .. }) {
+        return None;
+    }
+    crate::hgvs::bare_transcript_introns::lrg_transcript_intronic_axis(variant).map(|_| {
+        NormalizationWarning::ReducedCapabilityNoGenome {
+            variant: format!("{variant}"),
+            capability: format!("intronic normalization on the genome ({error})"),
+        }
+    })
+}
+
+/// Recognize missing placement only after edit expansion and coordinate conversion.
+/// Both endpoints must name real exon/intron anchors; a misplaced offset or a
+/// coordinate that cannot map despite complete placement is not a capability gap.
+fn lrg_transcript_missing_placement(
+    variant: &HgvsVariant,
+    transcript: &crate::reference::transcript::Transcript,
+    positions: [&TxPos; 2],
+) -> Option<NormalizationWarning> {
+    crate::hgvs::bare_transcript_introns::lrg_transcript_intronic_axis(variant)?;
+    if transcript.strand == Strand::Unknown {
+        return None;
+    }
+    let introns = transcript.current_introns();
+    let mut missing_coordinates = false;
+    for position in positions {
+        if position.downstream {
+            return None;
+        }
+        let base = u64::try_from(position.base).ok()?;
+        let (start, end) = if let Some(offset) = position.offset.filter(|&offset| offset != 0) {
+            let intron = crate::reference::transcript::Transcript::find_intron_at_tx_boundary_in(
+                &introns, base, offset,
+            )?;
+            if intron.genomic_start.is_some() && intron.genomic_end.is_some() {
+                // Complete placement lets us distinguish an invalid offset from
+                // an unavailable coordinate, including overflow and past-intron offsets.
+                transcript.intronic_to_genomic(base, offset)?;
+            }
+            (intron.genomic_start, intron.genomic_end)
+        } else {
+            let exon = transcript.exon_at(base)?;
+            (exon.genomic_start, exon.genomic_end)
+        };
+        missing_coordinates |= start.is_none() || end.is_none();
+    }
+    let cause = if missing_coordinates {
+        "exon or intron has no genomic coordinates"
+    } else if transcript.chromosome.is_none() {
+        "transcript has no chromosome mapping"
+    } else {
+        return None;
+    };
+    Some(NormalizationWarning::ReducedCapabilityNoGenome {
+        variant: format!("{variant}"),
+        capability: format!("intronic normalization on the genome ({cause})"),
+    })
 }
 
 /// One intronic offset ferro **manufactured**, recorded at the `#670` junction
@@ -1548,14 +1640,15 @@ fn record_manufactured_junction_exits(
 ///   same seam.
 /// - **`outer == *bare`.** Refuses a self-referential wrapper, and it is **not**
 ///   subsumed by the condition above. That was assumed once and it is false: the
-///   `checklist.md:20` predicate admits LRG by prefix (`Accession::is_lrg`, so a
-///   bare `LRG_<N>` as well as `LRG_<N>t<M>`), while `is_valid_compound_outer`
-///   keys off `inferred_variant_type`, which reads a bare `LRG_<N>` as
-///   **genomic** and admits it. For `bare == LRG_5` the two conditions above both
-///   pass and only this one stops `LRG_5(LRG_5):c.…`. Nothing downstream would —
-///   that string re-parses, so `FERRO_ASSERT_REPARSE` is blind to it — and the
-///   provider shape is not contrived, since an LRG record *is* its own genomic
-///   reference and naming itself in `Transcript::chromosome` is reasonable.
+///   `checklist.md:20` predicate admits the bare LRG genomic record `LRG_<N>`
+///   (only the transcript `LRG_<N>t<M>` is exempt, #2340), while
+///   `is_valid_compound_outer` keys off `inferred_variant_type`, which reads a
+///   bare `LRG_<N>` as **genomic** and admits it. For `bare == LRG_5` the two
+///   conditions above both pass and only this one stops `LRG_5(LRG_5):c.…`.
+///   Nothing downstream would — that string re-parses, so
+///   `FERRO_ASSERT_REPARSE` is blind to it — and the provider shape is not
+///   contrived, since an LRG record *is* its own genomic reference and naming
+///   itself in `Transcript::chromosome` is reasonable.
 ///   Pinned by `a_self_referential_wrapper_is_declined` and, on this function
 ///   directly, by `the_genomic_wrapper_builder_declines_what_it_cannot_justify`.
 fn genomic_wrapper_for(bare: &Accession, chromosome: &str) -> Option<Accession> {
@@ -1786,18 +1879,19 @@ impl std::fmt::Display for NormalizationWarning {
                 variant,
                 coordinate_system,
             } => {
-                // Show a parent-reference example matching the input axis: a
-                // coding `NM_` parent for c., a non-coding `NR_` parent for n.
-                let parent_example = if coordinate_system == "n" {
-                    "NG_(NR_)/NC_(NR_)"
-                } else {
-                    "NG_(NM_)/NC_(NM_)"
-                };
+                // The lead and the parent-reference example come from the
+                // clause's module, so this, the strict refusal and the parse
+                // message cannot word the finding differently. The example
+                // matches the input axis (`NM_` parent for c., `NR_` for n.),
+                // or names the LRG transcript for the LRG genomic record.
+                use crate::hgvs::bare_transcript_introns as clause;
+                let lrg_record = clause::display_names_lrg_record(variant);
                 write!(
                     f,
-                    "{variant}: intronic offset on a bare {coordinate_system}. transcript \
-                     reference; a genomic reference sequence is required (e.g. {parent_example}) \
+                    "{variant}: {}; a genomic reference sequence is required (e.g. {}) \
                      (IntronicOnBareTranscript / W4007 / EINTRONIC)",
+                    clause::refusal_lead(coordinate_system, lrg_record),
+                    clause::parent_example(coordinate_system, lrg_record),
                 )
             }
             Self::IncompleteCdsStartReference {
@@ -4953,18 +5047,21 @@ impl<P: ReferenceProvider> Normalizer<P> {
                     // mutalyzer_map.rs keys off the variant *name*, not this
                     // string, so the clarifier does not affect conformance
                     // mapping.
+                    //
+                    // `detail: Some(_)` is reserved for this refusal: every
+                    // capability-failure `IntronicVariant` carries `None`, and
+                    // tests match on that to tell the two apart without
+                    // reading the message.
                     detail: Some({
-                        // Parent-reference example matching the input axis: a
-                        // coding `NM_` parent for c., a non-coding `NR_` for n.
-                        let parent_example = if coordinate_system == "n" {
-                            "NG_(NR_)/NC_(NR_)"
-                        } else {
-                            "NG_(NM_)/NC_(NM_)"
-                        };
+                        // Same lead and parent example as the W4007 warning's
+                        // Display (see there).
+                        use crate::hgvs::bare_transcript_introns as clause;
+                        let lrg_record = clause::display_names_lrg_record(variant);
                         format!(
-                            "intronic offset on a bare {coordinate_system}. transcript \
-                             reference; a genomic reference is required, e.g. {parent_example} — \
-                             IntronicOnBareTranscript / W4007 / EINTRONIC"
+                            "{}; a genomic reference is required, e.g. {} — \
+                             IntronicOnBareTranscript / W4007 / EINTRONIC",
+                            clause::refusal_lead(coordinate_system, lrg_record),
+                            clause::parent_example(coordinate_system, lrg_record),
                         )
                     }),
                 }),
@@ -5419,7 +5516,8 @@ impl<P: ReferenceProvider> Normalizer<P> {
         }
 
         // EINTRONIC (#486): an intronic offset on a bare transcript reference
-        // (NM_ c. / NR_ n., no NG_(…)/NC_(…) context) is a spec-invalid
+        // (no NG_(…)/NC_(…) context; scope in `bare_transcript_introns`, which
+        // exempts an LRG transcript, #2340) is a spec-invalid
         // description form. Detect it up front — before any per-axis
         // short-circuit, so substitutions are covered, and once per allele
         // member (normalize_allele recurses through normalize_core).
@@ -5452,12 +5550,24 @@ impl<P: ReferenceProvider> Normalizer<P> {
         // surfacing a capability IntronicVariant/ConversionError (#682). A
         // substitution never reaches the resolution pass, so this only changes the
         // resolve-failure path. Reject mode already short-circuited above; silent
-        // mode (no eintronic_warning) propagates the error unchanged.
+        // mode (no eintronic_warning) propagates the error unchanged, except for
+        // the LRG transcript degrade below, which applies in every mode.
+        //
+        // An LRG transcript intronic position (`LRG_<N>t<k>`) is not that form
+        // (`rulings[lrg-transcript-intronic-position]`, #2340), so it gets no
+        // W4007. What the recovery above also covered for it is a real limit:
+        // the intronic shuffle runs on genomic bases, and when the provider has
+        // no genomic placement for the transcript's intron there is nothing to
+        // run it on. `lrg_transcript_missing_placement` checks that at intronic
+        // dispatch; only an unavailable genomic fetch is recovered here.
         let (result, mut warnings) = match self.normalize_dispatch(variant, manufactured) {
             Ok(resolved) => resolved,
             Err(e) => match &eintronic_warning {
                 Some(w) => return Ok((variant.clone(), vec![w.clone()])),
-                None => return Err(e),
+                None => match lrg_transcript_unavailable_genome(variant, &e) {
+                    Some(w) => return Ok((variant.clone(), vec![w])),
+                    None => return Err(e),
+                },
             },
         };
 
@@ -7961,6 +8071,20 @@ impl<P: ReferenceProvider> Normalizer<P> {
             // gets the build-correct chromosome. If the accession-aware lookup
             // fails, fall back to the plain transcript we already fetched.
             let transcript = transcript_for_intronic().unwrap_or(transcript);
+            if variant.accession.is_lrg_transcript()
+                && variant.accession.genomic_context.is_none()
+                && self.provider.has_genomic_data()
+            {
+                let mapper = crate::convert::CoordinateMapper::new(&transcript);
+                let tx_start = mapper.cds_to_tx(start_pos)?;
+                let tx_end = mapper.cds_to_tx(end_pos)?;
+                let input = HV::Cds(variant.clone());
+                if let Some(warning) =
+                    lrg_transcript_missing_placement(&input, &transcript, [&tx_start, &tx_end])
+                {
+                    return Ok((input, vec![warning]));
+                }
+            }
             // Both intronic *in the same intron* → the dedicated intronic
             // shuffle (which assumes a single enclosing intron). Both intronic
             // in DIFFERENT introns (#670: a deletion spanning intron→exon→intron)
@@ -9059,6 +9183,17 @@ impl<P: ReferenceProvider> Normalizer<P> {
             // Switch to the accession-aware lookup so an NG/NC-parented input
             // gets the build-correct chromosome.
             let transcript = transcript_for_intronic().unwrap_or(transcript);
+            if variant.accession.is_lrg_transcript()
+                && variant.accession.genomic_context.is_none()
+                && self.provider.has_genomic_data()
+            {
+                let input = HV::Tx(variant.clone());
+                if let Some(warning) =
+                    lrg_transcript_missing_placement(&input, &transcript, [start_pos, end_pos])
+                {
+                    return Ok((input, vec![warning]));
+                }
+            }
             // Mirror of the `c.` dispatch (#670/#704): both intronic *in the
             // same intron* → the dedicated single-intron shuffle; one endpoint
             // on an exon/intron boundary, or a multi-intron span → genomic
@@ -19823,21 +19958,33 @@ mod eintronic_helper_tests {
     }
 
     #[test]
-    fn bare_lrg_coding_intronic_yields_warning() {
-        // #834: an LRG transcript (`LRG_<N>t<k>`) is a bare coding reference
-        // with no NG_/NC_ genomic context — same "no introns on a coding
-        // reference" property as NM_, so a bare intronic c. form is spec-invalid
-        // and must warn, exactly like its NM-addressed equivalent.
+    fn bare_lrg_transcript_coding_intronic_no_warning() {
+        // #2340: an LRG transcript (`LRG_<N>t<k>`) is defined on its own LRG
+        // genomic record, which is the genomic context `checklist.md:20` asks
+        // for. `refseq.md:49` lists `LRG_199t1:c.357+1G>A` as correct, so it
+        // must not warn. (#834 had put it in scope; see
+        // `rulings[lrg-transcript-intronic-position]`.)
         let v = parse_hgvs("LRG_741t1:c.7007+30del").unwrap();
-        let w = intronic_on_bare_transcript_warning(&v).expect("bare LRG intronic must warn");
-        assert_eq!(w.code(), "INTRONIC_ON_BARE_TRANSCRIPT");
+        assert!(intronic_on_bare_transcript_warning(&v).is_none());
     }
 
     #[test]
-    fn bare_lrg_coding_minus_offset_intronic_yields_warning() {
-        // Offset-sign-agnostic, matching the NM behavior.
+    fn bare_lrg_transcript_coding_minus_offset_intronic_no_warning() {
+        // Offset-sign-agnostic.
         let v = parse_hgvs("LRG_763t1:c.53-6del").unwrap();
-        assert!(intronic_on_bare_transcript_warning(&v).is_some());
+        assert!(intronic_on_bare_transcript_warning(&v).is_none());
+    }
+
+    #[test]
+    fn bare_lrg_record_coding_intronic_yields_warning() {
+        // The control for the two tests above: the LRG *genomic record* used
+        // with `c.` is still in scope, since `refseq.md:48` lists
+        // `LRG_199:c.357+1G>A` as not correct. The exemption is the
+        // transcript, not the LRG prefix.
+        let v = parse_hgvs("LRG_741:c.7007+30del").unwrap();
+        let w =
+            intronic_on_bare_transcript_warning(&v).expect("bare LRG record intronic must warn");
+        assert_eq!(w.code(), "INTRONIC_ON_BARE_TRANSCRIPT");
     }
 
     #[test]
@@ -19848,21 +19995,23 @@ mod eintronic_helper_tests {
     }
 
     #[test]
-    fn bare_lrg_noncoding_intronic_yields_warning() {
-        // #834: the `HV::Tx` (`n.`) arm was widened to treat an LRG transcript
-        // as a bare non-coding reference, exactly like `NR_`/`XR_`. An LRG
-        // `n.<pos>+<offset>` intronic form has no introns on its bare reference,
-        // so it must warn just like the `NR_` form above.
+    fn bare_lrg_transcript_noncoding_intronic_no_warning() {
+        // #2340: the `HV::Tx` (`n.`) arm scopes LRG exactly as the `c.` arm
+        // does, so an LRG transcript's `n.` intronic position does not warn.
         let v = parse_hgvs("LRG_741t1:n.100+10del").unwrap();
-        let w = intronic_on_bare_transcript_warning(&v).expect("bare LRG n. intronic must warn");
-        assert_eq!(w.code(), "INTRONIC_ON_BARE_TRANSCRIPT");
+        assert!(intronic_on_bare_transcript_warning(&v).is_none());
+        let v = parse_hgvs("LRG_741t1:n.100-6del").unwrap();
+        assert!(intronic_on_bare_transcript_warning(&v).is_none());
     }
 
     #[test]
-    fn bare_lrg_noncoding_minus_offset_intronic_yields_warning() {
-        // Offset-sign-agnostic on the `n.` axis too, matching the `NR_` behavior.
-        let v = parse_hgvs("LRG_741t1:n.100-6del").unwrap();
-        assert!(intronic_on_bare_transcript_warning(&v).is_some());
+    fn bare_lrg_record_noncoding_intronic_yields_warning() {
+        // The `n.` control: the LRG genomic record used with `n.` still warns,
+        // just like the `NR_` form above.
+        let v = parse_hgvs("LRG_741:n.100+10del").unwrap();
+        let w =
+            intronic_on_bare_transcript_warning(&v).expect("bare LRG record n. intronic must warn");
+        assert_eq!(w.code(), "INTRONIC_ON_BARE_TRANSCRIPT");
     }
 
     #[test]

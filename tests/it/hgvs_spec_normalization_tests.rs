@@ -1082,6 +1082,12 @@ const RULING_STATUSES: &[(&str, &str)] = &[
     // behaviour in both modes. Does not excuse the 371 bare-`NM_` intronic
     // descriptions ferro's own junction clamp EMITS.
     ("bare-transcript-intronic-position", "decided"),
+    // The LRG transcript half of the record above, carved out of it by #2340.
+    // `refseq.md:49` lists `LRG_199t1:c.357+1G>A` as correct and `:48` lists
+    // the LRG record `LRG_199:c.357+1G>A` as not correct. Decided: the LRG
+    // transcript is conformant on `c.` and `n.` and leaves W4007; the LRG
+    // record stays in it. Reverses #834's LRG scope, approved by the maintainer.
+    ("lrg-transcript-intronic-position", "decided"),
     // Whether `general.md:58`'s member-vs-member prohibition reaches the class of
     // alleles whose members claim intersecting territory, or only the `del`+`dup`
     // pair it names. Decided for `DNA/alleles.md:5` — the definition, not `:58`,

@@ -993,12 +993,12 @@ fn a_sam_style_chromosome_is_excluded_by_the_bare_accession_parse() {
 /// own chromosome is declined one conjunct earlier.
 ///
 /// **LRG is the exception, and it is an accident of two rules meeting.** The
-/// `checklist.md:20` predicate admits an LRG reference by *prefix*
-/// (`Accession::is_lrg`), which covers the bare genomic record `LRG_<N>` as well
-/// as the transcript `LRG_<N>t<M>` — while `is_valid_compound_outer` keys off
-/// `inferred_variant_type`, which reads a bare `LRG_<N>` as **genomic** and so
-/// admits it as an outer. So for `bare == LRG_5` both earlier conjuncts pass, and
-/// only `outer == bare` stands between ferro and `LRG_5(LRG_5):c.10+2del`.
+/// `checklist.md:20` predicate admits the bare LRG genomic record `LRG_<N>` used
+/// with `c.` (only the transcript `LRG_<N>t<M>` is exempt, #2340) — while
+/// `is_valid_compound_outer` keys off `inferred_variant_type`, which reads a
+/// bare `LRG_<N>` as **genomic** and so admits it as an outer. So for
+/// `bare == LRG_5` both earlier conjuncts pass, and only `outer == bare` stands
+/// between ferro and `LRG_5(LRG_5):c.10+2del`.
 ///
 /// That string is not caught downstream either: `parse_hgvs` reads it back
 /// happily (asserted below), so `FERRO_ASSERT_REPARSE` would never see it. A

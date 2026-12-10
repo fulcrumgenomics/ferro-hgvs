@@ -587,6 +587,7 @@ mod issue_1832_reanchor_empty_alternate;
 mod issue_2000_nextest_stall_phase;
 mod issue_2034_mosaic_chimeric_reference_first;
 mod issue_2325_utr3_intron_anchor;
+mod issue_2340_lrg_transcript_introns;
 mod report_failure_degrades;
 mod report_failure_provenance;
 mod reported_confluence_pairs;

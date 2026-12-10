@@ -815,7 +815,18 @@ const PASSING_CENSUS: &[(Status, usize)] = &[
     // in DIVERGENCE_BUDGET's `InvariantViolationMust` — all five
     // `project-*/c.5439_5440ins6` axes become `projection-error-pinned` once the
     // size-number form is refused. Verified by row-id diff, not by the counts.
-    (Status::ModeDivergencePinned, 288),
+    //
+    // #2340: 288 -> 264, and the enumeration total 2340 -> 2316 with it.
+    // `rulings[lrg-transcript-intronic-position]` takes `LRG_<N>t<k>` out of
+    // `checklist.md:20`, so the 8 spec-harvested LRG-transcript intronic inputs
+    // among the 56 above (`LRG_199t1:c.357+1G>A`, `LRG_199t1:c.94-2A>G`,
+    // `LRG_199t61:c.(6278_6291-1)_(7542+49_7575)dup` and the like) once again
+    // have three modes that agree, and the generator emits a mode row set only
+    // when the modes disagree. 8 inputs x 3 modes = 24 rows LEAVE; none moves
+    // to another status, nothing enters, and the `LRG_199:c.357+1G>A` record
+    // rows stay. Verified by a row-id diff of the enumeration regenerated with
+    // and without the predicate change: 24 gone, 0 new, 0 moved.
+    (Status::ModeDivergencePinned, 264),
 ];
 
 /// Does a projected string match the form the spec states? Mirrors

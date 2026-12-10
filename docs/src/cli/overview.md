@@ -48,9 +48,9 @@ The description keeps the bare transcript reference
 UCSC name, for example), when the record's contig is not the transcript's sequence, and when the
 transcript ID has no version (an unversioned ID inside the parentheses would read back as a gene
 symbol). LRG transcripts also stay bare (`LRG_199t1:c.357+1G>A`), since an LRG is its own genomic
-reference. The library's strict parse configuration (`ErrorConfig::strict()`) refuses these bare
-forms as W4007, including the LRG one for now, and lenient parsing accepts them; `ferro parse` does
-not apply W4007. `extract-hgvs --search` matches a wrapped value when the value as written or the
+reference. The library's strict parse configuration (`ErrorConfig::strict()`) accepts these LRG
+transcript forms. Bare RefSeq forms in W4007's scope remain refused in strict mode and accepted in
+lenient mode; `ferro parse` does not apply W4007. `extract-hgvs --search` matches a wrapped value when the value as written or the
 value without the wrapper (`NM_000088.3:c.51+1A>G`) starts with the prefix, so `NM_000088.3:` selects
 the transcript's exonic and intronic rows alike.
 

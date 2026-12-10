@@ -59,8 +59,6 @@ use super::spec_corpus::{
 };
 use crate::equivalence::spdi_key;
 use crate::error_handling::ErrorMode;
-use crate::hgvs::interval::{Interval, UncertainBoundary};
-use crate::hgvs::location::{CdsPos, TxPos};
 use crate::reference::MockProvider;
 use crate::{parse_hgvs, HgvsVariant, NormalizeConfig, Normalizer, ShuffleDirection};
 
@@ -268,8 +266,9 @@ pub struct Census {
     pub unparseable_outputs: usize,
     /// Outputs whose members claim overlapping territory. Rank-1 invalid.
     pub outputs_denoting_no_sequence: usize,
-    /// Outputs naming an intronic offset on a bare transcript accession
-    /// (`checklist.md:20`). Rank-1 invalid.
+    /// Outputs naming an intronic offset on a bare transcript accession in
+    /// `checklist.md:20`'s scope (`bare_transcript_introns`; an LRG transcript
+    /// `LRG_<N>t<k>` is exempt, #2340). Rank-1 invalid.
     pub outputs_leaving_the_transcript: usize,
     /// Outputs naming an intronic offset under the genomic wrapper the clause asks
     /// for. Conformant — not a defect counter.
@@ -509,38 +508,20 @@ pub fn coding_axis_merge_observed(row: &Row, output: &HgvsVariant) -> bool {
     members_of(output).len() < row.members
 }
 
-/// Whether either endpoint of `interval` names an intronic offset.
-fn interval_is_intronic<T>(
-    interval: &Interval<T>,
-    is_intronic: impl Fn(&T) -> bool + Copy,
-) -> bool {
-    let boundary = |b: &UncertainBoundary<T>| match b {
-        UncertainBoundary::Single(mu) => mu.inner().is_some_and(is_intronic),
-        UncertainBoundary::Range { start, end } => {
-            start.inner().is_some_and(is_intronic) || end.inner().is_some_and(is_intronic)
-        }
-    };
-    boundary(&interval.start) || boundary(&interval.end)
-}
-
 /// Whether `output` names an intronic position under a bare transcript accession —
-/// the form `checklist.md:20` refuses. Read from the AST rather than from
-/// `src/normalize/`, so the census judges ferro from outside.
+/// the form `checklist.md:20` refuses.
+///
+/// Asks the clause's one reading,
+/// [`crate::hgvs::bare_transcript_introns::bare_transcript_intron`], rather than
+/// restating it. The census used to carry its own copy (any `c.`/`n.` intronic
+/// member with no `genomic_context`), and that copy fell out of step the moment
+/// the clause's scope moved: `rulings[lrg-transcript-intronic-position]` (#2340)
+/// exempts the LRG transcript `LRG_<N>t<k>`, which ferro now emits bare on
+/// purpose. The predicate lives in `src/hgvs/`, beside the parser, not in
+/// `src/normalize/`, so the census still judges the normalizer's output from
+/// outside the normalizer.
 fn names_bare_transcript_intronic(output: &HgvsVariant) -> bool {
-    members_of(output).iter().any(|member| {
-        let (accession, intronic) = match member {
-            HgvsVariant::Cds(v) => (
-                &v.accession,
-                interval_is_intronic(&v.loc_edit.location, CdsPos::is_intronic),
-            ),
-            HgvsVariant::Tx(v) => (
-                &v.accession,
-                interval_is_intronic(&v.loc_edit.location, TxPos::is_intronic),
-            ),
-            _ => return false,
-        };
-        intronic && accession.genomic_context.is_none()
-    })
+    crate::hgvs::bare_transcript_introns::bare_transcript_intron(output).is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -1614,5 +1595,33 @@ mod error_mode_serde {
                 "unknown error mode `{other}`"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_bare_transcript_intronic;
+    use crate::parse_hgvs;
+
+    fn names(output: &str) -> bool {
+        names_bare_transcript_intronic(&parse_hgvs(output).expect("output parses"))
+    }
+
+    #[test]
+    fn an_lrg_transcript_intronic_output_is_not_counted_as_leaving_the_transcript() {
+        // `rulings[lrg-transcript-intronic-position]` (#2340): ferro emits an
+        // offset it manufactures on an LRG transcript bare, and that form is
+        // conformant (`refseq.md:49`), so the census must not count it as the
+        // refused form.
+        assert!(!names("LRG_5t1:c.10+2del"));
+        assert!(!names("LRG_5t1:n.20+2del"));
+        // The LRG genomic record used with `c.`/`n.` stays the refused form
+        // (`refseq.md:48`), as does a bare RefSeq transcript, in an allele too.
+        assert!(names("LRG_5:c.10+2del"));
+        assert!(names("LRG_5:n.20+2del"));
+        assert!(names("NM_TEST.1:c.10+2del"));
+        assert!(names("NM_TEST.1:c.[10+2del;12C>A]"));
+        // The wrapped form is the conformant one.
+        assert!(!names("NC_SYNTH.1(NM_TEST.1):c.10+2del"));
     }
 }

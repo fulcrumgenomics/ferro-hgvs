@@ -751,8 +751,7 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// contains introns. LRG is the exception: an `LRG_…t…` transcript is
     /// annotated on its own LRG genomic sequence, and the spec lists
     /// `LRG_199t1:c.357+1G>A` as correct (`background/refseq.md:49`). W4007
-    /// still refuses that bare LRG form under strict parsing; #2340 tracks
-    /// exempting it.
+    /// exempts these LRG transcript forms under strict parsing (#2340).
     ///
     /// The genomic reference is the transcript's placement, the sequence the
     /// offsets were computed on (see [`Self::genomic_reference`]). The bare
@@ -4103,15 +4102,12 @@ mod tests {
 
     #[test]
     fn test_lrg_transcript_keeps_its_own_genomic_reference() {
-        use crate::error_handling::{ErrorConfig, ErrorType};
+        use crate::error_handling::ErrorConfig;
         use crate::hgvs::parser::parse_hgvs_with_config;
 
         // An LRG transcript is annotated on its own LRG genomic sequence:
         // `background/refseq.md:49` lists `LRG_199t1:c.357+1G>A` as correct.
-        // W4007 still refuses a bare intronic LRG position under strict
-        // parsing; #2340 tracks exempting LRG from it. Until then this pins
-        // the disagreement on purpose, on both axes, so the follow-up flips it
-        // here rather than finding it by accident.
+        // Strict and lenient parsing both accept this form without W4007.
         let mut tx = create_test_transcript();
         tx.id = "LRG_1t1".to_string();
         let mut nc = create_noncoding_test_transcript();
@@ -4120,24 +4116,16 @@ mod tests {
         {
             let emitted = convert_one(transcript, 1500, "A", "G").hgvs_string();
             assert_eq!(emitted, expected);
-            let reparsed = parse_hgvs_with_config(&emitted, ErrorConfig::lenient())
-                .unwrap_or_else(|e| panic!("{emitted}: {e}"));
-            assert_eq!(reparsed.result.to_string(), emitted);
-            assert!(
-                reparsed
-                    .warnings
-                    .iter()
-                    .any(|w| w.error_type == ErrorType::IntronicOnBareTranscript),
-                "{emitted}: {:?}",
-                reparsed.warnings
-            );
-            let refused = parse_hgvs_with_config(&emitted, ErrorConfig::strict())
-                .expect_err("strict now accepts it; update this test for #2340");
-            let w4007 = format!("[{}]", ErrorType::IntronicOnBareTranscript.code());
-            assert!(
-                matches!(&refused, FerroError::Parse { msg, .. } if msg.contains(&w4007)),
-                "{emitted}: {refused}"
-            );
+            for config in [ErrorConfig::lenient(), ErrorConfig::strict()] {
+                let reparsed = parse_hgvs_with_config(&emitted, config)
+                    .unwrap_or_else(|e| panic!("{emitted}: {e}"));
+                assert_eq!(reparsed.result.to_string(), emitted);
+                assert!(
+                    reparsed.warnings.is_empty(),
+                    "{emitted}: {:?}",
+                    reparsed.warnings
+                );
+            }
         }
     }
 
