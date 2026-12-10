@@ -29,8 +29,11 @@ const MAGIC: &[u8; 8] = b"FERROSEQ";
 /// fingerprint and hardened `open` to fail closed on a malformed directory. v3
 /// binds the fingerprint to a bounded sample of each source file's *contents*
 /// (see [`crate::reference::multi_fasta`]), so a same-size, same-mtime edit is
-/// detected; a v1/v2 sidecar is rejected and rebuilt.
-const FORMAT_VERSION: u32 = 3;
+/// detected; a v1/v2 sidecar is rejected and rebuilt. v4 replaces that sample
+/// with a SHA-256 of each source file's full contents
+/// ([`crate::reference::source_digest`]), so a store is never accepted for a
+/// different reference that matches it outside the sampled windows.
+const FORMAT_VERSION: u32 = 4;
 
 /// 2-bit code for a base, `A=0 C=1 G=2 T=3` (bwa's mapping). Anything else maps
 /// to `0` as a placeholder and is recorded as a hole (see [`RecordSpan::holes`]).
@@ -75,14 +78,12 @@ const PACKED_TO_BASES: [[u8; 4]; 256] = {
 ///
 /// This detects a record being added, removed, renamed, or changed in length —
 /// but **not** a same-length change to a record's bases (a corrected base, a
-/// soft-mask flip). Hashing the whole FASTA at open time would pay back the exact
-/// decode this store exists to avoid, so the provider
-/// (`MultiFastaProvider::sequence_fingerprint`) instead folds each source file's
-/// size, mtime, and a *bounded sample* of its bytes into the stamp it writes and
-/// checks (`file_content_identity` in [`crate::reference::multi_fasta`]) — an
-/// in-place rewrite that touches a sampled region is caught even when the size and
-/// mtime are preserved. A stale fingerprint at open time is a fall-back to the
-/// text path, never a wrong answer.
+/// soft-mask flip). The provider (`MultiFastaProvider::sequence_fingerprint_with`)
+/// therefore also folds a SHA-256 of each source file's full contents into the
+/// stamp it writes and checks ([`crate::reference::source_digest`]), cached by
+/// the file's physical state so an unchanged reference is not rehashed on every
+/// start. A stale fingerprint at open time is a fall-back to the text path, never
+/// a wrong answer.
 pub(crate) fn fingerprint(records: &[(&str, u64)]) -> u64 {
     let mut acc: u64 = 0;
     for (name, length) in records {
@@ -108,7 +109,8 @@ fn record_hash(name: &str, length: u64) -> u64 {
 }
 
 /// Fold one more `u64` into a fingerprint commutatively, for the provider to mix
-/// in per-source-file freshness stamps (size, mtime) on top of the record set.
+/// in per-source-file contributions (each binding a file's role to the SHA-256
+/// of its contents) on top of the record set.
 pub(crate) fn fingerprint_mix(acc: u64, value: u64) -> u64 {
     acc.wrapping_add(value.wrapping_mul(0x100000001b3))
 }
@@ -513,6 +515,12 @@ impl MappedSequence {
                 let pos = c.u64()?;
                 let len = c.u64()?;
                 let byte = c.u8()?;
+                if crate::sequence::complement_base(byte).is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("sequence store record '{name}' has unsupported nucleotide byte {byte:#04x}"),
+                    ));
+                }
                 let hole_end = pos
                     .checked_add(len)
                     .ok_or_else(|| malformed("sequence store hole span overflows"))?;
@@ -773,6 +781,41 @@ mod tests {
         }
         b.resize(b.len() + packed_len as usize, 0);
         std::fs::write(path, &b).unwrap();
+    }
+
+    #[test]
+    fn open_rejects_unsupported_nucleotide_holes() {
+        let dir = tempdir().unwrap();
+        let fingerprint = 0x5151_5151_5151_5151;
+        let path = dir.path().join("invalid-nucleotide.pac");
+        let mut failures = Vec::new();
+        for byte in [0, 1, b'X', b'Z', b'-', b'.', b'1', b' ', b'\t', 0x7f, 0xff] {
+            write_raw_records(
+                &path,
+                fingerprint,
+                1,
+                &[("NC_000001.11", 0, 4, &[(1, 1, byte)])],
+            );
+            match MappedSequence::open(&path, fingerprint) {
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::InvalidData);
+                    assert!(error.to_string().contains("nucleotide"), "{error}");
+                }
+                Ok(_) => failures.push(format!("accepted hole byte {byte:#04x}")),
+            }
+        }
+        assert!(failures.is_empty(), "invalid store bytes: {failures:?}");
+    }
+
+    #[test]
+    fn open_accepts_supported_nucleotide_holes_in_both_cases() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("supported-nucleotides.pac");
+        let sequence = b"ACGTURYSWKMBDHVNacgturyswkmbdhvn";
+        let packed = PackedSequence::from_records(&[sequence]);
+        packed.write(&path, 42).unwrap();
+        let mapped = MappedSequence::open(&path, 42).unwrap().unwrap();
+        assert_eq!(mapped.range(0, 0, sequence.len() as u64), sequence);
     }
 
     /// The writer lays record spans base-contiguously from base 0. A directory
