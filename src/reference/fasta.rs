@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::FerroError;
+use crate::reference::fasta_validation::{
+    error_context, read_error, validate_record, FastaRecordLayout, RecordValidationCache,
+};
 use crate::reference::provider::ReferenceProvider;
 use crate::reference::transcript::Transcript;
 
@@ -32,6 +35,9 @@ struct FastaIndexEntry {
 ///
 /// Provides efficient random access to sequences in a FASTA file
 /// using an index (either .fai file or built on the fly).
+///
+/// Exact reads validate complete records lazily and memoize integrity outcomes.
+/// Backing FASTA/index files must remain unchanged for the provider's lifetime.
 pub struct FastaProvider {
     /// Path to the FASTA file
     path: PathBuf,
@@ -41,6 +47,8 @@ pub struct FastaProvider {
     aliases: HashMap<String, String>,
     /// Transcript data (if loaded)
     transcripts: HashMap<String, Arc<Transcript>>,
+    /// Exact-read validation assumes the backing reference remains unchanged.
+    exact_validation: RecordValidationCache,
 }
 
 impl FastaProvider {
@@ -90,6 +98,7 @@ impl FastaProvider {
             index,
             aliases: build_default_aliases(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         })
     }
 
@@ -240,6 +249,71 @@ impl FastaProvider {
 }
 
 impl ReferenceProvider for FastaProvider {
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        let entry =
+            self.index
+                .get(accession)
+                .ok_or_else(|| FerroError::GenomicReferenceNotAvailable {
+                    contig: accession.to_string(),
+                    start,
+                    end,
+                })?;
+        let contextual = |error| error_context(error, accession, &self.path);
+        let io_error = |error: std::io::Error| {
+            contextual(FerroError::Io {
+                msg: error.to_string(),
+            })
+        };
+        self.exact_validation
+            .validate(accession, || {
+                let file = File::open(&self.path).map_err(read_error)?;
+                validate_record(
+                    &mut BufReader::new(file),
+                    accession,
+                    entry.length,
+                    entry.offset,
+                    entry.line_bases,
+                    entry.line_bytes,
+                )
+            })
+            .map_err(contextual)?;
+        crate::reference::provider::validate_exact_genomic_range(
+            accession,
+            start,
+            end,
+            entry.length,
+        )?;
+        if start == end {
+            return Ok(String::new());
+        }
+        let file_length = std::fs::metadata(&self.path).map_err(io_error)?.len();
+        let (file_offset, bytes_to_read) = crate::reference::provider::exact_fasta_byte_span(
+            start,
+            end,
+            entry.offset,
+            entry.line_bases,
+            entry.line_bytes,
+            file_length,
+        )
+        .map_err(contextual)?;
+        let mut file = File::open(&self.path).map_err(io_error)?;
+        file.seek(SeekFrom::Start(file_offset)).map_err(io_error)?;
+        let mut buffer = vec![0; bytes_to_read];
+        file.read_exact(&mut buffer).map_err(io_error)?;
+        let sequence = buffer
+            .into_iter()
+            .filter(|&base| base != b'\n' && base != b'\r')
+            .map(|base| char::from(base.to_ascii_uppercase()))
+            .collect();
+        crate::reference::provider::check_exact_genomic_read(sequence, end - start)
+            .map_err(contextual)
+    }
+
     fn get_transcript(&self, id: &str) -> Result<Arc<Transcript>, FerroError> {
         self.transcripts
             .get(id)
@@ -307,9 +381,17 @@ fn load_fai_index<P: AsRef<Path>>(path: P) -> Result<HashMap<String, FastaIndexE
             msg: format!("Failed to read FAI line: {}", e),
         })?;
 
+        if line.trim().is_empty() {
+            continue;
+        }
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 5 {
-            continue;
+            return Err(FerroError::Io {
+                msg: format!(
+                    "Invalid FAI row for sequence '{}' in {}: expected at least 5 tab-separated fields, found {}",
+                    fields[0], path.as_ref().display(), fields.len()
+                ),
+            });
         }
 
         // Parse index values with proper error handling instead of silent defaults
@@ -339,8 +421,8 @@ fn load_fai_index<P: AsRef<Path>>(path: P) -> Result<HashMap<String, FastaIndexE
             ),
         })?;
 
-        // Validate that critical fields are non-zero to prevent divide-by-zero
-        if line_bases == 0 || line_bytes == 0 {
+        // Empty records have no sequence lines and need no nonzero line width.
+        if length > 0 && (line_bases == 0 || line_bytes == 0) {
             return Err(FerroError::Io {
                 msg: format!(
                     "Invalid FAI entry for '{}': line_bases={}, line_bytes={} (must be > 0)",
@@ -375,14 +457,19 @@ fn build_fasta_index<P: AsRef<Path>>(
     let mut index = HashMap::new();
     let mut current_entry: Option<FastaIndexEntry> = None;
     let mut byte_position = 0u64;
-    let mut first_seq_line = true;
+    let mut layout = FastaRecordLayout::default();
 
     let mut line = String::new();
     loop {
-        let line_start = byte_position;
         line.clear();
-        let bytes_read = reader.read_line(&mut line).map_err(|e| FerroError::Io {
-            msg: format!("Failed to read line: {}", e),
+        let bytes_read = reader.read_line(&mut line).map_err(|error| {
+            error_context(
+                read_error(error).into(),
+                current_entry
+                    .as_ref()
+                    .map_or("<header>", |entry| entry.name.as_str()),
+                path.as_ref(),
+            )
         })?;
 
         if bytes_read == 0 {
@@ -406,17 +493,13 @@ fn build_fasta_index<P: AsRef<Path>>(
                 line_bases: 0,
                 line_bytes: 0,
             });
-            first_seq_line = true;
+            layout = FastaRecordLayout::default();
         } else if let Some(ref mut entry) = current_entry {
-            let seq_len = line.trim_end().len() as u64;
-            entry.length += seq_len;
-
-            if first_seq_line && seq_len > 0 {
-                entry.offset = line_start;
-                entry.line_bases = seq_len;
-                entry.line_bytes = bytes_read as u64;
-                first_seq_line = false;
-            }
+            layout
+                .push_line(line.as_bytes())
+                .map_err(|error| error_context(error.into(), &entry.name, path.as_ref()))?;
+            entry.length = layout.length;
+            (entry.line_bases, entry.line_bytes) = layout.geometry();
         }
     }
 
@@ -599,6 +682,17 @@ impl CachedFastaProvider {
 }
 
 impl ReferenceProvider for CachedFastaProvider {
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        // The generic cache may contain alias-resolved entries; never reuse it
+        // for an exact read, even when the string key is identical.
+        self.inner.get_genomic_sequence_exact(accession, start, end)
+    }
+
     fn get_transcript(&self, id: &str) -> Result<Arc<Transcript>, FerroError> {
         self.inner.get_transcript(id)
     }
@@ -646,6 +740,9 @@ impl ReferenceProvider for CachedFastaProvider {
 /// The OS handles caching and paging, which is typically more efficient
 /// than manual buffering for large files with many random accesses.
 ///
+/// Exact reads validate complete records lazily and memoize integrity outcomes.
+/// Backing FASTA/index files must remain unchanged for the provider's lifetime.
+///
 /// # Example
 ///
 /// ```ignore
@@ -663,6 +760,8 @@ impl ReferenceProvider for CachedFastaProvider {
 /// ```
 #[cfg(feature = "mmap")]
 pub struct MmapFastaProvider {
+    /// Backing path retained for provider diagnostics, not for reopening the map.
+    path: PathBuf,
     /// Memory-mapped file
     mmap: memmap2::Mmap,
     /// Index of sequences
@@ -671,6 +770,8 @@ pub struct MmapFastaProvider {
     aliases: HashMap<String, String>,
     /// Transcript data (if loaded)
     transcripts: HashMap<String, Arc<Transcript>>,
+    /// Exact-read validation assumes the backing reference remains unchanged.
+    exact_validation: RecordValidationCache,
 }
 
 #[cfg(feature = "mmap")]
@@ -695,132 +796,67 @@ impl MmapFastaProvider {
             Self::load_fai_index(&fai_path)?
         } else {
             // Build index by scanning the memory-mapped file
-            Self::build_index_from_mmap(&mmap)?
+            Self::build_index_from_mmap(&mmap, path)?
         };
 
         Ok(Self {
+            path: path.to_path_buf(),
             mmap,
             index,
             aliases: build_default_aliases(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         })
     }
 
-    /// Load index from .fai file
+    /// Use the same fail-closed index parser as the file-backed provider.
     fn load_fai_index(path: &Path) -> Result<HashMap<String, FastaIndexEntry>, FerroError> {
-        let file = File::open(path).map_err(|e| FerroError::Io {
-            msg: format!("Failed to open FAI index: {}", e),
-        })?;
-        let reader = BufReader::new(file);
-        let mut index = HashMap::new();
-
-        for line in reader.lines() {
-            let line = line.map_err(|e| FerroError::Io {
-                msg: format!("Failed to read FAI line: {}", e),
-            })?;
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() >= 5 {
-                let name = parts[0].to_string();
-                let length: u64 = parts[1].parse().map_err(|_| FerroError::Io {
-                    msg: "Invalid length in FAI index".to_string(),
-                })?;
-                let offset: u64 = parts[2].parse().map_err(|_| FerroError::Io {
-                    msg: "Invalid offset in FAI index".to_string(),
-                })?;
-                let line_bases: u64 = parts[3].parse().map_err(|_| FerroError::Io {
-                    msg: "Invalid line_bases in FAI index".to_string(),
-                })?;
-                let line_bytes: u64 = parts[4].parse().map_err(|_| FerroError::Io {
-                    msg: "Invalid line_bytes in FAI index".to_string(),
-                })?;
-
-                index.insert(
-                    name.clone(),
-                    FastaIndexEntry {
-                        name,
-                        length,
-                        offset,
-                        line_bases,
-                        line_bytes,
-                    },
-                );
-            }
-        }
-
-        Ok(index)
+        load_fai_index(path)
     }
 
     /// Build index by scanning memory-mapped FASTA data
     fn build_index_from_mmap(
         mmap: &memmap2::Mmap,
+        path: &Path,
     ) -> Result<HashMap<String, FastaIndexEntry>, FerroError> {
         let mut index = HashMap::new();
-        let data = &mmap[..];
-        let mut i = 0;
-
-        while i < data.len() {
-            // Find sequence header
-            if data[i] == b'>' {
-                let header_start = i + 1;
-                // Find end of header line
-                while i < data.len() && data[i] != b'\n' {
-                    i += 1;
+        let mut current_entry: Option<FastaIndexEntry> = None;
+        let mut layout = FastaRecordLayout::default();
+        let mut byte_position = 0u64;
+        for line in mmap[..].split_inclusive(|&b| b == b'\n') {
+            byte_position += line.len() as u64;
+            if let Some(header) = line.strip_prefix(b">") {
+                if let Some(entry) = current_entry.take() {
+                    index.insert(entry.name.clone(), entry);
                 }
-                let header_end = i;
-                let header =
-                    std::str::from_utf8(&data[header_start..header_end]).map_err(|_| {
+                let header = std::str::from_utf8(header).map_err(|_| {
+                    error_context(
                         FerroError::Io {
                             msg: "Invalid UTF-8 in FASTA header".to_string(),
-                        }
-                    })?;
-                let name = header.split_whitespace().next().unwrap_or("").to_string();
-
-                // Move past newline
-                i += 1;
-                let offset = i as u64;
-
-                // Calculate line parameters from first line
-                let first_line_start = i;
-                while i < data.len() && data[i] != b'\n' && data[i] != b'>' {
-                    i += 1;
-                }
-                let line_bases = (i - first_line_start) as u64;
-                let line_bytes = if i < data.len() && data[i] == b'\n' {
-                    line_bases + 1
-                } else {
-                    line_bases
-                };
-
-                // Count total sequence length
-                let seq_start = first_line_start;
-                while i < data.len() && data[i] != b'>' {
-                    i += 1;
-                }
-                let seq_end = i;
-
-                // Calculate actual sequence length (excluding newlines)
-                let mut length = 0u64;
-                for &byte in &data[seq_start..seq_end] {
-                    if byte != b'\n' && byte != b'\r' {
-                        length += 1;
-                    }
-                }
-
-                index.insert(
-                    name.clone(),
-                    FastaIndexEntry {
-                        name,
-                        length,
-                        offset,
-                        line_bases,
-                        line_bytes,
-                    },
-                );
-            } else {
-                i += 1;
+                        },
+                        "<header>",
+                        path,
+                    )
+                })?;
+                current_entry = Some(FastaIndexEntry {
+                    name: header.split_whitespace().next().unwrap_or("").to_string(),
+                    length: 0,
+                    offset: byte_position,
+                    line_bases: 0,
+                    line_bytes: 0,
+                });
+                layout = FastaRecordLayout::default();
+            } else if let Some(ref mut entry) = current_entry {
+                layout
+                    .push_line(line)
+                    .map_err(|error| error_context(error.into(), &entry.name, path))?;
+                entry.length = layout.length;
+                (entry.line_bases, entry.line_bytes) = layout.geometry();
             }
         }
-
+        if let Some(entry) = current_entry {
+            index.insert(entry.name.clone(), entry);
+        }
         Ok(index)
     }
 
@@ -847,6 +883,11 @@ impl MmapFastaProvider {
             });
         }
 
+        if entry.line_bases == 0 {
+            return Err(FerroError::Io {
+                msg: "FASTA index has zero bases per line for a nonempty record".to_string(),
+            });
+        }
         let length = end - start;
         let mut result = String::with_capacity(length as usize);
 
@@ -909,6 +950,58 @@ impl MmapFastaProvider {
 
 #[cfg(feature = "mmap")]
 impl ReferenceProvider for MmapFastaProvider {
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        let entry =
+            self.index
+                .get(accession)
+                .ok_or_else(|| FerroError::GenomicReferenceNotAvailable {
+                    contig: accession.to_string(),
+                    start,
+                    end,
+                })?;
+        let contextual = |error| error_context(error, accession, &self.path);
+        self.exact_validation
+            .validate(accession, || {
+                validate_record(
+                    &mut std::io::Cursor::new(&self.mmap[..]),
+                    accession,
+                    entry.length,
+                    entry.offset,
+                    entry.line_bases,
+                    entry.line_bytes,
+                )
+            })
+            .map_err(contextual)?;
+        crate::reference::provider::validate_exact_genomic_range(
+            accession,
+            start,
+            end,
+            entry.length,
+        )?;
+        if start == end {
+            return Ok(String::new());
+        }
+        crate::reference::provider::validate_exact_fasta_layout(
+            start,
+            end,
+            entry.offset,
+            entry.line_bases,
+            entry.line_bytes,
+            self.mmap.len() as u64,
+        )
+        .map_err(contextual)?;
+        let sequence = self
+            .get_sequence_from_mmap(entry, start, end)
+            .map_err(contextual)?;
+        crate::reference::provider::check_exact_genomic_read(sequence, end - start)
+            .map_err(contextual)
+    }
+
     fn get_transcript(&self, id: &str) -> Result<Arc<Transcript>, FerroError> {
         // Handle versioned and unversioned lookups
         if let Some(tx) = self.transcripts.get(id) {
@@ -987,6 +1080,7 @@ mod tests {
             },
             aliases: build_default_aliases(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         // Direct match
@@ -1017,6 +1111,7 @@ mod tests {
             index: HashMap::new(),
             aliases: HashMap::new(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         provider.add_alias("1", "chr1");
@@ -1043,6 +1138,7 @@ mod tests {
             },
             aliases: build_default_aliases(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         assert!(provider.has_sequence("chr1"));
@@ -1070,6 +1166,7 @@ mod tests {
             },
             aliases: build_default_aliases(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         assert_eq!(provider.sequence_length("chr1"), Some(248956422));
@@ -1107,6 +1204,7 @@ mod tests {
             },
             aliases: HashMap::new(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         let names: Vec<_> = provider.sequence_names().collect();
@@ -1123,6 +1221,7 @@ mod tests {
             index: HashMap::new(),
             aliases: HashMap::new(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         let transcript = Transcript {
@@ -1160,6 +1259,7 @@ mod tests {
             index: HashMap::new(),
             aliases: HashMap::new(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         let transcript = Transcript {
@@ -1203,6 +1303,7 @@ mod tests {
             index: HashMap::new(),
             aliases: HashMap::new(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         let transcript = Transcript {
@@ -1246,6 +1347,7 @@ mod tests {
             index: HashMap::new(),
             aliases: HashMap::new(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
         let transcript = Transcript {
             cds_start_incomplete: false,
@@ -1299,6 +1401,7 @@ mod tests {
             },
             aliases: build_default_aliases(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         // Request with chr prefix, index without
@@ -1314,6 +1417,7 @@ mod tests {
             index: HashMap::new(),
             aliases: HashMap::new(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         // No match should return original
@@ -1340,6 +1444,7 @@ mod tests {
             },
             aliases: build_default_aliases(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         // RefSeq accession should resolve to chr1
@@ -1451,15 +1556,16 @@ mod tests {
 
         let mut fai_file = NamedTempFile::new().unwrap();
         writeln!(fai_file, "chr1\t248956422\t6\t50\t51").unwrap();
-        writeln!(fai_file, "invalid_line_too_few_fields").unwrap(); // Should be skipped
+        writeln!(fai_file, "invalid_line_too_few_fields").unwrap();
         writeln!(fai_file, "chr2\t100\t200\t50\t51").unwrap();
         fai_file.flush().unwrap();
 
-        let index = load_fai_index(fai_file.path()).unwrap();
-
-        assert!(index.contains_key("chr1"));
-        assert!(index.contains_key("chr2"));
-        assert_eq!(index.len(), 2); // Invalid line skipped
+        let error = load_fai_index(fai_file.path()).unwrap_err();
+        let FerroError::Io { msg } = error else {
+            panic!("a malformed named row must be a hard index error: {error:?}");
+        };
+        assert!(msg.contains("invalid_line_too_few_fields"));
+        assert!(msg.contains(fai_file.path().to_string_lossy().as_ref()));
     }
 
     #[test]
@@ -1631,6 +1737,7 @@ mod tests {
             },
             aliases: build_default_aliases(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         assert_eq!(provider.get_sequence_length("chrM").unwrap(), 16569);
@@ -1648,6 +1755,7 @@ mod tests {
             index: HashMap::new(),
             aliases: HashMap::new(),
             transcripts: HashMap::new(),
+            exact_validation: RecordValidationCache::default(),
         };
 
         let err = provider.get_sequence_length("chrZ").unwrap_err();

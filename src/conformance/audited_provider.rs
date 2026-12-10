@@ -223,6 +223,19 @@ impl<P: ReferenceProvider> ReferenceProvider for AuditedProvider<P> {
         )
     }
 
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        let outcome = self.inner.get_genomic_sequence_exact(accession, start, end);
+        self.record(
+            || format!("get_genomic_sequence_exact({accession}, {start}, {end})"),
+            outcome,
+        )
+    }
+
     // -- delegated verbatim ---------------------------------------------------
 
     fn genomic_placement(&self, parent: &Accession) -> Option<GenomicPlacement> {
@@ -292,6 +305,28 @@ mod tests {
     use super::*;
     use crate::reference::mock::MockProvider;
     use crate::reference::transcript::{Exon, GenomeBuild, ManeStatus, Strand};
+
+    #[test]
+    fn exact_genomic_reads_are_forwarded_and_audited() {
+        let mut inner = MockProvider::new();
+        inner.add_genomic_sequence("NC_000001.10", "CCGA");
+        let provider = AuditedProvider::new(inner);
+        assert_eq!(
+            provider
+                .get_genomic_sequence_exact("NC_000001.10", 1, 3)
+                .unwrap(),
+            "CG"
+        );
+        assert!(matches!(
+            provider.get_genomic_sequence_exact("NC_000001.11", 0, 1),
+            Err(FerroError::GenomicReferenceNotAvailable { .. })
+        ));
+        assert_eq!(provider.successful_reads(), 1);
+        assert_eq!(provider.failures().len(), 1);
+        assert!(
+            provider.failures()[0].starts_with("get_genomic_sequence_exact(NC_000001.11, 0, 1):")
+        );
+    }
 
     fn provider() -> AuditedProvider<MockProvider> {
         let mut inner = MockProvider::new();
