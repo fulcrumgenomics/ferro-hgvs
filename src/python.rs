@@ -632,6 +632,13 @@ impl ReferenceProvider for PyProvider {
         }
     }
 
+    fn transcript_build_is_established(&self, id: &str, build: &str) -> bool {
+        match self {
+            PyProvider::Mock(p) => p.transcript_build_is_established(id, build),
+            PyProvider::MultiFasta(p) => p.transcript_build_is_established(id, build),
+        }
+    }
+
     fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
         match self {
             PyProvider::Mock(p) => p.has_deposited_transcript_sequence(id),

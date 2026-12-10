@@ -4473,6 +4473,15 @@ impl ReferenceProvider for MultiFastaProvider {
             .map(|(key, _)| key.to_string())
     }
 
+    /// `false` for a flat cdot row that does not name its build, and for any
+    /// row of a cdot whose own build is unknown.
+    fn transcript_build_is_established(&self, id: &str, build: &str) -> bool {
+        self.cdot_mapper
+            .as_ref()
+            .and_then(|cdot| cdot.get_transcript_on_build_with_provenance(id, build, false))
+            .is_none_or(|(_, established)| established)
+    }
+
     /// Only the transcript FASTA's own record for exactly `id` is deposited;
     /// an exact-version cdot synthesis rebuilds the bases from the genome.
     /// The record must also pass the ownership check exact reads run, so a
@@ -11171,6 +11180,36 @@ NC_000001.11\tRefSeq\tmatch\t9000\t9099\t100\t+\t.\tID=a1;Target=NG_008000.1 1 1
             GenomeBuild::GRCh37,
             "main path must inherit cdot primary build when no caller hint is given"
         );
+    }
+
+    /// A transcript requested on a build is labelled with it whatever its cdot
+    /// row says, so whether the row named that build is reported separately.
+    #[test]
+    fn a_cdot_row_that_names_no_build_does_not_establish_one() {
+        use crate::data::cdot::CdotMapper;
+        use crate::reference::transcript::GenomeBuild;
+
+        let flat = r#""contig": "NC_TEST.1", "strand": "+", "exons": [[10, 30, 0, 20]]"#;
+        for (row, established) in [
+            (flat.to_string(), false),
+            (format!(r#"{flat}, "genome_build": "GRCh38""#), true),
+        ] {
+            let (mut provider, _kept) = build_provider_with_genome_and_named_tx("NM_TEST.1");
+            let json = format!(r#"{{"transcripts": {{"NM_TEST.1": {{{row}}}}}}}"#);
+            provider.cdot_mapper =
+                Some(CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap());
+            let labelled = provider
+                .get_transcript_on_build("NM_TEST.1", Some("GRCh38"))
+                .unwrap()
+                .genome_build;
+            assert_eq!(labelled, GenomeBuild::GRCh38, "{row}");
+            let shared: std::sync::Arc<dyn ReferenceProvider> = std::sync::Arc::new(provider);
+            assert_eq!(
+                shared.transcript_build_is_established("NM_TEST.1", "GRCh38"),
+                established,
+                "{row}"
+            );
+        }
     }
 
     /// Main path with no cdot mapper at all → fall back to the historical

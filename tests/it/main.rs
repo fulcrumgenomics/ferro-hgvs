@@ -80,6 +80,7 @@ mod issue_2321_vcf_json_escape;
 mod issue_2342_exact_genomic_reference;
 mod issue_2342_service_hgvs_to_vcf;
 mod issue_2343_service_protein_effects;
+mod issue_2344_refseq_contig_identity;
 #[cfg(feature = "dev")]
 mod partition_adapter_kind_directed;
 #[cfg(feature = "dev")]
