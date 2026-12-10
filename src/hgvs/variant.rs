@@ -320,6 +320,18 @@ impl Accession {
         Self::is_lrg_prefix(&self.prefix)
     }
 
+    /// Check if this accession is an LRG **transcript** (`LRG_<N>t<k>`), as
+    /// opposed to the LRG genomic record `LRG_<N>` or a protein `LRG_<N>p<k>`.
+    ///
+    /// Read from the `t<k>` discriminator directly rather than through
+    /// [`Self::is_transcript_reference`], whose contract is the gene-selector
+    /// Display policy (#1051): the `checklist.md:20` scope keys off this
+    /// (`crate::hgvs::bare_transcript_introns`, #2340) and must not move when
+    /// that policy does.
+    pub(crate) fn is_lrg_transcript(&self) -> bool {
+        self.is_lrg() && Self::lrg_inferred_variant_type(&self.number) == "c"
+    }
+
     /// Validate Ensembl accession format
     /// Returns true if valid, false if invalid
     pub fn validate_ensembl(&self) -> bool {

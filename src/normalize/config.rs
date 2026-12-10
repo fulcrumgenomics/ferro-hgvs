@@ -353,7 +353,11 @@ impl NormalizeConfig {
 
     /// Get the resolved action for `IntronicOnBareTranscript` (W4007) —
     /// fires when an intronic offset appears on a bare transcript reference
-    /// (`NM_` c. / `NR_` n. with `genomic_context: None`). See #486 EINTRONIC.
+    /// with `genomic_context: None`. The scope (which accessions on which
+    /// axis, including the LRG genomic record in scope and the LRG transcript
+    /// `LRG_<N>t<k>` exempt, #2340) is defined once, by
+    /// `crate::hgvs::bare_transcript_introns::bare_transcript_intronic_axis`.
+    /// See #486 EINTRONIC.
     pub fn intronic_bare_transcript_action(&self) -> ResolvedAction {
         self.error_config
             .action_for(ErrorType::IntronicOnBareTranscript)

@@ -24,7 +24,11 @@ valid, not malformed, this is a house input-hygiene policy, not a `refused`-as-i
 </details>
 
 The genomic-anchored form `NC_000023.11(NM_004006.3):c.94-2A>G` carries the intron bases and is
-accepted in both modes.
+accepted in both modes. So is an intronic position on an LRG transcript (`LRG_<N>t<k>`), on `c.`
+and `n.`: the spec lists `LRG_199t1:c.357+1G>A` as correct (`background/refseq.md:49`), and this
+clause gives `LRG_199t1:c.94-2A>G` as a form that meets its condition, because an LRG transcript is
+defined on its own LRG genomic record. The LRG record used with `c.`
+(`LRG_199:c.357+1G>A`, `background/refseq.md:48`) is refused like a bare `NM_`.
 
 ## `checklist.md:24-26` — intronic descriptions: no labels, no incomplete ranges
 

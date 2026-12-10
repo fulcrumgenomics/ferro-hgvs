@@ -1011,7 +1011,7 @@
     },
     {
       "id": "bare-transcript-intronic-position",
-      "question": "`checklist.md:20` says an `NM_` reference can describe an intronic position only when a genomic reference sequence is given. Must ferro refuse a bare `NM_…:c.20+2del`, and in which input-hygiene mode?",
+      "question": "`checklist.md:20` says an `NM_` reference can describe an intronic position only when a genomic reference sequence is given. Must ferro refuse a bare `NM_…:c.20+2del`, and in which input-hygiene mode? (An LRG transcript `LRG_<N>t<k>` is out of this record's scope: see `lrg-transcript-intronic-position`.)",
       "status": "decided",
       "guard": {
         "tests": [
@@ -1034,8 +1034,60 @@
         }
       ],
       "governing": "docs/recommendations/checklist.md:20",
-      "rationale": "A bare transcript intronic position (e.g. `NM_...:c.20+2del`) is refused in strict input-hygiene mode (`IntronicOnBareTranscript` / `W4007`) and accepted in lenient mode.\n\nThis is governed by `checklist.md:20`, a CONDITIONAL clause, not absolute. It is phrased \"can only be used ... when\" — a condition on the reference sequence (a genomic reference must be given), not a prohibition — and lacks the checklist's prohibitive vocabulary (\"is not allowed\", \"Not correct\") used four items on either side of it.\n\nThe ruling weighs counter-evidence: the spec itself glosses a bare-`c.` intronic description at `:45` (`c.12-14del`, explaining the string's meaning) with no genomic wrapper — a clause the spec does not apply to its own worked example cannot be read as an absolute bar on the spelling. `general.md:43`'s exemption for junction-adjacent variants on bare `c./r./n.` axes is a third side, cited as context rather than support: it shows the spec contemplates that axis near an intron rather than settling this clause's force.\n\nThis governs INPUT: a description the user already spells with a bare intronic transcript position. It does not license ferro's own normalizer emitting such a bare form as OUTPUT — where ferro's shuffle crosses an exon/intron junction and would otherwise manufacture a bare intronic transcript coordinate, that output is instead wrapped against the genomic reference the crossing resolved to. An input that already names a bare intronic position is still accepted verbatim in lenient mode and refused in strict, per the ruling above.\n\nThe representation impact is none — this ratifies shipped behavior in both modes. Pinned by `tests/it/corpus_prohibited_inputs.rs::a_bare_transcript_intronic_position_is_refused_in_strict_only`.",
+      "rationale": "A bare transcript intronic position (e.g. `NM_...:c.20+2del`) is refused in strict input-hygiene mode (`IntronicOnBareTranscript` / `W4007`) and accepted in lenient mode.\n\nThis is governed by `checklist.md:20`, a CONDITIONAL clause, not absolute. It is phrased \"can only be used ... when\" — a condition on the reference sequence (a genomic reference must be given), not a prohibition — and lacks the checklist's prohibitive vocabulary (\"is not allowed\", \"Not correct\") used four items on either side of it.\n\nThe ruling weighs counter-evidence: the spec itself glosses a bare-`c.` intronic description at `:45` (`c.12-14del`, explaining the string's meaning) with no genomic wrapper — a clause the spec does not apply to its own worked example cannot be read as an absolute bar on the spelling. `general.md:43`'s exemption for junction-adjacent variants on bare `c./r./n.` axes is a third side, cited as context rather than support: it shows the spec contemplates that axis near an intron rather than settling this clause's force.\n\nThis governs INPUT: a description the user already spells with a bare intronic transcript position. It does not license ferro's own normalizer emitting such a bare form as OUTPUT — where ferro's shuffle crosses an exon/intron junction and would otherwise manufacture a bare intronic transcript coordinate, that output is instead wrapped against the genomic reference the crossing resolved to. An input that already names a bare intronic position is still accepted verbatim in lenient mode and refused in strict, per the ruling above.\n\nThe representation impact is none — this ratifies shipped behavior in both modes. Pinned by `tests/it/corpus_prohibited_inputs.rs::a_bare_transcript_intronic_position_is_refused_in_strict_only`.\n\nSCOPE, NARROWED BY #2340. #834 read `refseq.md:45`'s \"does not contain introns\" as reaching every transcript reference and put the LRG transcript `LRG_<N>t<k>` in scope on both `c.` and `n.`. That is withdrawn: `refseq.md:49` lists `LRG_199t1:c.357+1G>A` as CORRECT beside the `NC_(NM_)` and `NG_(NM_)` wrapper forms, so `rulings[lrg-transcript-intronic-position]` takes the LRG transcript out of this clause on both axes. The LRG genomic record `LRG_<N>` used with `c.`/`n.` stays in scope, since `refseq.md:48` lists `LRG_199:c.357+1G>A` as not correct. The mode split above is unchanged for everything still in scope.",
       "summary": "A bare transcript intronic position such as 'NM_...:c.20+2del' is refused in strict input-hygiene mode and accepted in lenient mode, since the spec allows it only when a genomic reference is given."
+    },
+    {
+      "id": "lrg-transcript-intronic-position",
+      "question": "`refseq.md:48` lists `LRG_199:c.357+1G>A` as not correct and `refseq.md:49` lists `LRG_199t1:c.357+1G>A` as correct. Is an intronic position on a bare LRG transcript `LRG_<N>t<k>` the `checklist.md:20` form error (`W4007`), on `c.` or `n.`?",
+      "status": "decided",
+      "guard": {
+        "tests": [
+          "tests/it/issue_2340_lrg_transcript_introns.rs::an_lrg_transcript_intronic_position_is_accepted_in_strict_mode",
+          "tests/it/issue_2340_lrg_transcript_introns.rs::the_lrg_genomic_record_used_with_a_transcript_axis_is_still_refused",
+          "tests/it/issue_2340_lrg_transcript_introns.rs::strict_normalize_accepts_an_authored_lrg_transcript_intronic_position",
+          "tests/it/issue_2340_lrg_transcript_introns.rs::a_manufactured_lrg_transcript_intronic_offset_stays_on_the_lrg_transcript",
+          "tests/it/issue_2340_lrg_transcript_introns.rs::an_unplaced_lrg_transcript_intron_degrades_in_lenient_and_refuses_in_strict",
+          "tests/it/issue_2340_lrg_transcript_introns.rs::an_unplaced_lrg_transcript_member_does_not_take_its_exonic_sibling_down",
+          "tests/it/issue_2340_lrg_transcript_introns.rs::an_unplaced_bare_transcript_intron_still_takes_the_w4007_recovery"
+        ]
+      },
+      "clauses": [
+        {
+          "clause": "docs/background/refseq.md:49",
+          "quote": "`LRG_199t1:c.357+1G>A`"
+        },
+        {
+          "clause": "docs/background/refseq.md:48",
+          "quote": "<code class=\"invalid\">LRG_199:c.357+1G>A</code>"
+        },
+        {
+          "clause": "docs/background/refseq.md:47",
+          "quote": "may only be used to describe a variant when a genomic reference sequence identifier is provided"
+        },
+        {
+          "clause": "docs/background/refseq.md:140",
+          "quote": "for LRGs, an annotated \"**transcript variant 1**\" is described as `t1`"
+        },
+        {
+          "clause": "docs/background/refseq.md:162",
+          "quote": "for LRGs, the annotated \"**transcript variant 1**\" is described as `t1`, e.g., `LRG_163`<code class=\"spot1\">t1</code>`:n.5C>T`"
+        },
+        {
+          "clause": "docs/background/numbering.md:41",
+          "quote": "Correct descriptions refer to a genomic reference sequence like `LRG_199t1:c.357+1G>A`"
+        },
+        {
+          "clause": "docs/recommendations/checklist.md:20",
+          "quote": "can only be used to describe variants in introns using a `c.` prefix when a genomic reference sequence is given on which the coding DNA reference sequence is annotated, e.g., `NC_000023.10(NM_004006.2):c.94-2A>G` or `LRG_199t1:c.94-2A>G`"
+        }
+      ],
+      "governing": "docs/background/refseq.md:49",
+      "rationale": "No. An intronic position on a bare LRG transcript (`LRG_199t1:c.357+1G>A`) is conformant on both `c.` and `n.`: strict accepts it, lenient accepts it without `W4007`, and ferro does not wrap an intronic offset it manufactures on one in a genomic contig. The LRG genomic record used with a transcript axis (`LRG_199:c.357+1G>A`) is still refused in strict and warned in lenient.\n\nThis is governed by `refseq.md:49`, which lists `LRG_199t1:c.357+1G>A` verbatim as correct, beside `NC_000023.10(NM_004006.2):c.357+1G>A` and `NG_012232.1(NM_004006.2):c.357+1G>A`. The line before it, `refseq.md:48`, lists `LRG_199:c.357+1G>A` as not correct: the LRG record with no transcript named. Both lines sit under `refseq.md:47`, whose condition is that a genomic reference sequence identifier is provided. The spec reads `LRG_<N>t<k>` as meeting it: `refseq.md:138`-`:140` describe a `c.` variant reported on a genomic reference with the transcript variant indicated, and give the LRG spelling as `LRG_199t1`, the LRG counterpart of `NG_012232.1(NM_004006.2)`. An LRG transcript is defined on its own LRG genomic record, so naming it names the genomic sequence its introns are measured on.\n\nThe `n.` axis is decided the same way although `refseq.md:49` gives only a `c.` example. `refseq.md:161`-`:162` repeat the selector reading for `n.` (`LRG_163t1:n.5C>T`), and the ground above does not depend on whether the transcript is coding. Reading `:49` as `c.`-only would refuse the `n.` spelling of the very reference shape the spec calls correct on `c.`, with nothing in the spec to motivate the split.\n\nThis narrows `bare-transcript-intronic-position` and withdraws the LRG half of #834, which read `refseq.md:45` (\"a coding or non-coding DNA reference sequence does not contain introns\") as reaching every transcript reference. It does reach the bare `NM_`/`NR_` sequence, which is the spliced transcript and nothing more; it does not reach an identifier the spec itself spells as a transcript selected on a genomic record. `checklist.md:20` itself gives `LRG_199t1:c.94-2A>G` beside `NC_000023.10(NM_004006.2):c.94-2A>G` as a form that meets its condition, and `numbering.md:41` lists `LRG_199t1:c.357+1G>A` among the descriptions that \"refer to a genomic reference sequence\", so both clauses support this reading.\n\nThe exemption is keyed on the transcript discriminator (`Accession::is_lrg_transcript`, the `t<k>` in the accession), not on the `LRG` prefix. So `LRG_<N>` and the protein `LRG_<N>p<k>` used with `c.`/`n.` stay in the clause's scope; the first is `refseq.md:48`'s not-correct example.\n\nRepresentation impact. Parse: a strict parse of `LRG_<N>t<k>:c.`/`n.` with an intronic position moves from `W4007` refusal to acceptance, and lenient drops the `W4007` warning. Normalize: strict no longer refuses it as EINTRONIC, and lenient no longer attaches `W4007`. Where the provider has no genomic placement for the transcript's intron (cdot has no alignment for it, an exon has no genomic coordinates, or the contig is not served), the intronic shuffle has nothing to run on. Before this ruling that case rode the `W4007` echo; it now takes the reduced-capability contract instead, because the input is conformant and ferro only could not check it: lenient and silent return the input unchanged with `REDUCED_CAPABILITY_NO_GENOME`, and strict refuses with `ReducedReferenceCapability` where it used to refuse as EINTRONIC. Any other error propagates as it does for any conformant description. And an intronic offset ferro manufactures on an LRG transcript (#1704) is no longer wrapped as `NC_…(LRG_<N>t<k>):c.…`; it stays on the LRG transcript, the form `refseq.md:49` names.\n\nOne assumption rides on that last change. The shuffle that manufactures the offset reads intron bases from the provider's genomic placement of the transcript, which in a prepared reference is the chromosome its RefSeq counterpart is aligned to, not the LRG record. Rendering the result on `LRG_<N>t<k>` states it on the LRG record, so the two are taken to agree across the shuffle window. An LRG record can differ from the assembly (`GenomicPlacement` models its `<diff>` gaps), and where one falls inside an intronic shuffle window next to an exon boundary the bare form would name a position measured on the assembly. No such case has been found; the wrapper it replaces was not a spec form either. No `NM_`/`NR_`/`XM_`/`XR_` or `LRG_<N>` outcome moves.",
+      "summary": "An intronic position on a bare LRG transcript such as 'LRG_199t1:c.357+1G>A' is conformant on both c. and n., since the spec lists it as correct, while the LRG genomic record used with c./n. ('LRG_199:c.357+1G>A') stays refused in strict mode.",
+      "applies_to": [
+        "LRG_199t1:c.357+1G>A"
+      ]
     },
     {
       "id": "conflicting-member-geometry-refusal-scope",

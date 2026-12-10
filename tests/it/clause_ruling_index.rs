@@ -110,8 +110,8 @@
 //!
 //! <!-- BEGIN GENERATED INDEX -->
 //! CLAUSE -> RECORD INDEX
-//! 40 records, 37 decided / 3 undecided
-//! 128 clause lines, of which 44 are named by more than one record
+//! 41 records, 38 decided / 3 undecided
+//! 134 clause lines, of which 44 are named by more than one record
 //!
 //! == every clause line ==
 //!
@@ -136,6 +136,8 @@
 //!     `past-cds-end-coordinate-is-non-conformant` — decided (cited)
 //! docs/background/numbering.md:40
 //!     `c-and-n-positions-are-flat-transcript-offsets` — decided (cited)
+//! docs/background/numbering.md:41
+//!     `lrg-transcript-intronic-position` — decided (cited)
 //! docs/background/numbering.md:44  [MULTI]
 //!     `c-and-n-positions-are-flat-transcript-offsets` — decided (cited)
 //!     `c-description-against-an-unresolvable-cds-is-refused` — decided (cited)
@@ -144,8 +146,18 @@
 //!     `c-description-against-an-unresolvable-cds-is-refused` — decided (cited)
 //!     `cross-zone-c-positions-order-by-transcript-coordinate` — decided (cited)
 //!     `noncoding-axis-is-re-derived-on-its-own-reference` — decided (cited)
+//! docs/background/refseq.md:47
+//!     `lrg-transcript-intronic-position` — decided (cited)
+//! docs/background/refseq.md:48
+//!     `lrg-transcript-intronic-position` — decided (cited)
+//! docs/background/refseq.md:49
+//!     `lrg-transcript-intronic-position` — decided (governing)
 //! docs/background/refseq.md:129
 //!     `c-description-against-an-unresolvable-cds-is-refused` — decided (cited)
+//! docs/background/refseq.md:140
+//!     `lrg-transcript-intronic-position` — decided (cited)
+//! docs/background/refseq.md:162
+//!     `lrg-transcript-intronic-position` — decided (cited)
 //! docs/background/standards.md:30
 //!     `spdi-n-unit-repeat-refusal` — decided (cited)
 //! docs/background/standards.md:36  [MULTI]
@@ -400,6 +412,7 @@
 //! docs/recommendations/checklist.md:20  [MULTI]
 //!     `bare-transcript-intronic-position` — decided (governing)
 //!     `junction-exit-wrapper-scope-in-a-mixed-allele` — undecided (cited)
+//!     `lrg-transcript-intronic-position` — decided (cited)
 //! docs/recommendations/checklist.md:31
 //!     `absolute-prohibition-enforcement-stage` — decided (cited)
 //! docs/recommendations/checklist.md:33
@@ -498,6 +511,7 @@
 //! docs/recommendations/checklist.md:20
 //!     `bare-transcript-intronic-position` — decided (governing)
 //!     `junction-exit-wrapper-scope-in-a-mixed-allele` — undecided (cited)
+//!     `lrg-transcript-intronic-position` — decided (cited)
 //!
 //! -- same verdict across every record naming the line --
 //!
@@ -1007,7 +1021,7 @@ fn the_index_is_not_vacuous() {
     let undecided = records.iter().filter(|r| r.status == "undecided").count();
     assert_eq!(
         (records.len(), decided, undecided),
-        (40, 37, 3),
+        (41, 38, 3),
         "measured ledger census changed. If this is a real ledger change, update the module docs \
          and this pin together."
     );
