@@ -312,12 +312,14 @@ pub fn parse_hgvs_with_config(
 
 /// Enforce `docs/recommendations/checklist.md:20` on a parsed variant (#1630).
 ///
-/// An `NM_`/`NR_` (or LRG) transcript reference "can only be used to describe
-/// variants in introns … when a genomic reference sequence is given on which
-/// the coding DNA reference sequence is annotated" — because a transcript
-/// reference *is* the spliced sequence and contains no introns for an offset to
-/// name. The full clause reading, its scope, and why there is no repair arm are
-/// on [`crate::hgvs::bare_transcript_introns`].
+/// An `NM_`/`NR_` transcript reference "can only be used to describe variants
+/// in introns … when a genomic reference sequence is given on which the coding
+/// DNA reference sequence is annotated" — because a transcript reference *is*
+/// the spliced sequence and contains no introns for an offset to name. A
+/// non-transcript LRG accession (the genomic record `LRG_<N>`, or `LRG_<N>p<k>`)
+/// used with `c.`/`n.` is in scope too; an LRG transcript `LRG_<N>t<k>` is
+/// exempt (#2340). The full clause reading, its scope, and why there is no
+/// repair arm are on [`crate::hgvs::bare_transcript_introns`].
 ///
 /// # This is the CONDITIONAL clause, so there is no unconditional arm
 ///
@@ -350,16 +352,18 @@ fn apply_bare_transcript_intron_rule(
     source: &str,
     warnings: &mut Vec<CorrectionWarning>,
 ) -> Result<(), FerroError> {
-    let Some(found) = crate::hgvs::bare_transcript_introns::bare_transcript_intron(variant) else {
+    use crate::hgvs::bare_transcript_introns::{bare_transcript_intron, names_lrg_record};
+    let Some(found) = bare_transcript_intron(variant) else {
         return Ok(());
     };
+    let refusal = found.refusal_for(names_lrg_record(variant));
 
     match action {
         ResolvedAction::Accept | ResolvedAction::SilentCorrect => Ok(()),
         ResolvedAction::WarnCorrect => {
             warnings.push(CorrectionWarning::new(
                 ErrorType::IntronicOnBareTranscript,
-                found.refusal(),
+                refusal,
                 None,
                 source.to_string(),
                 // No correction is derivable and none is wanted — the ruling
@@ -371,11 +375,7 @@ fn apply_bare_transcript_intron_rule(
         }
         ResolvedAction::Reject => Err(FerroError::Parse {
             pos: 0,
-            msg: format!(
-                "[{}] {}",
-                ErrorType::IntronicOnBareTranscript.code(),
-                found.refusal()
-            ),
+            msg: format!("[{}] {refusal}", ErrorType::IntronicOnBareTranscript.code()),
             diagnostic: None,
         }),
     }

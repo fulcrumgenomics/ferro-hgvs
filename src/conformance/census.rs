@@ -59,8 +59,6 @@ use super::spec_corpus::{
 };
 use crate::equivalence::spdi_key;
 use crate::error_handling::ErrorMode;
-use crate::hgvs::interval::{Interval, UncertainBoundary};
-use crate::hgvs::location::{CdsPos, TxPos};
 use crate::reference::MockProvider;
 use crate::{parse_hgvs, HgvsVariant, NormalizeConfig, Normalizer, ShuffleDirection};
 
@@ -268,8 +266,9 @@ pub struct Census {
     pub unparseable_outputs: usize,
     /// Outputs whose members claim overlapping territory. Rank-1 invalid.
     pub outputs_denoting_no_sequence: usize,
-    /// Outputs naming an intronic offset on a bare transcript accession
-    /// (`checklist.md:20`). Rank-1 invalid.
+    /// Outputs naming an intronic offset on a bare transcript accession in
+    /// `checklist.md:20`'s scope (`bare_transcript_introns`; an LRG transcript
+    /// `LRG_<N>t<k>` is exempt, #2340). Rank-1 invalid.
     pub outputs_leaving_the_transcript: usize,
     /// Outputs naming an intronic offset under the genomic wrapper the clause asks
     /// for. Conformant — not a defect counter.
@@ -321,6 +320,20 @@ pub struct Census {
 }
 
 impl Census {
+    /// Count an output whose intronic bases cannot be applied in transcript space.
+    /// Return whether it leaves the transcript without conformant reference context.
+    fn record_inexpressible_output(&mut self, output: Option<&HgvsVariant>) -> bool {
+        if output.is_none_or(names_bare_transcript_intronic) {
+            self.outputs_leaving_the_transcript += 1;
+            true
+        } else {
+            if output.is_some_and(names_wrapped_intronic) {
+                self.outputs_intronic_under_a_genomic_wrapper += 1;
+            }
+            false
+        }
+    }
+
     /// Fold another census in.
     ///
     /// Every field below is a count over a partition of the rows, so summing is
@@ -509,38 +522,34 @@ pub fn coding_axis_merge_observed(row: &Row, output: &HgvsVariant) -> bool {
     members_of(output).len() < row.members
 }
 
-/// Whether either endpoint of `interval` names an intronic offset.
-fn interval_is_intronic<T>(
-    interval: &Interval<T>,
-    is_intronic: impl Fn(&T) -> bool + Copy,
-) -> bool {
-    let boundary = |b: &UncertainBoundary<T>| match b {
-        UncertainBoundary::Single(mu) => mu.inner().is_some_and(is_intronic),
-        UncertainBoundary::Range { start, end } => {
-            start.inner().is_some_and(is_intronic) || end.inner().is_some_and(is_intronic)
-        }
-    };
-    boundary(&interval.start) || boundary(&interval.end)
+/// Whether `output` names an intronic position under a bare transcript accession —
+/// the form `checklist.md:20` refuses.
+///
+/// Asks the clause's one reading,
+/// [`crate::hgvs::bare_transcript_introns::bare_transcript_intron`], rather than
+/// restating it. The census used to carry its own copy (any `c.`/`n.` intronic
+/// member with no `genomic_context`), and that copy fell out of step the moment
+/// the clause's scope moved: `rulings[lrg-transcript-intronic-position]` (#2340)
+/// exempts the LRG transcript `LRG_<N>t<k>`, which ferro now emits bare on
+/// purpose. The predicate lives in `src/hgvs/`, beside the parser, not in
+/// `src/normalize/`, so the census still judges the normalizer's output from
+/// outside the normalizer.
+fn names_bare_transcript_intronic(output: &HgvsVariant) -> bool {
+    crate::hgvs::bare_transcript_introns::bare_transcript_intron(output).is_some()
 }
 
-/// Whether `output` names an intronic position under a bare transcript accession —
-/// the form `checklist.md:20` refuses. Read from the AST rather than from
-/// `src/normalize/`, so the census judges ferro from outside.
-fn names_bare_transcript_intronic(output: &HgvsVariant) -> bool {
-    members_of(output).iter().any(|member| {
-        let (accession, intronic) = match member {
-            HgvsVariant::Cds(v) => (
-                &v.accession,
-                interval_is_intronic(&v.loc_edit.location, CdsPos::is_intronic),
-            ),
-            HgvsVariant::Tx(v) => (
-                &v.accession,
-                interval_is_intronic(&v.loc_edit.location, TxPos::is_intronic),
-            ),
-            _ => return false,
-        };
-        intronic && accession.genomic_context.is_none()
-    })
+/// Whether any intronic c./n. leaf names an explicit genomic wrapper.
+fn names_wrapped_intronic(output: &HgvsVariant) -> bool {
+    match output {
+        HgvsVariant::Allele(allele) => allele.variants.iter().any(names_wrapped_intronic),
+        HgvsVariant::Supernumerary(inner) => names_wrapped_intronic(inner),
+        leaf => {
+            crate::hgvs::bare_transcript_introns::names_intronic_position(leaf)
+                && leaf
+                    .accession()
+                    .is_some_and(|accession| accession.genomic_context.is_some())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -699,12 +708,7 @@ fn measure_group(
                         });
                     }
                     Denotation::Inexpressible => {
-                        if reparsed
-                            .as_ref()
-                            .ok()
-                            .is_none_or(names_bare_transcript_intronic)
-                        {
-                            census.outputs_leaving_the_transcript += 1;
+                        if census.record_inexpressible_output(reparsed.as_ref().ok()) {
                             findings.push(Finding {
                                 id: row.id.clone(),
                                 what: format!(
@@ -713,8 +717,6 @@ fn measure_group(
                                      {spelling} -> {output}"
                                 ),
                             });
-                        } else {
-                            census.outputs_intronic_under_a_genomic_wrapper += 1;
                         }
                     }
                     Denotation::Unparseable => {}
@@ -1614,5 +1616,98 @@ mod error_mode_serde {
                 "unknown error mode `{other}`"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{names_bare_transcript_intronic, Census};
+    use crate::parse_hgvs;
+
+    #[test]
+    fn bare_lrg_intronic_outputs_do_not_increment_the_wrapper_counter() {
+        for output in ["LRG_5t1:c.10+2del", "LRG_5t1:n.20+2del"] {
+            let mut census = Census::default();
+            assert!(!census.record_inexpressible_output(Some(&parse_hgvs(output).unwrap())));
+            assert_eq!(census.outputs_leaving_the_transcript, 0, "{output}");
+            assert_eq!(
+                census.outputs_intronic_under_a_genomic_wrapper, 0,
+                "{output}"
+            );
+        }
+        let mut census = Census::default();
+        for output in [
+            "NC_SYNTH.1(NM_TEST.1):c.10+2del",
+            "NC_SYNTH.1(NR_TEST.1):n.20+2del",
+        ] {
+            assert!(!census.record_inexpressible_output(Some(&parse_hgvs(output).unwrap())));
+        }
+        assert_eq!(census.outputs_intronic_under_a_genomic_wrapper, 2);
+        assert!(
+            census.record_inexpressible_output(Some(&parse_hgvs("NM_TEST.1:c.10+2del").unwrap()))
+        );
+        assert_eq!(census.outputs_leaving_the_transcript, 1);
+    }
+
+    #[test]
+    fn wrapper_counts_inspect_intronic_leaves_in_every_aggregate_order() {
+        use crate::hgvs::variant::{AllelePhase, AlleleVariant};
+        use crate::HgvsVariant;
+        let exonic = parse_hgvs("NM_TEST.1:c.1C>G").unwrap();
+        let wrapped = parse_hgvs("NC_SYNTH.1(NM_TEST.1):c.10+2del").unwrap();
+        let wrapped_exonic = parse_hgvs("NC_SYNTH.1(NM_TEST.1):c.1C>G").unwrap();
+        let lrg = parse_hgvs("LRG_5t1:c.10+2del").unwrap();
+        let bare = parse_hgvs("NM_TEST.1:c.10+2del").unwrap();
+        for (a, b, invalid, wrappers) in [
+            (exonic.clone(), wrapped.clone(), 0, 1),
+            (lrg.clone(), wrapped.clone(), 0, 1),
+            (wrapped_exonic, lrg, 0, 0),
+            (bare, wrapped, 1, 0),
+        ] {
+            for members in [vec![a.clone(), b.clone()], vec![b, a]] {
+                let aggregate = HgvsVariant::Allele(AlleleVariant::new(members, AllelePhase::Cis));
+                let nested = HgvsVariant::Allele(AlleleVariant::new(
+                    vec![
+                        exonic.clone(),
+                        HgvsVariant::Supernumerary(Box::new(aggregate.clone())),
+                    ],
+                    AllelePhase::Cis,
+                ));
+                for output in [aggregate, nested] {
+                    let mut census = Census::default();
+                    assert_eq!(
+                        census.record_inexpressible_output(Some(&output)),
+                        invalid != 0
+                    );
+                    assert_eq!(census.outputs_leaving_the_transcript, invalid, "{output}");
+                    assert_eq!(
+                        census.outputs_intronic_under_a_genomic_wrapper, wrappers,
+                        "{output}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn names(output: &str) -> bool {
+        names_bare_transcript_intronic(&parse_hgvs(output).expect("output parses"))
+    }
+
+    #[test]
+    fn an_lrg_transcript_intronic_output_is_not_counted_as_leaving_the_transcript() {
+        // `rulings[lrg-transcript-intronic-position]` (#2340): ferro emits an
+        // offset it manufactures on an LRG transcript bare, and that form is
+        // conformant (`refseq.md:49`), so the census must not count it as the
+        // refused form.
+        assert!(!names("LRG_5t1:c.10+2del"));
+        assert!(!names("LRG_5t1:n.20+2del"));
+        // The LRG genomic record used with `c.`/`n.` stays the refused form
+        // (`refseq.md:48`), as does a bare RefSeq transcript, in an allele too.
+        assert!(names("LRG_5:c.10+2del"));
+        assert!(names("LRG_5:n.20+2del"));
+        assert!(names("NM_TEST.1:c.10+2del"));
+        assert!(names("NM_TEST.1:c.[10+2del;12C>A]"));
+        // The wrapped form is the conformant one.
+        assert!(!names("NC_SYNTH.1(NM_TEST.1):c.10+2del"));
     }
 }
