@@ -25,6 +25,8 @@ pub use annotator::{
     MultiIsoformAnnotator,
 };
 pub use batch::{BatchConfig, BatchProcessor, BatchStats};
+#[cfg(feature = "web-service")]
+pub(crate) use from_hgvs::genomic_hgvs_to_vcf_with_reference;
 pub use from_hgvs::{genomic_hgvs_to_vcf, HgvsToVcfConverter, VcfConversionResult};
 pub use line::{
     parse_vcf_line, parse_vcf_line_extended, parse_vcf_line_extended_with_build,
