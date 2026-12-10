@@ -9,8 +9,10 @@
 //!
 //! `vcf-to-hgvs` is pinned on its output, for both input paths and for the
 //! default build, so a fix that hard-coded GRCh37 would also fail. `annotate-vcf`
-//! emits only transcript-level HGVS, and the record's build is read only when a
-//! genomic accession is built, so there is no observable effect to pin there. The
+//! emits only transcript-level HGVS. The record's build does not enter it: an
+//! intronic position is written on the genomic reference of the transcript's
+//! placement (#2302), resolved on the build the annotation was loaded with,
+//! which `--build` also sets. So there is no record-level effect to pin there. The
 //! record-level build tagging that both subcommands now rely on is covered by the
 //! `parse_vcf_line_with_build` doctest and
 //! `vcf::parser::tests::test_genome_build_propagation`.
@@ -234,7 +236,12 @@ fn every_build_flag_rejects_an_unrecognised_build() {
 #[test]
 fn vcf_to_hgvs_stdin_reports_an_unparsable_line_and_keeps_going() {
     let stdin = "chr1\t100\t.\tA\tG\nchr1\tX\t.\tA\tG\nchr1\t200\t.\tC\tT\n";
-    let out = run_ferro(&["vcf-to-hgvs", "-i", "-"], Some(stdin));
+    // `--build` is given so the defaulted-build warning (#2302) stays out of
+    // the stderr this test pins.
+    let out = run_ferro(
+        &["vcf-to-hgvs", "-i", "-", "--build", "GRCh38"],
+        Some(stdin),
+    );
     assert!(!out.status.success(), "a skipped line must fail the run");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
@@ -268,14 +275,25 @@ fn vcf_to_hgvs_stdin_reports_an_unparsable_line_as_json() {
          \"hgvs\": \"NC_000001.11:g.100A>G\"}\n"
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
+    let lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(lines.len(), 3, "{stderr}");
+    let error: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(
-        stderr.lines().collect::<Vec<_>>(),
-        [
-            "{\"input\": \"bad\", \"error\": \"Parse error at position 0: Invalid VCF line: \
-             expected at least 5 fields, got 1\", \"line\": 1, \"status\": \"error\"}",
-            "Error: \"1 VCF line(s) failed to parse\"",
-        ]
+        error,
+        serde_json::json!({
+            "input": "bad", "error": "Parse error at position 0: Invalid VCF line: expected at least 5 fields, got 1",
+            "line": 1, "status": "error"
+        })
     );
+    let warning: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(
+        warning,
+        serde_json::json!({
+            "input": "chr1", "status": "warning",
+            "warning": "--build was not given, so contig 'chr1' was named by its GRCh38 accession NC_000001.11; pass --build GRCh37 for GRCh37 data, or --build GRCh38 to confirm (this warning is printed once)"
+        })
+    );
+    assert_eq!(lines[2], "Error: \"1 VCF line(s) failed to parse\"");
 }
 
 fn annotate_vcf(input: &str, stdin: Option<&str>, build: &str) -> String {
@@ -322,7 +340,10 @@ fn chr21_annotated() -> String {
 ///
 /// It is not a #2294 regression guard: it also passes on the pre-fix code,
 /// because no output of `annotate-vcf` depends on the record's build. The
-/// `vcf_to_hgvs_*` tests above are the ones that fail without the fix.
+/// record is exonic; an intronic one would be written on the genomic reference
+/// of the transcript's contig (#2302), which here is the `NC_000021.9` seqid
+/// itself on either build. The `vcf_to_hgvs_*` tests above are the ones that
+/// fail without the fix.
 #[test]
 fn annotate_vcf_build_flag_leaves_annotation_unchanged_on_mismatched_contig() {
     let stdin = format!("{CHR21_RECORD}\n");

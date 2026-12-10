@@ -16,11 +16,13 @@ use ferro_hgvs::error_handling::{
     get_code_info, list_all_codes, list_error_codes, list_warning_codes, CodeInfo, ErrorConfig,
     ErrorMode,
 };
+use ferro_hgvs::liftover::ContigAliases;
 use ferro_hgvs::reference::transcript::GenomeBuild;
 use ferro_hgvs::reference::TranscriptDb;
 use ferro_hgvs::vcf::{
     generate_info_header_lines, is_annotation_info_header_line, is_reserved_allele, open_vcf,
-    percent_decode_info_value, AlleleFailure, VcfAnnotator, VcfRecord, VCF_FILEFORMAT_LINE,
+    percent_decode_info_value, AlleleFailure, VcfAnnotator, VcfRecord, INFO_ANN, INFO_HGVS_C,
+    VCF_FILEFORMAT_LINE,
 };
 use ferro_hgvs::{parse_hgvs, FerroError, NormalizeConfig, Normalizer};
 use flate2::read::MultiGzDecoder;
@@ -73,6 +75,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Annotate a VCF file with HGVS notation
+    ///
+    /// An intronic c./n. position is written on the genomic sequence the
+    /// transcript is placed on (`NC_000017.11(NM_000088.3):c.51+1A>G`), named
+    /// from the transcript's contig on `--build`. The bare transcript
+    /// reference is kept when the contig has no NC_/NT_/NW_ accession, when
+    /// the record's contig is not the same sequence, when the transcript ID
+    /// is unversioned, and for LRG. The library's strict parse configuration
+    /// refuses that bare form as W4007 (`ferro parse` does not).
     AnnotateVcf {
         /// Input VCF file (use - for stdin)
         #[arg(short, long)]
@@ -90,9 +100,15 @@ enum Commands {
         #[arg(long)]
         fasta: Option<PathBuf>,
 
-        /// Genome build: GRCh37 or GRCh38 (aliases hg19, hg38; case-insensitive)
-        #[arg(long, default_value = "GRCh38", value_parser = parse_build_arg)]
-        build: GenomeBuild,
+        /// Genome build: GRCh37 or GRCh38 (aliases hg19, hg38; case-insensitive;
+        /// default GRCh38). It names the genomic accession of an intronic
+        /// annotation on a `chr1`/`1`-style contig (`NC_000001.10` on GRCh37,
+        /// `NC_000001.11` on GRCh38), so pass it for GRCh37 data: the default
+        /// labels GRCh37 coordinates with GRCh38 accessions. When the flag is
+        /// not given and the default names such an accession, a warning is
+        /// printed once on stderr
+        #[arg(long, value_parser = parse_build_arg)]
+        build: Option<GenomeBuild>,
 
         /// Use VEP-style ANN field instead of separate INFO fields
         #[arg(long)]
@@ -219,9 +235,15 @@ enum Commands {
         #[arg(long)]
         gff: Option<PathBuf>,
 
-        /// Genome build: GRCh37 or GRCh38 (aliases hg19, hg38; case-insensitive)
-        #[arg(long, default_value = "GRCh38", value_parser = parse_build_arg)]
-        build: GenomeBuild,
+        /// Genome build: GRCh37 or GRCh38 (aliases hg19, hg38; case-insensitive;
+        /// default GRCh38). It names the g. accession of a `chr1`/`1`-style
+        /// contig and, with `--gff`, the genomic accession of an intronic c./n.
+        /// description, so pass it for GRCh37 data: the default labels GRCh37
+        /// coordinates with GRCh38 accessions. When the flag is not given and
+        /// the default names such an accession, a warning is printed once on
+        /// stderr
+        #[arg(long, value_parser = parse_build_arg)]
+        build: Option<GenomeBuild>,
     },
 
     /// Convert HGVS to VCF format
@@ -586,7 +608,10 @@ UNSTABLE EVALUATION SWITCH: FERRO_PARTITION
         #[arg(long, default_value = "30")]
         hgvsp_idx: usize,
 
-        /// Only extract patterns starting with this prefix
+        /// Only extract patterns starting with this prefix. An HGVSc value on
+        /// a genomic reference (`NC_000017.11(NM_000088.3):c.51+1A>G`) also
+        /// matches when the value without the wrapper
+        /// (`NM_000088.3:c.51+1A>G`) does, so `NM_000088.3:` matches both
         #[arg(long)]
         search: Option<String>,
     },
@@ -1107,11 +1132,12 @@ fn run_annotate_vcf(
     input: &PathBuf,
     output: Option<&PathBuf>,
     gff: Option<&PathBuf>,
-    genome_build: GenomeBuild,
+    build: Option<GenomeBuild>,
     ann_format: bool,
     all_transcripts: bool,
     workers: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let genome_build = build.unwrap_or(DEFAULT_VCF_BUILD);
     // Load transcript database
     let db = if let Some(gff_path) = gff {
         let cfg =
@@ -1125,6 +1151,7 @@ fn run_annotate_vcf(
         // Create empty database
         TranscriptDb::with_build(genome_build)
     };
+    let mut build_warning = DefaultedBuildWarning::new(build, OutputFormat::Vcf);
 
     // Create annotator
     let annotator = VcfAnnotator::new(&db)
@@ -1185,6 +1212,7 @@ fn run_annotate_vcf(
                     Ok(mut record) => {
                         let failures = annotator.annotate_into_with_failures(&mut record)?;
                         diagnostics.record(&record, &failures, &[]);
+                        build_warning.note_annotated_record(&mut diagnostics.stderr, &record);
                         writeln!(writer, "{}", record)?;
                     }
                     Err(e) => {
@@ -1256,6 +1284,7 @@ fn run_annotate_vcf(
                 for (record, res) in chunk.iter().zip(annotated) {
                     let (line, failures) = res?;
                     diagnostics.record(record, &failures, &[]);
+                    build_warning.note_annotated_record(&mut diagnostics.stderr, record);
                     writeln!(writer, "{}", line)?;
                 }
             }
@@ -1264,6 +1293,7 @@ fn run_annotate_vcf(
                 let mut record = record?;
                 let failures = annotator.annotate_into_with_failures(&mut record)?;
                 diagnostics.record(&record, &failures, &[]);
+                build_warning.note_annotated_record(&mut diagnostics.stderr, &record);
                 writeln!(writer, "{}", record)?;
             }
         }
@@ -1409,12 +1439,121 @@ impl AlleleDiagnostics {
     }
 }
 
+/// The genome build `annotate-vcf` and `vcf-to-hgvs` assume when `--build`
+/// is not given.
+const DEFAULT_VCF_BUILD: GenomeBuild = GenomeBuild::GRCh38;
+
+/// Warns once per run, on stderr, that `--build` was not given and the
+/// default build named a genomic accession in the output (#2302).
+///
+/// A `chr1`/`1`-style contig name has a different `NC_` accession on each
+/// build, so with the default an intronic `c.`/`n.` wrapper, or a `g.`
+/// description, on GRCh37 data would silently name the GRCh38 accession. The
+/// warning fires on the first output that names the default build's
+/// accession of a record's contig. The record's contig is the one to check: a
+/// transcript annotates a record only when their contig names agree, up to a
+/// `chr` prefix, so a transcript contig resolved on the build is one the
+/// record shares. Contigs that are already `NC_`/`NT_`/`NW_` accessions, and
+/// `chrM`/`MT` (one accession on both builds), resolve the same on either
+/// build and never warn.
+struct DefaultedBuildWarning {
+    /// The build that was assumed; `None` when `--build` was given or the
+    /// warning was already printed.
+    assumed: Option<GenomeBuild>,
+    format: OutputFormat,
+    aliases: ContigAliases,
+    /// The last record contig looked up and its build-dependent accession, so
+    /// a run of records on one contig resolves it once.
+    last_record: Option<(String, Option<String>)>,
+}
+
+impl DefaultedBuildWarning {
+    /// `given` is the `--build` value, if any; `format` controls the diagnostic.
+    fn new(given: Option<GenomeBuild>, format: OutputFormat) -> Self {
+        let assumed = given.is_none().then_some(DEFAULT_VCF_BUILD);
+        Self {
+            assumed,
+            format,
+            aliases: if assumed.is_some() {
+                ContigAliases::default_human()
+            } else {
+                ContigAliases::new()
+            },
+            last_record: None,
+        }
+    }
+
+    /// The assumed build's accession for a record's `chrom`, when the
+    /// contig's accession differs between GRCh37 and GRCh38. Cached for the
+    /// last contig.
+    fn record_accession(&mut self, chrom: &str) -> Option<String> {
+        let assumed = self.assumed?;
+        if let Some((last, accession)) = &self.last_record {
+            if last == chrom {
+                return accession.clone();
+            }
+        }
+        let resolve = |build| self.aliases.resolve_to_refseq(chrom, build);
+        let accession = match (resolve(GenomeBuild::GRCh37), resolve(GenomeBuild::GRCh38)) {
+            (Some(grch37), Some(grch38)) if grch37 != grch38 => {
+                resolve(assumed).map(str::to_string)
+            }
+            _ => None,
+        };
+        self.last_record = Some((chrom.to_string(), accession.clone()));
+        accession
+    }
+
+    /// Note output text for a record on `chrom` (an HGVS description, or an
+    /// INFO value holding several), and warn if it names the accession the
+    /// assumed build resolved `chrom` to.
+    fn note(&mut self, stderr: &mut impl Write, chrom: &str, text: &str) {
+        let Some(accession) = self.record_accession(chrom) else {
+            return;
+        };
+        if !text.contains(&accession) {
+            return;
+        }
+        let Some(assumed) = self.assumed.take() else {
+            return;
+        };
+        let message = format!(
+            "--build was not given, so contig '{chrom}' was named by its \
+             {assumed} accession {accession}; pass --build GRCh37 for GRCh37 data, or \
+             --build GRCh38 to confirm (this warning is printed once)"
+        );
+        if self.format == OutputFormat::Json {
+            let _ = writeln!(
+                stderr,
+                "{}",
+                serde_json::json!({"input": chrom, "warning": message, "status": "warning"})
+            );
+        } else {
+            let _ = writeln!(stderr, "WARNING: {message}");
+        }
+    }
+
+    /// Note the annotations `annotate-vcf` wrote into `record`: its `HGVS_C`
+    /// and `ANN` INFO values. Other columns are the input's, passed through.
+    fn note_annotated_record(&mut self, stderr: &mut impl Write, record: &VcfRecord) {
+        if self.record_accession(&record.chrom).is_none() {
+            return;
+        }
+        for key in [INFO_HGVS_C, INFO_ANN] {
+            if let Some(value) = record.info.get(key) {
+                self.note(stderr, &record.chrom, &value.to_string());
+            }
+        }
+    }
+}
+
 fn run_vcf_to_hgvs(
     input: &PathBuf,
     format: &str,
     gff: Option<&PathBuf>,
-    genome_build: GenomeBuild,
+    build: Option<GenomeBuild>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let genome_build = build.unwrap_or(DEFAULT_VCF_BUILD);
     // Load transcript database
     let db = if let Some(gff_path) = gff {
         let cfg =
@@ -1427,6 +1566,7 @@ fn run_vcf_to_hgvs(
     } else {
         TranscriptDb::with_build(genome_build)
     };
+    let mut build_warning = DefaultedBuildWarning::new(build, format.parse().unwrap_or_default());
 
     // Read VCF
     let stdout = io::stdout();
@@ -1449,9 +1589,14 @@ fn run_vcf_to_hgvs(
             let line = line?;
             if !line.starts_with('#') && !line.is_empty() {
                 match parse_vcf_line_with_build(&line, genome_build) {
-                    Ok(record) => {
-                        output_vcf_hgvs(&record, &db, format, &mut handle, &mut diagnostics)?
-                    }
+                    Ok(record) => output_vcf_hgvs(
+                        &record,
+                        &db,
+                        format,
+                        &mut handle,
+                        &mut diagnostics,
+                        &mut build_warning,
+                    )?,
                     Err(e) => {
                         // Through `diagnostics`, so it stays in order with the
                         // per-allele `ERROR:`/`WARNING:` lines.
@@ -1471,7 +1616,14 @@ fn run_vcf_to_hgvs(
         let reader = open_vcf(input)?.with_genome_build(genome_build);
         for record in reader.records() {
             let record = record?;
-            output_vcf_hgvs(&record, &db, format, &mut handle, &mut diagnostics)?;
+            output_vcf_hgvs(
+                &record,
+                &db,
+                format,
+                &mut handle,
+                &mut diagnostics,
+                &mut build_warning,
+            )?;
         }
     }
 
@@ -1497,6 +1649,7 @@ fn output_vcf_hgvs(
     format: &str,
     handle: &mut impl Write,
     diagnostics: &mut AlleleDiagnostics,
+    build_warning: &mut DefaultedBuildWarning,
 ) -> io::Result<()> {
     use ferro_hgvs::vcf::vcf_to_genomic_hgvs;
 
@@ -1511,6 +1664,7 @@ fn output_vcf_hgvs(
         match vcf_to_genomic_hgvs(record, i) {
             Ok(variant) => {
                 let hgvs = variant.to_string();
+                build_warning.note(&mut diagnostics.stderr, &record.chrom, &hgvs);
                 match format {
                     "json" => {
                         writeln!(
@@ -1551,6 +1705,7 @@ fn output_vcf_hgvs(
         if let Ok((result, _)) = &annotated {
             for ann in &result.annotations {
                 let hgvs = ann.hgvs_string();
+                build_warning.note(&mut diagnostics.stderr, &record.chrom, &hgvs);
                 match format {
                     "json" => {
                         writeln!(
@@ -3649,8 +3804,9 @@ fn run_extract_hgvs(
                             };
 
                             // Check search prefix
-                            let matches =
-                                search_prefix.map(|p| clean.starts_with(p)).unwrap_or(true);
+                            let matches = search_prefix
+                                .map(|p| matches_search_prefix(clean, p))
+                                .unwrap_or(true);
 
                             if matches && !seen.contains(clean) {
                                 seen.insert(clean.to_string());
@@ -3694,6 +3850,37 @@ fn run_extract_hgvs(
     eprintln!("Done! Extracted {} unique HGVS patterns", patterns_written);
 
     Ok(())
+}
+
+/// Whether an extracted HGVSc value matches `extract-hgvs --search`: the value
+/// as written starts with `prefix`, or the value is on a compound reference
+/// (`NC_000017.11(NM_000088.3):c.51+1A>G`, as `annotate-vcf` writes an intronic
+/// position) and the value with the wrapper removed (`NM_000088.3:c.51+1A>G`)
+/// starts with `prefix`. So any prefix matches a wrapped value exactly as it
+/// matches the bare one, including one that runs past the accession
+/// (`NM_000088.3:` or `NM_000088.3:c.`). Whether the value is compound is
+/// decided by ferro's accession parser: a gene symbol in parentheses
+/// (`NM_000088.3(COL1A1):c.`) is a selector, not a transcript, and does not
+/// match.
+fn matches_search_prefix(hgvs: &str, prefix: &str) -> bool {
+    if hgvs.starts_with(prefix) {
+        return true;
+    }
+    without_compound_wrapper(hgvs).is_some_and(|bare| bare.starts_with(prefix))
+}
+
+/// `hgvs` with its compound reference's outer accession removed
+/// (`NC_…(ACC):rest` as `ACC:rest`), or `None` when its reference is not a
+/// compound one. The inner accession and the rest are kept as written.
+fn without_compound_wrapper(hgvs: &str) -> Option<String> {
+    use ferro_hgvs::hgvs::parser::accession::parse_accession;
+    let (rest, accession) = parse_accession(hgvs).ok()?;
+    accession.genomic_context.as_ref()?;
+    // The outer may be an assembly reference such as `GRCh38(chr1)`;
+    // the transcript follows the final opening parenthesis.
+    let reference = &hgvs[..hgvs.len() - rest.len()];
+    let inner = reference.rsplit_once('(')?.1.strip_suffix(')')?;
+    Some(format!("{inner}{rest}"))
 }
 
 /// Build an ErrorConfig from CLI flags, with optional config file loading.
@@ -4413,6 +4600,72 @@ fn run_build_transcript(
 
 #[cfg(test)]
 mod tests {
+    /// Assembly-qualified genomic contexts contain an extra pair of
+    /// parentheses before the transcript reference.
+    #[test]
+    fn search_prefix_matches_a_transcript_after_an_assembly_reference() {
+        let hgvs = "GRCh38(chr1)(NM_000088.3):c.51+1A>G";
+        assert_eq!(
+            super::without_compound_wrapper(hgvs).as_deref(),
+            Some("NM_000088.3:c.51+1A>G")
+        );
+        for prefix in ["NM_000088.3:", "NM_000088.3:c.51", "GRCh38(chr1)"] {
+            assert!(super::matches_search_prefix(hgvs, prefix), "{prefix}");
+        }
+        assert!(!super::matches_search_prefix(hgvs, "chr1:"));
+    }
+
+    /// `--search` matches the leading accession, or the transcript inside a
+    /// genomic-reference wrapper, but not a gene symbol (#2302).
+    #[test]
+    fn search_prefix_matches_the_transcript_inside_a_genomic_reference() {
+        use super::matches_search_prefix as m;
+        let wrapped = "NC_000001.11(NM_000088.3):c.51+1A>G";
+        assert!(m(wrapped, "NC_000001"));
+        assert!(m(wrapped, "NM_"));
+        assert!(m(wrapped, "NM_000088.3"));
+        assert!(!m(wrapped, "NR_"));
+        assert!(!m(wrapped, "000088"));
+        assert!(m("NG_012232.1(NM_004006.2):c.93+1G>T", "NM_004006"));
+        assert!(m("NM_000088.3:c.2A>G", "NM_"));
+        assert!(!m("NM_000088.3(COL1A1):c.2A>G", "COL1A1"));
+    }
+
+    /// A prefix that runs past the transcript accession matches a wrapped
+    /// value exactly as it matches the bare one: the wrapped value is compared
+    /// with the wrapper removed (`NC_…(ACC):rest` as `ACC:rest`), so pinning a
+    /// version with `NM_000088.3:` does not drop the intronic rows (#2302).
+    #[test]
+    fn search_prefix_past_the_accession_matches_a_wrapped_value() {
+        use super::matches_search_prefix as m;
+        let wrapped = "NC_000017.11(NM_000088.3):c.51+1A>G";
+        let bare = "NM_000088.3:c.51+1A>G";
+        for prefix in [
+            "NM_000088.3",
+            "NM_000088.3:",
+            "NM_000088.3:c.",
+            "NM_000088.3:c.51",
+            "NM_000088.3:c.51+1A>G",
+        ] {
+            assert!(m(bare, prefix), "bare {prefix}");
+            assert!(m(wrapped, prefix), "wrapped {prefix}");
+        }
+        for prefix in [
+            "NM_000088.30",
+            "NM_000088.3:n.",
+            "NM_000088.3:c.52",
+            "NM_000088.3)",
+            "NM_000088.3):",
+        ] {
+            assert!(!m(bare, prefix), "bare {prefix}");
+            assert!(!m(wrapped, prefix), "wrapped {prefix}");
+        }
+        // The whole wrapped value still matches on its outer reference.
+        assert!(m(wrapped, "NC_000017.11(NM_000088.3):c."));
+        // A gene selector is not a transcript, even past the accession.
+        assert!(!m("NC_000017.11(COL1A1):c.51+1A>G", "COL1A1:"));
+    }
+
     /// `json_string` escapes every character JSON requires and leaves the rest
     /// alone (#2321). This covers all the `vcf-to-hgvs` JSON fields at once;
     /// the CLI tests in `tests/it/issue_2321_vcf_json_escape.rs` can reach

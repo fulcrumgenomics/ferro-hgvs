@@ -30,6 +30,30 @@ authoritative options of any one — this page is a map, not a substitute.
 | `extract-hgvs` | Extract HGVS patterns from VEP-annotated VCF files. |
 | `liftover` | Lift genomic coordinates between genome builds. |
 
+`annotate-vcf` and `vcf-to-hgvs --gff` write a `c.`/`n.` description with an intronic position on
+the genomic sequence the transcript is placed on, for example `NC_000017.11(NM_000088.3):c.51+1A>G`,
+because a transcript reference has no introns. The genomic accession comes from the transcript's
+contig and the `--build` the annotation was loaded with, which defaults to GRCh38: pass
+`--build GRCh37` for GRCh37 data on `chr1`/`1`-style contigs, or the intronic descriptions name the
+GRCh38 accession. The same holds for the `g.` descriptions of `vcf-to-hgvs`, with or without `--gff`.
+When `--build` is not given and the output names an accession the default resolved from such a
+contig, both commands print one build warning on stderr per run; stdout is unchanged. The warning
+is a `WARNING: --build was not given, ...` line in text mode and a JSON object with `status: "warning"`
+under `vcf-to-hgvs --format json`. A contig that is already a versioned `NC_`/`NT_`/`NW_` accession is
+used as is only when ferro's accession parser reads it back verbatim, on the `g.` path too
+(`NG_` contigs are not accepted). A zero-padded version such as `NC_000001.011` fails this check,
+so genomic conversion rejects it rather than renaming it `NC_000001.11`.
+The description keeps the bare transcript reference
+(`NM_000088.3:c.51+1A>G`) when the contig has no `NC_`/`NT_`/`NW_` accession (an alt or unplaced
+UCSC name, for example), when the record's contig is not the transcript's sequence, and when the
+transcript ID has no version (an unversioned ID inside the parentheses would read back as a gene
+symbol). LRG transcripts also stay bare (`LRG_199t1:c.357+1G>A`), since an LRG is its own genomic
+reference. The library's strict parse configuration (`ErrorConfig::strict()`) refuses these bare
+forms as W4007, including the LRG one for now, and lenient parsing accepts them; `ferro parse` does
+not apply W4007. `extract-hgvs --search` matches a wrapped value when the value as written or the
+value without the wrapper (`NM_000088.3:c.51+1A>G`) starts with the prefix, so `NM_000088.3:` selects
+the transcript's exonic and intronic rows alike.
+
 ## Generation and prediction
 
 | Command | What it does |
