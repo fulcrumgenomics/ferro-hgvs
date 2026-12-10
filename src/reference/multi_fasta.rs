@@ -41,6 +41,10 @@ use log::warn;
 use lru::LruCache;
 use rustc_hash::FxHashMap;
 
+#[cfg(test)]
+use crate::reference::source_digest::ContentDigest;
+use crate::reference::source_digest::DigestCache;
+
 /// Read exactly `buf.len()` bytes from `file` starting at byte `offset`, using a
 /// positioned read (no shared file cursor, no `seek`), so a cached read-only
 /// handle can be shared across calls and threads. Implemented per-platform:
@@ -81,6 +85,9 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 use crate::data::cdot::CdotMapper;
 use crate::error::FerroError;
 use crate::reference::authoritative::CanonicalOverrides;
+use crate::reference::fasta_validation::{
+    error_context, read_error, validate_record, RecordValidationCache, ValidationFailure,
+};
 use crate::reference::prepared_index::{load_fai_index, FastaIndexEntry, PreparedIndex};
 use crate::reference::provider::{AlignmentGap, GenomicPlacement, ReferenceProvider};
 use crate::reference::sequence_store::{
@@ -171,6 +178,9 @@ pub struct SupplementalCdsInfo {
 /// Provides efficient random access to sequences across multiple FASTA files.
 /// Useful for reference datasets split across files (e.g., RefSeq transcripts).
 ///
+/// Exact FASTA-text reads validate complete records lazily and memoize integrity
+/// outcomes. Backing files must remain unchanged for the provider's lifetime.
+///
 /// # Example
 ///
 /// ```ignore
@@ -255,6 +265,8 @@ pub struct MultiFastaProvider {
     /// newline-strip + uppercase pass (~76% of runtime). Absent ⇒ the FASTA-text
     /// path is used unchanged. See `reference::sequence_store`.
     sequence_store: Option<MappedSequence>,
+    /// Exact-read validation assumes the backing reference remains unchanged.
+    exact_validation: RecordValidationCache,
 }
 
 /// Resolution inputs that uniquely identify a resolved transcript: the requested
@@ -324,11 +336,18 @@ const SEQUENCE_CACHE_BYTES_ENV: &str = "FERRO_SEQUENCE_CACHE_BYTES";
 
 /// Identifies one decoded block: the record it belongs to, then which block.
 ///
-/// `(file_id, record_offset)` identifies the record without allocating — two
-/// records cannot share a byte offset within one file — so a cache lookup costs
-/// no string hashing on the hot path. Keying by accession name would also have
-/// made aliases (`chr1` / `NC_000001.11`) cache the same bases twice.
-type SequenceBlockKey = (u32, u64, u64);
+/// Bind every decoder input, not just the offset: an unvalidated legacy entry
+/// can share a file/offset with a valid entry but decode a different block. True
+/// aliases with identical layout still share blocks without string allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SequenceBlockKey {
+    file_id: u32,
+    record_offset: u64,
+    record_length: u64,
+    line_bases: u64,
+    line_bytes: u64,
+    block_index: u64,
+}
 
 /// Byte-budgeted LRU of decoded sequence blocks (#976).
 ///
@@ -570,72 +589,10 @@ pub enum SidecarOutcome {
     Kept(PathBuf),
 }
 
-/// A content-bound identity for a source file, folded into the sequence store's
-/// fingerprint so a stale sidecar is rejected. Combines the file's size, its
-/// mtime, and a bounded sample of its *bytes* — head, tail, and evenly spaced
-/// interior windows — hashed with FNV-1a.
-///
-/// Sampling rather than hashing the whole file keeps this O(1) in file size:
-/// re-reading a multi-gigabyte FASTA on every provider construction would pay
-/// back the exact per-access decode cost the store exists to avoid. The trade is
-/// a residual blind spot — a same-size, same-mtime edit falling *entirely*
-/// between the sampled windows is not seen — which is far narrower than the
-/// size+mtime-only stamp it replaces, which missed every same-size, same-mtime
-/// edit. Files at or below the sampling budget are hashed in full, so small
-/// files (and every `.fai`) are covered exactly.
-///
-/// Returns `None` when the file cannot be opened, stat'd, or read: an identity
-/// that cannot be obtained must make the caller *skip* the sidecar (the text
-/// path is always correct), never fall back to a sentinel that leaves a stale
-/// store trusted.
-fn file_content_identity(path: &Path) -> Option<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    /// Bytes read from each sampled window.
-    const WINDOW: u64 = 64 * 1024;
-    /// Number of evenly spaced sample windows across a large file.
-    const SAMPLES: u64 = 5;
-
-    #[inline]
-    fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
-        for &b in bytes {
-            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
-        }
-        h
-    }
-
-    let mut file = File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    let size = meta.len();
-
-    // Fold size and mtime first — cheap, and they still catch the common cases.
-    let mut h = fnv1a(0xcbf2_9ce4_8422_2325, &size.to_le_bytes());
-    if let Ok(mtime) = meta.modified() {
-        if let Ok(d) = mtime.duration_since(std::time::UNIX_EPOCH) {
-            h = fnv1a(h, &(d.as_nanos() as u64).to_le_bytes());
-        }
-    }
-
-    if size <= WINDOW * SAMPLES {
-        // Small file (every `.fai`, and any modest FASTA): hash it whole.
-        let mut buf = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut buf).ok()?;
-        return Some(fnv1a(h, &buf));
-    }
-
-    // Large file: sample `SAMPLES` evenly spaced windows spanning `[0, size)`.
-    // The first window is the head, the last is the tail. The offset is folded
-    // in too, so two identical windows at different positions cannot cancel.
-    let mut buf = vec![0u8; WINDOW as usize];
-    let last_start = size - WINDOW;
-    for i in 0..SAMPLES {
-        let offset = last_start * i / (SAMPLES - 1);
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        file.read_exact(&mut buf).ok()?;
-        h = fnv1a(h, &offset.to_le_bytes());
-        h = fnv1a(h, &buf);
-    }
-    Some(h)
+/// Uncached SHA-256 of a source file's full contents (see [`DigestCache`]).
+#[cfg(test)]
+fn file_content_identity(path: &Path) -> Option<ContentDigest> {
+    DigestCache::ephemeral().digest(path)
 }
 
 impl MultiFastaProvider {
@@ -643,7 +600,25 @@ impl MultiFastaProvider {
     /// `from_directory`, `from_directories`, and `with_cdot` all funnel
     /// through here.
     fn from_prepared(prepared: PreparedIndex) -> Self {
-        let mut provider = Self {
+        let mut provider =
+            Self::from_prepared_with_region_cache(prepared, new_sequence_region_cache());
+        // Opt-in prepared 2-bit sequence store (see `reference::sequence_store`).
+        // `FERRO_SEQUENCE_STORE=<path>` loads that sidecar when it matches this
+        // index, building it once if absent or stale. Failure is non-fatal: the
+        // FASTA-text path is used unchanged.
+        if let Ok(path) = std::env::var("FERRO_SEQUENCE_STORE") {
+            provider.enable_sequence_store(Path::new(&path));
+        }
+        provider
+    }
+
+    /// Initialize the text provider with an explicit cache, without consulting
+    /// environment-selected stores. The ordinary constructor applies those later.
+    fn from_prepared_with_region_cache(
+        prepared: PreparedIndex,
+        region_cache: Option<SequenceRegionCache>,
+    ) -> Self {
+        Self {
             prepared,
             aliases: build_chromosome_aliases(),
             cdot_mapper: None,
@@ -657,52 +632,80 @@ impl MultiFastaProvider {
             legacy_gene_models: FxHashMap::default(),
             contig_aliases: None,
             ng_hosted: None,
-            region_cache: new_sequence_region_cache(),
+            region_cache,
             sequence_store: None,
-        };
-        // Opt-in prepared 2-bit sequence store (see `reference::sequence_store`).
-        // `FERRO_SEQUENCE_STORE=<path>` loads that sidecar when it matches this
-        // index, building it once if absent or stale. Failure is non-fatal: the
-        // FASTA-text path is used unchanged.
-        if let Ok(path) = std::env::var("FERRO_SEQUENCE_STORE") {
-            provider.enable_sequence_store(Path::new(&path));
+            exact_validation: RecordValidationCache::default(),
         }
-        provider
     }
 
-    /// `(name, length)` for every indexed record, the input to
-    /// [`Self::sequence_fingerprint`] and to the store builder.
+    /// `(name, length)` for indexed nucleotide records, the input to
+    /// [`Self::sequence_fingerprint_with`] and to the store builder. Known proteins
+    /// in mixed FASTAs remain available through the text path.
     pub(crate) fn record_name_lengths(&self) -> Vec<(String, u64)> {
         self.prepared
             .records()
+            .filter(|(name, _)| !is_known_protein_accession(name))
             .map(|(n, e)| (n.to_string(), e.length))
             .collect()
     }
 
-    /// Fingerprint tying a written store to this reference. Folds the record set
-    /// (name + length) AND a content-bound identity for each source FASTA and its
-    /// `.fai` (see `file_content_identity`: size, mtime, and a bounded sample of
-    /// the bytes).
+    /// [`Self::sequence_fingerprint_with`] with a throwaway in-memory digest cache.
+    #[cfg(test)]
+    pub(crate) fn sequence_fingerprint(&self) -> Option<u64> {
+        self.sequence_fingerprint_with(&mut DigestCache::ephemeral())
+    }
+
+    /// Fingerprint tying a written store to this reference. Binds each packed
+    /// name to its selected file-table ordinal, basename and FAI geometry. Each
+    /// file contribution jointly hashes its ordinal and basename with the SHA-256
+    /// of its FASTA's and FAI's full contents before the order-independent fold.
+    /// Ordinals follow constructor input order, not persisted manifest IDs;
+    /// relocating the root preserves them when the ordered source layout is
+    /// unchanged. No path is hashed, so a moved or copied reference keeps its
+    /// store; the full-content digests are what stop a store built for a
+    /// *different* reference from being accepted, however closely that reference
+    /// matches in names, sizes, timestamps or geometry.
     ///
     /// The record-set half detects a record added, removed, renamed, or resized;
-    /// the per-file content identity detects a **same-length in-place base edit**
-    /// (a corrected base, a soft-mask flip, a swapped assembly with matching
-    /// contig lengths) that the record set alone cannot see — *including* an edit
-    /// that preserves the mtime, which a size+mtime-only stamp would miss. It also
-    /// makes a `FERRO_SEQUENCE_STORE` pointed at a store built for a *different*
-    /// reference fail the fingerprint.
+    /// the content digests detect a base edit, including a same-length,
+    /// same-mtime one. A digest reused from `digests` relies on the file's
+    /// physical state (device, inode, size, mtime, ctime) changing with its
+    /// contents; see [`crate::reference::source_digest`] for where that holds.
     ///
     /// Returns `None` when any backing file's content identity cannot be obtained
     /// (unreadable FASTA or `.fai`): a fingerprint that cannot be computed must
     /// make the caller **skip** the sidecar for the FASTA-text path, never trust a
     /// store it could not validate. This replaces the former `(0, 0)` freshness
     /// sentinel, which left an unreadable file able to keep a matching fingerprint.
-    pub(crate) fn sequence_fingerprint(&self) -> Option<u64> {
+    ///
+    /// Digests are looked up in, and newly computed ones recorded in, `digests`.
+    fn sequence_fingerprint_with(&self, digests: &mut DigestCache) -> Option<u64> {
         let pairs = self.record_name_lengths();
         let refs: Vec<(&str, u64)> = pairs.iter().map(|(n, l)| (n.as_str(), *l)).collect();
         let mut fp = sequence_fingerprint(&refs);
-        // Fold ONLY the files backing the packed records, gathered from
-        // `records()` (which excludes the protein index). Folding every file in
+        let mut file_ids = Vec::with_capacity(pairs.len());
+        for (name, _) in &pairs {
+            let entry = self.prepared.entry(name)?;
+            let path = self.prepared.path_for(entry.file_id)?;
+            // File-set freshness alone cannot distinguish duplicate-accession
+            // winners. Hash each selected source role and geometry WITH its name.
+            let mut selected = sequence_fingerprint(&[(name.as_str(), entry.length)]);
+            let mut hash_bytes = |bytes: &[u8]| {
+                for &byte in bytes {
+                    selected = (selected ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            hash_bytes(&entry.file_id.to_le_bytes());
+            hash_bytes(path.file_name()?.as_encoded_bytes());
+            hash_bytes(&[0]);
+            for value in [entry.offset, entry.line_bases, entry.line_bytes] {
+                hash_bytes(&value.to_le_bytes());
+            }
+            fp = fingerprint_mix(fp, selected);
+            file_ids.push(entry.file_id);
+        }
+        // Fold ONLY the files backing the packed nucleotide records. The
+        // dedicated protein index is excluded. Folding every file in
         // the table (`0..file_count()`) would include protein FASTAs — which the
         // store never packs, and which `from_manifest` appends to the file table
         // *after* the conventional auto-load computes this fingerprint. That made
@@ -712,23 +715,71 @@ impl MultiFastaProvider {
         // Keying on the record-backing files makes write and load agree regardless
         // of when proteins are indexed. `.fai` geometry also determines the decoded
         // bytes, so each backing FASTA's `.fai` is folded too.
-        let mut file_ids: Vec<u32> = self.prepared.records().map(|(_, e)| e.file_id).collect();
         file_ids.sort_unstable();
         file_ids.dedup();
         for id in file_ids {
-            if let Some(path) = self.prepared.path_for(id) {
-                fp = fingerprint_mix(fp, file_content_identity(path)?);
-                let mut fai = path.as_os_str().to_owned();
-                fai.push(".fai");
-                fp = fingerprint_mix(fp, file_content_identity(Path::new(&fai))?);
+            let path = self.prepared.path_for(id)?;
+            let fasta_identity = digests.digest(path)?;
+            let mut fai = path.as_os_str().to_owned();
+            fai.push(".fai");
+            let fai_identity = digests.digest(Path::new(&fai))?;
+            // Bind both identities to this source role before the commutative fold:
+            // exchanging FASTAs between roles must not preserve the stamp.
+            let mut source = 0xcbf2_9ce4_8422_2325u64;
+            let mut hash_bytes = |bytes: &[u8]| {
+                for &byte in bytes {
+                    source = (source ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            hash_bytes(&id.to_le_bytes());
+            hash_bytes(path.file_name()?.as_encoded_bytes());
+            hash_bytes(&[0]);
+            for identity in [fasta_identity, fai_identity] {
+                hash_bytes(&identity);
             }
+            fp = fingerprint_mix(fp, source);
         }
         Some(fp)
     }
 
+    /// Authenticate an indexed nucleotide record before packing or exact reads,
+    /// including store-backed reads and empty probes. Cache only source-bound
+    /// results; a valid packed alphabet does not establish FASTA ownership.
+    fn validate_source_record(
+        &self,
+        name: &str,
+        entry: &FastaIndexEntry,
+    ) -> Result<(), FerroError> {
+        self.exact_validation
+            .validate(name, || {
+                let path = self.prepared.path_for(entry.file_id).ok_or_else(|| {
+                    ValidationFailure::Integrity(FerroError::Io {
+                        msg: format!(
+                            "FASTA index for {name} names unknown file id {}",
+                            entry.file_id
+                        ),
+                    })
+                })?;
+                let file = File::open(path).map_err(read_error)?;
+                validate_record(
+                    &mut BufReader::new(file),
+                    name,
+                    entry.length,
+                    entry.offset,
+                    entry.line_bases,
+                    entry.line_bytes,
+                )
+            })
+            .map_err(|error| match self.prepared.path_for(entry.file_id) {
+                Some(path) => error_context(error, name, path),
+                None => error,
+            })
+    }
+
     /// Build an in-memory 2-bit store over `names`, decoding each record once
     /// through the existing text path (`decode_range`) so the packed bytes are
-    /// byte-identical to what the store will later serve.
+    /// byte-identical to what the store will later serve. Unsupported nucleotide
+    /// bytes are rejected before a sidecar can be published.
     pub(crate) fn pack_records(&self, names: &[&str]) -> Result<PackedSequence, FerroError> {
         // Resolve every entry first, so a missing record fails before any packing
         // and the total base count (hence the packed buffer size) is known up
@@ -743,10 +794,23 @@ impl MultiFastaProvider {
                 .ok_or_else(|| FerroError::ReferenceNotFound {
                     id: name.to_string(),
                 })?;
-            entries.push((name, entry));
+            if !is_known_protein_accession(name) {
+                entries.push((name, entry));
+            }
         }
-        let total_bases: u64 = entries.iter().map(|(_, e)| e.length).sum();
-        let mut packed = PackedSequence::with_capacity(total_bases);
+        // Authenticate every selected record before sizing the packed buffer
+        // from its indexed length, so a malformed index fails as `Io` rather
+        // than overflowing the sum or attempting an unbounded allocation.
+        for (name, entry) in &entries {
+            self.validate_source_record(name, entry)?;
+        }
+        let total_bases = entries
+            .iter()
+            .try_fold(0u64, |total, (_, entry)| total.checked_add(entry.length))
+            .ok_or_else(|| FerroError::Io {
+                msg: "Indexed sequence lengths overflow the sequence store size".to_string(),
+            })?;
+        let mut packed = PackedSequence::with_capacity(total_bases)?;
         for (name, entry) in entries {
             // Decode one record, pack it, and drop its bases before decoding the
             // next. Peak memory is therefore one record's bases plus the packed
@@ -757,6 +821,18 @@ impl MultiFastaProvider {
             } else {
                 self.decode_range(name, &entry, 0, entry.length)?
             };
+            if bytes
+                .iter()
+                .any(|&byte| crate::sequence::complement_base(byte).is_none())
+            {
+                let error = FerroError::Io {
+                    msg: "Unsupported nucleotide byte while packing sequence store".to_string(),
+                };
+                return Err(match self.prepared.path_for(entry.file_id) {
+                    Some(path) => error_context(error, name, path),
+                    None => error,
+                });
+            }
             packed.push_record(name, &bytes);
         }
         Ok(packed)
@@ -789,23 +865,53 @@ impl MultiFastaProvider {
         force: bool,
     ) -> Result<SidecarOutcome, FerroError> {
         let path = reference_dir.join(SEQUENCE_STORE_FILENAME);
+        // A forced rebuild rehashes every source file: a cached digest whose
+        // key survived an edit (a filesystem that does not update ctime) would
+        // otherwise stamp the new bases with the old reference's fingerprint.
+        let mut digests = if force {
+            DigestCache::rehash_for_store(&path)
+        } else {
+            DigestCache::for_store(&path)
+        };
+        let mut fingerprint = None;
         if !force {
             // A fresh matching sidecar already present — keep it. If the source
             // files cannot be fingerprinted, fall through and let the build path
             // report the failure rather than silently keeping a stale sidecar.
-            if let Some(fp) = self.sequence_fingerprint() {
+            fingerprint = self.sequence_fingerprint_with(&mut digests);
+            if let Some(fp) = fingerprint {
                 if let Ok(Some(_)) = MappedSequence::open(&path, fp) {
+                    digests.save();
                     return Ok(SidecarOutcome::Kept(path));
                 }
             }
         }
-        self.build_and_write_sequence_store(&path)?;
+        // Reuse the keep-check fingerprint as the pre-pack one: nothing ran in
+        // between, and a fresh reference's digests are not cached yet, so
+        // recomputing it would hash the whole reference again.
+        let built = self.build_and_write_sequence_store_with(&path, &mut digests, fingerprint);
+        digests.save();
+        built?;
         Ok(SidecarOutcome::Built(path))
     }
 
     /// Pack every indexed record and write the sidecar at `path`, stamped with
     /// this index's fingerprint. Called once to bootstrap the store.
     pub(crate) fn build_and_write_sequence_store(&self, path: &Path) -> Result<(), FerroError> {
+        let mut digests = DigestCache::for_store(path);
+        let built = self.build_and_write_sequence_store_with(path, &mut digests, None);
+        digests.save();
+        built
+    }
+
+    /// [`Self::build_and_write_sequence_store`] with the caller's digest cache
+    /// and, if the caller just computed it, the pre-pack fingerprint.
+    fn build_and_write_sequence_store_with(
+        &self,
+        path: &Path,
+        digests: &mut DigestCache,
+        fingerprint_before: Option<u64>,
+    ) -> Result<(), FerroError> {
         let name_lengths = self.record_name_lengths();
         let names: Vec<&str> = name_lengths.iter().map(|(n, _)| n.as_str()).collect();
         let unfingerprintable = || FerroError::Io {
@@ -816,16 +922,25 @@ impl MultiFastaProvider {
             ),
         };
         // Fingerprint the source BEFORE packing and AGAIN afterwards. `pack_records`
-        // reads the FASTA bytes; the fingerprint samples source contents plus size
-        // and mtime. If a concurrent edit changes the source during the pack, the
+        // reads the FASTA bytes; the fingerprint digests the source contents. A
+        // cached digest is reused only while the file's device, inode, size, mtime
+        // and ctime are unchanged, so an edit during the pack forces a rehash. If a
+        // concurrent edit changes the source during the pack, the
         // two fingerprints differ — the packed bytes are then stale relative to the
         // post-edit source, yet `MappedSequence::open` would accept them against the
         // new fingerprint and serve wrong bases. Refuse to write in that case; the
         // atomic rename only orders the final publish, it does not synchronize the
         // source reads that produced `packed`.
-        let fp_before = self.sequence_fingerprint().ok_or_else(unfingerprintable)?;
+        let fp_before = match fingerprint_before {
+            Some(fp) => fp,
+            None => self
+                .sequence_fingerprint_with(digests)
+                .ok_or_else(unfingerprintable)?,
+        };
         let packed = self.pack_records(&names)?;
-        let fp_after = self.sequence_fingerprint().ok_or_else(unfingerprintable)?;
+        let fp_after = self
+            .sequence_fingerprint_with(digests)
+            .ok_or_else(unfingerprintable)?;
         if fp_before != fp_after {
             return Err(FerroError::Io {
                 msg: format!(
@@ -845,7 +960,10 @@ impl MultiFastaProvider {
     /// text) and load the result. All failures are swallowed with a warning so a
     /// bad sidecar can never brick provider construction — the text path stands.
     fn enable_sequence_store(&mut self, path: &Path) {
-        let Some(fp) = self.sequence_fingerprint() else {
+        let mut digests = DigestCache::for_store(path);
+        let fingerprint = self.sequence_fingerprint_with(&mut digests);
+        digests.save();
+        let Some(fp) = fingerprint else {
             warn!(
                 "cannot fingerprint reference source files; using FASTA text instead of \
                  sequence store {}",
@@ -889,12 +1007,18 @@ impl MultiFastaProvider {
     /// `normalize`/`project` never pays a one-off pack; only `ferro prepare`
     /// writes the sidecar. A no-op when a store is already set (an explicit
     /// `FERRO_SEQUENCE_STORE` wins), when the sidecar is absent, or when it is
-    /// stale — all silent, since the FASTA-text path is a correct fallback.
+    /// stale — all silent, since the FASTA-text path is a correct fallback. The
+    /// only write is the best-effort digest cache beside the store
+    /// ([`crate::reference::source_digest`]), updated when a source file had to
+    /// be hashed.
     fn try_load_sequence_store(&mut self, path: &Path) {
         if self.sequence_store.is_some() || !path.exists() {
             return;
         }
-        let Some(fp) = self.sequence_fingerprint() else {
+        let mut digests = DigestCache::for_store(path);
+        let fingerprint = self.sequence_fingerprint_with(&mut digests);
+        digests.save();
+        let Some(fp) = fingerprint else {
             warn!(
                 "cannot fingerprint reference source files; using FASTA text instead of \
                  sequence store {}",
@@ -972,8 +1096,8 @@ impl MultiFastaProvider {
 
         // Load the conventional sidecar from the primary (first) directory, like
         // `from_directory` does for its single dir. A sidecar built for a different
-        // record set (or living in another dir) fails the fingerprint and falls
-        // back to the text path — never a wrong read.
+        // record set or source selection fails the fingerprint and falls back to
+        // the text path — never a wrong read.
         let mut provider = Self::from_prepared(prepared);
         if let Some(first) = paths.first() {
             provider.try_load_sequence_store(&first.join(SEQUENCE_STORE_FILENAME));
@@ -1994,7 +2118,12 @@ impl MultiFastaProvider {
         // general-index record's bases for a protein lookup.
         if use_sequence_store {
             if let Some(store) = self.sequence_store.as_ref() {
-                if let Some(r) = store.record_index(name) {
+                // A packed record whose span disagrees with the indexed FASTA
+                // length is not this record's bases; read the text path instead.
+                if let Some(r) = store
+                    .record_index(name)
+                    .filter(|&r| store.record_len(r) == entry.length)
+                {
                     let bytes = store.range(r, start, actual_end);
                     return String::from_utf8(bytes).map_err(|e| FerroError::Io {
                         msg: format!("sequence store holds non-UTF8 bytes for {}: {}", name, e),
@@ -2073,12 +2202,21 @@ impl MultiFastaProvider {
         index: u64,
         cache: &SequenceRegionCache,
     ) -> Result<Arc<[u8]>, FerroError> {
-        let key = (entry.file_id, entry.offset, index);
+        let key = SequenceBlockKey {
+            file_id: entry.file_id,
+            record_offset: entry.offset,
+            record_length: entry.length,
+            line_bases: entry.line_bases,
+            line_bytes: entry.line_bytes,
+            block_index: index,
+        };
         if let Some(hit) = cache.get(&key) {
             return Ok(hit);
         }
         let block_start = index * SEQUENCE_BLOCK_BASES;
-        let block_end = (block_start + SEQUENCE_BLOCK_BASES).min(entry.length);
+        let block_end = block_start
+            .saturating_add(SEQUENCE_BLOCK_BASES)
+            .min(entry.length);
         let block: Arc<[u8]> = self
             .decode_range(name, entry, block_start, block_end)?
             .into();
@@ -4309,6 +4447,17 @@ impl ReferenceProvider for MultiFastaProvider {
                 .is_some_and(|cdot| cdot.has_transcript_exact(id))
     }
 
+    /// Only the transcript FASTA's own record for exactly `id` is deposited;
+    /// an exact-version cdot synthesis rebuilds the bases from the genome.
+    /// The record must also pass the ownership check exact reads run, so a
+    /// stale or misdescribed index entry cannot vouch for another record's
+    /// bases.
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        self.prepared
+            .entry(id)
+            .is_some_and(|entry| self.validate_source_record(id, &entry).is_ok())
+    }
+
     fn get_sequence(&self, id: &str, start: u64, end: u64) -> Result<String, FerroError> {
         // A parent (`NG_`/`LRG_`) that has a genomic placement but no FASTA
         // record of its own — e.g. a #728 derived `NG_` — is served by
@@ -4361,6 +4510,90 @@ impl ReferenceProvider for MultiFastaProvider {
         })?;
 
         self.get_sequence_from_index(&resolved, &entry, start, end, true)
+    }
+
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        // own_record accepts only indexed identity and LRG's documented bare/g
+        // spelling, never primary-build aliases or version substitution.
+        let name =
+            self.own_record(accession)
+                .ok_or_else(|| FerroError::GenomicReferenceNotAvailable {
+                    contig: accession.to_string(),
+                    start,
+                    end,
+                })?;
+        let entry =
+            self.prepared
+                .entry(&name)
+                .ok_or_else(|| FerroError::GenomicReferenceNotAvailable {
+                    contig: accession.to_string(),
+                    start,
+                    end,
+                })?;
+        let contextual = |error| match self.prepared.path_for(entry.file_id) {
+            Some(path) => error_context(error, &name, path),
+            None => error,
+        };
+        self.validate_source_record(&name, &entry)?;
+        let stored = self
+            .sequence_store
+            .as_ref()
+            .is_some_and(|store| store.record_index(&name).is_some());
+        crate::reference::provider::validate_exact_genomic_range(
+            accession,
+            start,
+            end,
+            entry.length,
+        )?;
+        if start == end {
+            return Ok(String::new());
+        }
+        if !stored {
+            let path = self
+                .prepared
+                .path_for(entry.file_id)
+                .ok_or_else(|| FerroError::Io {
+                    msg: "Exact genomic index names an unavailable file".to_string(),
+                })?;
+            let file_length = std::fs::metadata(path)
+                .map_err(|error| {
+                    contextual(FerroError::Io {
+                        msg: error.to_string(),
+                    })
+                })?
+                .len();
+            // A cache miss decodes whole blocks, not just the requested bases.
+            // Validate the same expanded window before unchecked decoder arithmetic.
+            let (decode_start, decode_end) = if self.region_cache.is_some() {
+                let first = start / SEQUENCE_BLOCK_BASES * SEQUENCE_BLOCK_BASES;
+                let last = (end - 1) / SEQUENCE_BLOCK_BASES * SEQUENCE_BLOCK_BASES;
+                (
+                    first,
+                    last.saturating_add(SEQUENCE_BLOCK_BASES).min(entry.length),
+                )
+            } else {
+                (start, end)
+            };
+            crate::reference::provider::validate_exact_fasta_layout(
+                decode_start,
+                decode_end,
+                entry.offset,
+                entry.line_bases,
+                entry.line_bytes,
+                file_length,
+            )
+            .map_err(contextual)?;
+        }
+        let sequence = self
+            .get_sequence_from_index(&name, &entry, start, end, true)
+            .map_err(contextual)?;
+        crate::reference::provider::check_exact_genomic_read(sequence, end - start)
+            .map_err(contextual)
     }
 
     fn has_genomic_data(&self) -> bool {
@@ -4447,6 +4680,18 @@ impl ReferenceProvider for MultiFastaProvider {
     }
 }
 
+/// Recognize protein accessions without inspecting sequence bytes. The general
+/// coordinate-class oracle omits XP/YP, which the protein-reference paths also
+/// recognize. Unknown custom names remain nucleotide candidates and fail closed
+/// on invalid bases; arbitrary custom proteins need explicit protein provenance.
+fn is_known_protein_accession(name: &str) -> bool {
+    let Ok(("", accession)) = crate::hgvs::parser::accession::parse_accession(name) else {
+        return false;
+    };
+    matches!(accession.prefix.as_ref(), "NP" | "XP" | "YP")
+        || accession.inferred_variant_type() == Some("p")
+}
+
 /// Returns `true` for a bare LRG genomic accession (`LRG_<N>` with `N` a
 /// non-empty run of ASCII digits and no trailing `t<k>`/`p<k>` selector). These
 /// denote the LRG genomic sequence, whose FASTA record is suffixed `g`
@@ -4524,6 +4769,106 @@ mod tests {
     /// Tests pass it so their per-build expectations stay pinned to the heuristic.
     fn heuristic_infer(acc: &crate::hgvs::variant::Accession) -> Option<&'static str> {
         crate::liftover::aliases::infer_genome_build_from_accession(acc)
+    }
+
+    #[test]
+    fn multi_fasta_exact_reads_ignore_legacy_blocks_with_different_index_geometry() {
+        fn provider_with_fixture_cache(dir: &Path) -> MultiFastaProvider {
+            let prepared = PreparedIndex::from_dirs(&[dir]).unwrap();
+            MultiFastaProvider::from_prepared_with_region_cache(
+                prepared,
+                Some(SequenceRegionCache::new(2 * SEQUENCE_BLOCK_BASES as usize)),
+            )
+        }
+
+        let mut sequence = vec![b'A'; 30_000];
+        // Under 4/6 geometry, block 1 starts at actual base 9831. Under 3/5
+        // geometry it starts at base 10922. Both must differ from true base 8192.
+        sequence[9831] = b'C';
+        sequence[10922] = b'C';
+        let mut failures = Vec::new();
+        for (case, bad_length, bad_bases, bad_bytes, start, end, legacy_base) in [
+            ("length", 2, 4, 5, 0, 4, "A"),
+            ("line_bases", sequence.len(), 3, 5, 8192, 8193, "C"),
+            ("line_bytes", sequence.len(), 4, 6, 8192, 8193, "C"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("genome.fa");
+            let mut data = String::from(">NC_000001.11\n");
+            let offset = data.len();
+            for chunk in sequence.chunks(4) {
+                data.push_str(std::str::from_utf8(chunk).unwrap());
+                data.push('\n');
+            }
+            std::fs::write(&path, data).unwrap();
+            std::fs::write(
+                dir.path().join("genome.fa.fai"),
+                format!(
+                    "NC_000001.10\t{bad_length}\t{offset}\t{bad_bases}\t{bad_bytes}\nNC_000001.11\t{}\t{offset}\t4\t5\n",
+                    sequence.len()
+                ),
+            )
+            .unwrap();
+            let expected = std::str::from_utf8(&sequence[start as usize..end as usize]).unwrap();
+            let cold = provider_with_fixture_cache(dir.path());
+            assert_eq!(
+                cold.get_genomic_sequence_exact("NC_000001.11", start, end)
+                    .unwrap(),
+                expected,
+                "{case}: authentic exact read must succeed before ordinary warming"
+            );
+            let warmed = provider_with_fixture_cache(dir.path());
+            assert_eq!(
+                warmed
+                    .get_sequence("NC_000001.10", start, start + 1)
+                    .unwrap(),
+                legacy_base,
+                "{case}: the corrupt legacy entry must actually decode and warm a block"
+            );
+            assert!(
+                warmed.region_cache.as_ref().unwrap().held_bytes() > 0,
+                "{case}: the legacy read must populate the cache"
+            );
+            let result = warmed.get_genomic_sequence_exact("NC_000001.11", start, end);
+            match result {
+                Ok(bases) if bases == expected => {}
+                other => failures.push(format!("{case}: exact read after legacy warm: {other:?}")),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "decoded cache layout collisions: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn exact_reads_reject_corrupt_geometry_before_cached_or_uncached_reads() {
+        for line_bytes in [u64::MAX, 100] {
+            for cached in [false, true] {
+                let dir = tempdir().unwrap();
+                std::fs::write(dir.path().join("genome.fa"), ">NC_000001.10\nACGT\n").unwrap();
+                std::fs::write(
+                    dir.path().join("genome.fa.fai"),
+                    format!("NC_000001.10\t4\t14\t1\t{line_bytes}\n"),
+                )
+                .unwrap();
+                let mut provider = MultiFastaProvider::from_directory(dir.path()).unwrap();
+                provider.region_cache = cached.then(|| SequenceRegionCache::new(1024));
+                // The first base is in-file, but an exact read must reject the
+                // record's corrupt geometry even before a narrow uncached read.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    provider.get_genomic_sequence_exact("NC_000001.10", 0, 1)
+                }));
+                assert!(
+                    matches!(result, Ok(Err(FerroError::Io { .. }))),
+                    "cached={cached} line_bytes={line_bytes}: {result:?}"
+                );
+                assert!(matches!(
+                    provider.get_genomic_sequence_exact("NC_000001.10", 0, 4),
+                    Err(FerroError::Io { .. })
+                ));
+            }
+        }
     }
 
     // ----------------------------------------------------------------------
@@ -5363,7 +5708,7 @@ mod tests {
     /// Finding (CodeRabbit review, PR #2227): the old `(0, 0)` freshness sentinel
     /// let an unreadable source file keep a matching fingerprint. A file whose
     /// content identity cannot be obtained now yields `None`, so
-    /// [`MultiFastaProvider::sequence_fingerprint`] returns `None` and the caller
+    /// `MultiFastaProvider::sequence_fingerprint` returns `None` and the caller
     /// skips the sidecar for the text path rather than trusting a stale store.
     #[test]
     fn content_identity_is_none_for_an_unreadable_file_and_tracks_content() {
@@ -5386,6 +5731,1227 @@ mod tests {
             id_a, id_b,
             "a same-length content edit must change the identity"
         );
+    }
+
+    fn indexed_nucleotide_fixture(dir: &Path, bases: &[u8]) -> MultiFastaProvider {
+        let accession = "NC_000001.11";
+        let header = format!(">{accession}\n");
+        let mut fasta = header.as_bytes().to_vec();
+        fasta.extend_from_slice(bases);
+        fasta.push(b'\n');
+        std::fs::write(dir.join("genome.fa"), fasta).unwrap();
+        std::fs::write(
+            dir.join("genome.fa.fai"),
+            format!(
+                "{accession}\t{}\t{}\t{}\t{}\n",
+                bases.len(),
+                header.len(),
+                bases.len(),
+                bases.len() + 1
+            ),
+        )
+        .unwrap();
+        MultiFastaProvider::from_prepared_with_region_cache(
+            PreparedIndex::from_dirs(&[dir]).unwrap(),
+            None,
+        )
+    }
+
+    #[test]
+    fn stored_exact_reads_validate_nucleotides_including_empty_probes() {
+        let mut failures = Vec::new();
+        for (bases, valid) in [(&b"A\0GT"[..], false), (&b"ACGTURYSWKMBDHVN"[..], true)] {
+            let dir = tempdir().unwrap();
+            let text = indexed_nucleotide_fixture(dir.path(), bases);
+            let fingerprint = text.sequence_fingerprint().unwrap();
+            let path = dir.path().join(SEQUENCE_STORE_FILENAME);
+            // Model an already-existing matching sidecar, independent of the
+            // current production packer's input checks.
+            PackedSequence::from_named_records(&[("NC_000001.11", bases)])
+                .write(&path, fingerprint)
+                .unwrap();
+            for explicit in [false, true] {
+                let mut provider = MultiFastaProvider::from_prepared_with_region_cache(
+                    PreparedIndex::from_dirs(&[dir.path()]).unwrap(),
+                    None,
+                );
+                if explicit {
+                    provider.enable_sequence_store(&path);
+                } else {
+                    provider.try_load_sequence_store(&path);
+                }
+                if valid {
+                    assert!(
+                        provider.has_sequence_store(),
+                        "supported sidecar must be used"
+                    );
+                    assert_eq!(
+                        provider
+                            .get_genomic_sequence_exact("NC_000001.11", 0, bases.len() as u64)
+                            .unwrap()
+                            .as_bytes(),
+                        bases
+                    );
+                    assert_eq!(
+                        provider
+                            .get_genomic_sequence_exact("NC_000001.11", 0, 0)
+                            .unwrap(),
+                        ""
+                    );
+                } else {
+                    for (start, end) in [(1, 2), (0, 0)] {
+                        let result =
+                            provider.get_genomic_sequence_exact("NC_000001.11", start, end);
+                        if !matches!(result, Err(FerroError::Io { .. })) {
+                            failures
+                                .push(format!("explicit={explicit} {start}..{end}: {result:?}"));
+                        }
+                    }
+                    if provider.has_sequence_store() {
+                        failures.push(format!(
+                            "explicit={explicit}: invalid sidecar was installed"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "stored invalid bytes: {failures:?}");
+    }
+
+    /// A matching sidecar whose packed bases are a valid alphabet still cannot
+    /// vouch for FASTA bytes that are not: exact reads (and empty probes)
+    /// authenticate the FASTA record with the store installed.
+    #[test]
+    fn installed_store_does_not_vouch_for_invalid_fasta_bytes() {
+        let dir = tempdir().unwrap();
+        let text = indexed_nucleotide_fixture(dir.path(), b"A\0GT");
+        let path = dir.path().join(SEQUENCE_STORE_FILENAME);
+        PackedSequence::from_named_records(&[("NC_000001.11", &b"AAGT"[..])])
+            .write(&path, text.sequence_fingerprint().unwrap())
+            .unwrap();
+        for explicit in [false, true] {
+            let mut provider = MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(&[dir.path()]).unwrap(),
+                None,
+            );
+            if explicit {
+                provider.enable_sequence_store(&path);
+            } else {
+                provider.try_load_sequence_store(&path);
+            }
+            assert!(provider.has_sequence_store(), "explicit={explicit}");
+            for (start, end) in [(1, 2), (0, 0)] {
+                let result = provider.get_genomic_sequence_exact("NC_000001.11", start, end);
+                assert!(
+                    matches!(result, Err(FerroError::Io { .. })),
+                    "explicit={explicit} {start}..{end}: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// A stamped sidecar whose packed span is shorter than the indexed FASTA
+    /// record is not used for that record; the exact read is served, whole, by
+    /// the validated text path.
+    #[test]
+    fn a_short_packed_span_does_not_serve_the_longer_record() {
+        let dir = tempdir().unwrap();
+        let text = indexed_nucleotide_fixture(dir.path(), b"ACGT");
+        let path = dir.path().join(SEQUENCE_STORE_FILENAME);
+        PackedSequence::from_named_records(&[("NC_000001.11", &b"ACG"[..])])
+            .write(&path, text.sequence_fingerprint().unwrap())
+            .unwrap();
+        let mut provider = MultiFastaProvider::from_prepared_with_region_cache(
+            PreparedIndex::from_dirs(&[dir.path()]).unwrap(),
+            None,
+        );
+        provider.enable_sequence_store(&path);
+        for (start, end, expected) in [(0, 4, "ACGT"), (3, 4, "T"), (0, 3, "ACG")] {
+            assert_eq!(
+                provider
+                    .get_genomic_sequence_exact("NC_000001.11", start, end)
+                    .unwrap(),
+                expected,
+                "{start}..{end}"
+            );
+        }
+    }
+
+    /// Packing authenticates every selected record before it sizes the packed
+    /// buffer from indexed lengths, so lengths that overflow the sum or cannot
+    /// be allocated fail as `Io` instead of panicking or aborting.
+    #[test]
+    fn packing_validates_indexed_lengths_before_sizing_the_store() {
+        for lengths in [vec![u64::MAX], vec![u64::MAX, 1], vec![1, u64::MAX]] {
+            let dir = tempdir().unwrap();
+            let mut fasta = String::new();
+            let mut fai = String::new();
+            let mut names = Vec::new();
+            for (i, length) in lengths.iter().enumerate() {
+                let name = format!("NC_00000{}.1", i + 1);
+                let header = format!(">{name}\n");
+                let offset = fasta.len() + header.len();
+                fasta.push_str(&header);
+                fasta.push_str("A\n");
+                fai.push_str(&format!("{name}\t{length}\t{offset}\t1\t2\n"));
+                names.push(name);
+            }
+            std::fs::write(dir.path().join("genome.fa"), fasta).unwrap();
+            std::fs::write(dir.path().join("genome.fa.fai"), fai).unwrap();
+            let provider = MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(&[dir.path()]).unwrap(),
+                None,
+            );
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let result = provider.pack_records(&names);
+            assert!(
+                matches!(result, Err(FerroError::Io { .. })),
+                "{lengths:?}: {:?}",
+                result.map(|_| ())
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_store_fingerprint_tracks_the_selected_duplicate_source() {
+        let (_, a) =
+            build_provider_with_transcripts(&[("NC_000001.11", "AAAA"), ("NC_UNIQUE_A.1", "GGGG")]);
+        let (_, b) =
+            build_provider_with_transcripts(&[("NC_000001.11", "CCCC"), ("NC_UNIQUE_B.1", "TTTT")]);
+        let provider_for = |dirs: &[&Path]| {
+            MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(dirs).unwrap(),
+                None,
+            )
+        };
+        let original = provider_for(&[a.path(), b.path()]);
+        let reversed_text = provider_for(&[b.path(), a.path()]);
+        assert_eq!(
+            original
+                .get_genomic_sequence_exact("NC_000001.11", 0, 4)
+                .unwrap(),
+            "CCCC"
+        );
+        assert_eq!(
+            reversed_text
+                .get_genomic_sequence_exact("NC_000001.11", 0, 4)
+                .unwrap(),
+            "AAAA",
+            "precondition: reversing directories must actually change the winner"
+        );
+        // Unique records keep BOTH files in the backing-file set in either order.
+        for provider in [&original, &reversed_text] {
+            for name in ["NC_UNIQUE_A.1", "NC_UNIQUE_B.1"] {
+                assert!(provider.prepared.entry(name).is_some());
+            }
+        }
+        let sidecar_dir = tempdir().unwrap();
+        let path = sidecar_dir.path().join(SEQUENCE_STORE_FILENAME);
+        assert!(matches!(
+            original
+                .write_sequence_store_sidecar(sidecar_dir.path(), false)
+                .unwrap(),
+            SidecarOutcome::Built(_)
+        ));
+        let mut same = provider_for(&[a.path(), b.path()]);
+        same.try_load_sequence_store(&path);
+        assert!(
+            same.has_sequence_store(),
+            "the same selection must reuse the store"
+        );
+        assert_eq!(
+            same.get_genomic_sequence_exact("NC_000001.11", 0, 4)
+                .unwrap(),
+            "CCCC"
+        );
+        assert!(matches!(
+            same.write_sequence_store_sidecar(sidecar_dir.path(), false)
+                .unwrap(),
+            SidecarOutcome::Kept(_)
+        ));
+
+        let mut reversed = provider_for(&[b.path(), a.path()]);
+        reversed.try_load_sequence_store(&path);
+        let got = reversed.get_genomic_sequence_exact("NC_000001.11", 0, 4);
+        assert_eq!(
+            got.unwrap(),
+            "AAAA",
+            "must not read the previous winner's packed bases"
+        );
+        assert!(
+            !reversed.has_sequence_store(),
+            "load-only must reject the old selection"
+        );
+        assert_ne!(
+            original.sequence_fingerprint(),
+            reversed.sequence_fingerprint()
+        );
+        reversed.enable_sequence_store(&path);
+        assert!(
+            reversed.has_sequence_store(),
+            "explicit load may rebuild for the new winner"
+        );
+        assert_eq!(
+            reversed
+                .get_genomic_sequence_exact("NC_000001.11", 0, 4)
+                .unwrap(),
+            "AAAA"
+        );
+    }
+
+    #[test]
+    fn relocated_reference_reuses_the_sidecar_with_same_named_sources() {
+        let workspace = tempdir().unwrap();
+        let original_root = workspace.path().join("original");
+        let relocated_root = workspace.path().join("relocated");
+        let records = [("first", "NC_A.1", "ACGT"), ("second", "NC_B.1", "TGCA")];
+        for (directory, name, bases) in records {
+            let dir = original_root.join(directory);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("tx.fna"), format!(">{name}\n{bases}\n")).unwrap();
+            std::fs::write(
+                dir.join("tx.fna.fai"),
+                format!(
+                    "{name}\t{}\t{}\t{}\t{}\n",
+                    bases.len(),
+                    name.len() + 2,
+                    bases.len(),
+                    bases.len() + 1
+                ),
+            )
+            .unwrap();
+        }
+        let provider_for = |root: &Path| {
+            let first = root.join("first");
+            let second = root.join("second");
+            MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(&[first.as_path(), second.as_path()]).unwrap(),
+                None,
+            )
+        };
+        let selected_sources = |provider: &MultiFastaProvider| {
+            records.map(|(_, name, _)| {
+                let entry = provider.prepared.entry(name).unwrap();
+                (
+                    provider
+                        .prepared
+                        .path_for(entry.file_id)
+                        .unwrap()
+                        .to_path_buf(),
+                    (
+                        entry.file_id,
+                        entry.length,
+                        entry.offset,
+                        entry.line_bases,
+                        entry.line_bytes,
+                    ),
+                )
+            })
+        };
+        let source_snapshot = |root: &Path| {
+            let mut paths = Vec::new();
+            for (directory, _, _) in records {
+                for filename in ["tx.fna", "tx.fna.fai"] {
+                    paths.push(root.join(directory).join(filename));
+                }
+            }
+            paths.push(root.join(SEQUENCE_STORE_FILENAME));
+            paths
+                .into_iter()
+                .map(|path| {
+                    let metadata = std::fs::metadata(&path).unwrap();
+                    (
+                        std::fs::read(&path).unwrap(),
+                        metadata.len(),
+                        metadata.modified().unwrap(),
+                        file_content_identity(&path).unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let (fingerprint_before, selected_before) = {
+            let original = provider_for(&original_root);
+            assert!(!original.has_sequence_store());
+            for (_, name, bases) in records {
+                assert_eq!(
+                    original
+                        .get_genomic_sequence_exact(name, 0, bases.len() as u64)
+                        .unwrap(),
+                    bases
+                );
+            }
+            assert!(matches!(
+                original
+                    .write_sequence_store_sidecar(&original_root, false)
+                    .unwrap(),
+                SidecarOutcome::Built(_)
+            ));
+            let mut same = provider_for(&original_root);
+            same.try_load_sequence_store(&original_root.join(SEQUENCE_STORE_FILENAME));
+            assert!(
+                same.has_sequence_store(),
+                "unchanged sources must load the sidecar"
+            );
+            assert!(matches!(
+                same.write_sequence_store_sidecar(&original_root, false)
+                    .unwrap(),
+                SidecarOutcome::Kept(_)
+            ));
+            (
+                original.sequence_fingerprint().unwrap(),
+                selected_sources(&original),
+            )
+        };
+        let snapshot_before = source_snapshot(&original_root);
+
+        // Sibling-root rename preserves the files; no original provider survives it.
+        std::fs::rename(&original_root, &relocated_root).unwrap();
+        assert!(!original_root.exists());
+        assert_eq!(source_snapshot(&relocated_root), snapshot_before);
+        let mut relocated = provider_for(&relocated_root);
+        for ((old_path, old_entry), (new_path, new_entry)) in selected_before
+            .into_iter()
+            .zip(selected_sources(&relocated))
+        {
+            assert!(old_path.is_absolute() && new_path.is_absolute());
+            assert_ne!(
+                old_path, new_path,
+                "canonical source paths must actually change"
+            );
+            assert_eq!(old_path.file_name(), new_path.file_name());
+            assert_eq!(
+                old_entry, new_entry,
+                "source roles and FAI geometry must not change"
+            );
+        }
+        assert_eq!(
+            relocated.sequence_fingerprint().unwrap(),
+            fingerprint_before,
+            "pure relocation must not change sidecar freshness"
+        );
+        relocated.try_load_sequence_store(&relocated_root.join(SEQUENCE_STORE_FILENAME));
+        assert!(
+            relocated.has_sequence_store(),
+            "text fallback must not mask lost sidecar reuse"
+        );
+        assert!(matches!(
+            relocated
+                .write_sequence_store_sidecar(&relocated_root, false)
+                .unwrap(),
+            SidecarOutcome::Kept(_)
+        ));
+        for (_, name, bases) in records {
+            assert_eq!(
+                relocated
+                    .get_genomic_sequence_exact(name, 0, bases.len() as u64)
+                    .unwrap(),
+                bases
+            );
+        }
+        assert_eq!(source_snapshot(&relocated_root), snapshot_before);
+    }
+
+    /// The cache-hit path: once digests are settled, load and build reuse them,
+    /// a copied store plus copied cache still cannot vouch for a different
+    /// reference, and the provider really reads the cache (a planted digest
+    /// changes its fingerprint).
+    #[cfg(unix)]
+    #[test]
+    fn provider_fingerprints_consult_the_settled_digest_cache() {
+        use crate::reference::source_digest::DigestCache;
+
+        let far_future = || std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let workspace = tempdir().unwrap();
+        let source_root = workspace.path().join("source");
+        let foreign_root = workspace.path().join("foreign");
+        let accession = "NC_000001.11";
+        for (root, bases) in [(&source_root, b"AAAA"), (&foreign_root, b"AAAC")] {
+            std::fs::create_dir_all(root).unwrap();
+            drop(indexed_nucleotide_fixture(root, bases));
+        }
+        let modified = std::fs::metadata(source_root.join("genome.fa"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        for root in [&source_root, &foreign_root] {
+            for filename in ["genome.fa", "genome.fa.fai"] {
+                File::options()
+                    .write(true)
+                    .open(root.join(filename))
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+            }
+        }
+        let provider_for = |root: &Path| {
+            MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(&[root]).unwrap(),
+                None,
+            )
+        };
+        let store = source_root.join(SEQUENCE_STORE_FILENAME);
+        let digests_path = source_root.join(format!("{SEQUENCE_STORE_FILENAME}.digests"));
+
+        // Settle the digests, as a run would once the reference sat unchanged.
+        let mut seeded = DigestCache::for_store(&store);
+        for filename in ["genome.fa", "genome.fa.fai"] {
+            seeded
+                .digest_at(&source_root.join(filename), far_future)
+                .unwrap();
+        }
+        seeded.save();
+        let seeded_text = std::fs::read_to_string(&digests_path).unwrap();
+        assert_eq!(seeded_text.lines().count(), 3);
+
+        let source = provider_for(&source_root);
+        assert!(matches!(
+            source
+                .write_sequence_store_sidecar(&source_root, false)
+                .unwrap(),
+            SidecarOutcome::Built(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&digests_path).unwrap(), seeded_text);
+        let mut reloaded = provider_for(&source_root);
+        reloaded.try_load_sequence_store(&store);
+        assert!(reloaded.has_sequence_store(), "cached digests must match");
+        assert_eq!(
+            reloaded
+                .get_genomic_sequence_exact(accession, 3, 4)
+                .unwrap(),
+            "A"
+        );
+
+        // Copy both the store and its cache beside the foreign reference.
+        for suffix in ["", ".digests"] {
+            std::fs::copy(
+                source_root.join(format!("{SEQUENCE_STORE_FILENAME}{suffix}")),
+                foreign_root.join(format!("{SEQUENCE_STORE_FILENAME}{suffix}")),
+            )
+            .unwrap();
+        }
+        let mut foreign = provider_for(&foreign_root);
+        foreign.try_load_sequence_store(&foreign_root.join(SEQUENCE_STORE_FILENAME));
+        assert!(!foreign.has_sequence_store());
+        assert_eq!(
+            foreign.get_genomic_sequence_exact(accession, 3, 4).unwrap(),
+            "C"
+        );
+
+        // Plant a wrong digest for the source FASTA's current state.
+        let real_hex: String = file_content_identity(&source_root.join("genome.fa"))
+            .unwrap()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(seeded_text.contains(&real_hex));
+        std::fs::write(
+            &digests_path,
+            seeded_text.replace(&real_hex, &"07".repeat(32)),
+        )
+        .unwrap();
+        let mut planted = provider_for(&source_root);
+        planted.try_load_sequence_store(&store);
+        assert!(
+            !planted.has_sequence_store(),
+            "the provider must take the FASTA digest from the cache"
+        );
+    }
+
+    /// `--force` rebuilds from freshly hashed sources: a planted digest for the
+    /// FASTA's current state is neither used to stamp the store nor kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_rebuild_ignores_cached_digests() {
+        use crate::reference::source_digest::DigestCache;
+
+        let far_future = || std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let workspace = tempdir().unwrap();
+        let root = workspace.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        drop(indexed_nucleotide_fixture(&root, b"AAAA"));
+        let store = root.join(SEQUENCE_STORE_FILENAME);
+        let digests_path = root.join(format!("{SEQUENCE_STORE_FILENAME}.digests"));
+        let mut seeded = DigestCache::for_store(&store);
+        for filename in ["genome.fa", "genome.fa.fai"] {
+            seeded.digest_at(&root.join(filename), far_future).unwrap();
+        }
+        seeded.save();
+        let real_hex: String = file_content_identity(&root.join("genome.fa"))
+            .unwrap()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let seeded_text = std::fs::read_to_string(&digests_path).unwrap();
+        assert!(seeded_text.contains(&real_hex));
+        std::fs::write(
+            &digests_path,
+            seeded_text.replace(&real_hex, &"07".repeat(32)),
+        )
+        .unwrap();
+
+        let provider = MultiFastaProvider::from_prepared_with_region_cache(
+            PreparedIndex::from_dirs(&[&root]).unwrap(),
+            None,
+        );
+        assert!(matches!(
+            provider.write_sequence_store_sidecar(&root, true).unwrap(),
+            SidecarOutcome::Built(_)
+        ));
+        let mut reloaded = MultiFastaProvider::from_prepared_with_region_cache(
+            PreparedIndex::from_dirs(&[&root]).unwrap(),
+            None,
+        );
+        assert!(
+            !std::fs::read_to_string(&digests_path)
+                .unwrap()
+                .contains(&"07".repeat(32)),
+            "a forced rebuild must not keep the digests it ignored"
+        );
+        reloaded.try_load_sequence_store(&store);
+        assert!(
+            reloaded.has_sequence_store(),
+            "the forced store must carry the real fingerprint"
+        );
+    }
+
+    #[test]
+    fn foreign_immutable_reference_rejects_a_sidecar_with_matching_samples() {
+        use std::fs::FileTimes;
+
+        let workspace = tempdir().unwrap();
+        let source_root = workspace.path().join("source");
+        let relocated_root = workspace.path().join("relocated");
+        let foreign_root = workspace.path().join("foreign");
+        let accession = "NC_000001.11";
+        let file_length = 1usize << 20;
+        let changed_file_offset = 100_000;
+        let header_length = format!(">{accession}\n").len();
+        let changed_base = changed_file_offset - header_length;
+        let source_bases = vec![b'A'; file_length - header_length - 1];
+        let mut foreign_bases = source_bases.clone();
+        foreign_bases[changed_base] = b'C';
+        for (root, bases) in [
+            (&source_root, source_bases.as_slice()),
+            (&foreign_root, foreign_bases.as_slice()),
+        ] {
+            std::fs::create_dir_all(root).unwrap();
+            drop(indexed_nucleotide_fixture(root, bases));
+        }
+        // Finish all metadata setup before any provider serving these sources exists.
+        let modified = std::fs::metadata(source_root.join("genome.fa"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        for root in [&source_root, &foreign_root] {
+            for filename in ["genome.fa", "genome.fa.fai"] {
+                File::options()
+                    .write(true)
+                    .open(root.join(filename))
+                    .unwrap()
+                    .set_times(FileTimes::new().set_modified(modified))
+                    .unwrap();
+            }
+        }
+        let snapshot = |root: &Path| {
+            ["genome.fa", "genome.fa.fai"].map(|filename| {
+                let path = root.join(filename);
+                let metadata = std::fs::metadata(&path).unwrap();
+                (
+                    std::fs::read(&path).unwrap(),
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                    file_content_identity(&path).unwrap(),
+                )
+            })
+        };
+        let source_before = snapshot(&source_root);
+        let foreign_before = snapshot(&foreign_root);
+        assert_eq!(source_before[0].1, file_length as u64);
+        for (source, foreign) in source_before.iter().zip(&foreign_before) {
+            assert_eq!(source.1, foreign.1, "source sizes must match");
+            assert_eq!(source.2, foreign.2, "source mtimes must match");
+        }
+        assert_eq!(source_before[1].0, foreign_before[1].0, "FAIs must match");
+        // The differing byte lies outside every window the former sampled
+        // identity read (head, tail, three evenly spaced 64 KiB windows), so
+        // only a full-content identity can tell the two FASTAs apart.
+        let window = 64 * 1024;
+        let last_start = file_length - window;
+        for i in 0..5 {
+            let start = last_start * i / 4;
+            assert!(!(start..start + window).contains(&changed_file_offset));
+        }
+        assert_ne!(
+            source_before[0].3, foreign_before[0].3,
+            "full-content identities must see the differing base"
+        );
+        let differences: Vec<_> = source_before[0]
+            .0
+            .iter()
+            .zip(&foreign_before[0].0)
+            .enumerate()
+            .filter_map(|(offset, (source, foreign))| (source != foreign).then_some(offset))
+            .collect();
+        assert_eq!(differences, vec![changed_file_offset]);
+        assert_eq!(source_before[0].0[changed_file_offset], b'A');
+        assert_eq!(foreign_before[0].0[changed_file_offset], b'C');
+        let provider_for = |root: &Path| {
+            MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(&[root]).unwrap(),
+                None,
+            )
+        };
+        let geometry = |provider: &MultiFastaProvider| {
+            let entry = provider.prepared.entry(accession).unwrap();
+            (
+                entry.file_id,
+                entry.length,
+                entry.offset,
+                entry.line_bases,
+                entry.line_bytes,
+            )
+        };
+        let range_start = changed_base as u64;
+        let range_end = range_start + 1;
+        let (source_fingerprint, source_path, source_geometry) = {
+            let source = provider_for(&source_root);
+            assert!(!source.has_sequence_store());
+            assert_eq!(
+                source
+                    .get_genomic_sequence_exact(accession, range_start, range_end)
+                    .unwrap(),
+                "A"
+            );
+            assert!(matches!(
+                source
+                    .write_sequence_store_sidecar(&source_root, false)
+                    .unwrap(),
+                SidecarOutcome::Built(_)
+            ));
+            let entry = source.prepared.entry(accession).unwrap();
+            (
+                source.sequence_fingerprint().unwrap(),
+                source
+                    .prepared
+                    .path_for(entry.file_id)
+                    .unwrap()
+                    .to_path_buf(),
+                geometry(&source),
+            )
+        };
+
+        // A real rename must still reuse the same immutable large source and store.
+        std::fs::rename(&source_root, &relocated_root).unwrap();
+        assert!(!source_root.exists());
+        assert_eq!(snapshot(&relocated_root), source_before);
+        {
+            let mut relocated = provider_for(&relocated_root);
+            let entry = relocated.prepared.entry(accession).unwrap();
+            let relocated_path = relocated.prepared.path_for(entry.file_id).unwrap();
+            assert_ne!(relocated_path, source_path.as_path());
+            assert_eq!(relocated_path.file_name(), source_path.file_name());
+            assert_eq!(geometry(&relocated), source_geometry);
+            assert_eq!(
+                relocated.sequence_fingerprint().unwrap(),
+                source_fingerprint
+            );
+            relocated.try_load_sequence_store(&relocated_root.join(SEQUENCE_STORE_FILENAME));
+            assert!(
+                relocated.has_sequence_store(),
+                "true relocation must reuse the store"
+            );
+            assert!(matches!(
+                relocated
+                    .write_sequence_store_sidecar(&relocated_root, false)
+                    .unwrap(),
+                SidecarOutcome::Kept(_)
+            ));
+            assert_eq!(
+                relocated
+                    .get_genomic_sequence_exact(accession, range_start, range_end)
+                    .unwrap(),
+                "A"
+            );
+        }
+        let foreign_sidecar = foreign_root.join(SEQUENCE_STORE_FILENAME);
+        std::fs::copy(
+            relocated_root.join(SEQUENCE_STORE_FILENAME),
+            &foreign_sidecar,
+        )
+        .unwrap();
+        let mut foreign = provider_for(&foreign_root);
+        let entry = foreign.prepared.entry(accession).unwrap();
+        let foreign_path = foreign.prepared.path_for(entry.file_id).unwrap();
+        assert_ne!(foreign_path, source_path.as_path());
+        assert_eq!(foreign_path.file_name(), source_path.file_name());
+        assert_eq!(geometry(&foreign), source_geometry);
+        assert!(!foreign.has_sequence_store());
+        // Warm source validation with the correct text base before installing a store.
+        assert_eq!(
+            foreign
+                .get_genomic_sequence_exact(accession, range_start, range_end)
+                .unwrap(),
+            "C"
+        );
+        foreign.try_load_sequence_store(&foreign_sidecar);
+        let installed_foreign_store = foreign.has_sequence_store();
+        let base = foreign
+            .get_genomic_sequence_exact(accession, range_start, range_end)
+            .unwrap();
+        assert_eq!(
+            (installed_foreign_store, base.as_str()),
+            (false, "C"),
+            "matching samples must not authorize an immutable foreign source's packed bases"
+        );
+        assert!(matches!(
+            foreign
+                .write_sequence_store_sidecar(&foreign_root, false)
+                .unwrap(),
+            SidecarOutcome::Built(_)
+        ));
+        let mut rebuilt = provider_for(&foreign_root);
+        rebuilt.try_load_sequence_store(&foreign_sidecar);
+        assert!(
+            rebuilt.has_sequence_store(),
+            "the rebuilt store must actually load"
+        );
+        assert_eq!(
+            rebuilt
+                .get_genomic_sequence_exact(accession, range_start, range_end)
+                .unwrap(),
+            "C"
+        );
+        assert!(matches!(
+            rebuilt
+                .write_sequence_store_sidecar(&foreign_root, false)
+                .unwrap(),
+            SidecarOutcome::Kept(_)
+        ));
+        assert_eq!(snapshot(&relocated_root), source_before);
+        assert_eq!(snapshot(&foreign_root), foreign_before);
+    }
+
+    #[test]
+    fn exchanged_fasta_sources_invalidate_the_sidecar_with_valid_ownership() {
+        let (_, a) = build_provider_with_transcripts(&[("NC_A.1", "AAAA"), ("NC_B.1", "CCCC")]);
+        let (_, b) = build_provider_with_transcripts(&[("NC_A.1", "GGGG"), ("NC_B.1", "TTTT")]);
+        // Both physical FASTAs contain both accessions with identical geometry,
+        // but each partial FAI selects only one. Ownership survives an exchange.
+        for (dir, name) in [(a.path(), "NC_A.1"), (b.path(), "NC_B.1")] {
+            let fai_path = dir.join("tx.fna.fai");
+            let index = std::fs::read_to_string(&fai_path).unwrap();
+            let selected = index
+                .lines()
+                .find(|line| line.split('\t').next() == Some(name))
+                .unwrap();
+            std::fs::write(fai_path, format!("{selected}\n")).unwrap();
+        }
+        let provider_for = || {
+            MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(&[a.path(), b.path()]).unwrap(),
+                None,
+            )
+        };
+        let sidecar_dir = tempdir().unwrap();
+        let path = sidecar_dir.path().join(SEQUENCE_STORE_FILENAME);
+        let fingerprint_before;
+        {
+            let original = provider_for();
+            assert_eq!(
+                original.get_genomic_sequence_exact("NC_A.1", 0, 4).unwrap(),
+                "AAAA"
+            );
+            assert_eq!(
+                original.get_genomic_sequence_exact("NC_B.1", 0, 4).unwrap(),
+                "TTTT"
+            );
+            fingerprint_before = original.sequence_fingerprint().unwrap();
+            original
+                .write_sequence_store_sidecar(sidecar_dir.path(), false)
+                .unwrap();
+            let mut same = provider_for();
+            same.try_load_sequence_store(&path);
+            assert!(
+                same.has_sequence_store(),
+                "unchanged sources must reuse the sidecar"
+            );
+            assert!(matches!(
+                same.write_sequence_store_sidecar(sidecar_dir.path(), false)
+                    .unwrap(),
+                SidecarOutcome::Kept(_)
+            ));
+        }
+
+        // Exchange whole files between provider lifetimes. Renaming preserves
+        // the source mtimes, so the individual file identities only trade places.
+        let fasta_a = a.path().join("tx.fna");
+        let fasta_b = b.path().join("tx.fna");
+        let identity_a = file_content_identity(&fasta_a).unwrap();
+        let identity_b = file_content_identity(&fasta_b).unwrap();
+        let mtime_a = std::fs::metadata(&fasta_a).unwrap().modified().unwrap();
+        let mtime_b = std::fs::metadata(&fasta_b).unwrap().modified().unwrap();
+        let exchange = sidecar_dir.path().join("exchange.fna");
+        std::fs::rename(&fasta_a, &exchange).unwrap();
+        std::fs::rename(&fasta_b, &fasta_a).unwrap();
+        std::fs::rename(&exchange, &fasta_b).unwrap();
+        assert_eq!(
+            std::fs::metadata(&fasta_a).unwrap().modified().unwrap(),
+            mtime_b
+        );
+        assert_eq!(
+            std::fs::metadata(&fasta_b).unwrap().modified().unwrap(),
+            mtime_a
+        );
+        assert_eq!(file_content_identity(&fasta_a), Some(identity_b));
+        assert_eq!(file_content_identity(&fasta_b), Some(identity_a));
+
+        let text = provider_for();
+        assert_eq!(
+            text.get_genomic_sequence_exact("NC_A.1", 0, 4).unwrap(),
+            "GGGG"
+        );
+        assert_eq!(
+            text.get_genomic_sequence_exact("NC_B.1", 0, 4).unwrap(),
+            "CCCC"
+        );
+        let mut reloaded = provider_for();
+        reloaded.try_load_sequence_store(&path);
+        for (name, expected) in [("NC_A.1", "GGGG"), ("NC_B.1", "CCCC")] {
+            assert_eq!(
+                reloaded.get_genomic_sequence_exact(name, 0, 4).unwrap(),
+                expected,
+                "{name}: valid ownership must not authorize pre-exchange packed bases"
+            );
+        }
+        assert!(
+            !reloaded.has_sequence_store(),
+            "exchanged sources must reject the stale store"
+        );
+        assert_ne!(reloaded.sequence_fingerprint().unwrap(), fingerprint_before);
+        reloaded.enable_sequence_store(&path);
+        assert!(
+            reloaded.has_sequence_store(),
+            "explicit loading may rebuild the store"
+        );
+        for (name, expected) in [("NC_A.1", "GGGG"), ("NC_B.1", "CCCC")] {
+            assert_eq!(
+                reloaded.get_genomic_sequence_exact(name, 0, 4).unwrap(),
+                expected
+            );
+        }
+    }
+
+    /// Corrupt only the ownership or geometry, leaving all decoded bytes valid
+    /// nucleotides so an alphabet-only packing check cannot catch the defect.
+    fn unvalidated_store_source_fixture(case: &str) -> tempfile::TempDir {
+        let first = if case == "empty wrong header" {
+            ""
+        } else {
+            "CCGA"
+        };
+        let (_, dir) =
+            build_provider_with_transcripts(&[("NC_000001.10", first), ("NC_000001.11", "AAGT")]);
+        let fasta_path = dir.path().join("tx.fna");
+        let mut data = std::fs::read_to_string(&fasta_path).unwrap();
+        let first_offset = data.find('\n').unwrap() + 1;
+        let mut offset = first_offset;
+        let mut length = first.len();
+        let mut line_bases = first.len();
+        let mut line_bytes = first.len() + 1;
+        match case {
+            "wrong offset" => offset = data.find("AAGT").unwrap(),
+            "wrong header" | "empty wrong header" => {
+                data = data.replacen(">NC_000001.10", ">NC_000001.12", 1);
+            }
+            "false empty" => {
+                length = 0;
+                line_bases = 0;
+                line_bytes = 0;
+            }
+            "short extent" => length = 3,
+            "interior offset" => {
+                offset += 1;
+                length = 3;
+            }
+            "short interior line" => {
+                data = data.replacen("CCGA\n", "ACGT\nCC\nGATC\n", 1);
+                length = 6;
+                line_bases = 4;
+                line_bytes = 5;
+            }
+            _ => panic!("unknown fixture {case}"),
+        }
+        let sibling_offset = data.find("AAGT").unwrap();
+        std::fs::write(&fasta_path, data).unwrap();
+        std::fs::write(
+            dir.path().join("tx.fna.fai"),
+            format!(
+                "NC_000001.10\t{length}\t{offset}\t{line_bases}\t{line_bytes}\nNC_000001.11\t4\t{sibling_offset}\t4\t5\n"
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn sequence_store_packing_rejects_unowned_or_misdescribed_source_records() {
+        let mut failures = Vec::new();
+        for case in [
+            "wrong offset",
+            "wrong header",
+            "empty wrong header",
+            "false empty",
+            "short extent",
+            "interior offset",
+            "short interior line",
+        ] {
+            let dir = unvalidated_store_source_fixture(case);
+            let provider = MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(&[dir.path()]).unwrap(),
+                None,
+            );
+            assert_eq!(
+                provider
+                    .get_genomic_sequence_exact("NC_000001.11", 0, 4)
+                    .unwrap(),
+                "AAGT",
+                "{case}: the correctly named sibling must remain readable"
+            );
+            // A valid sibling packed first must not authorize the bad record,
+            // even when both index rows point at the same physical offset.
+            if !matches!(
+                provider.pack_records(&["NC_000001.11", "NC_000001.10"]),
+                Err(FerroError::Io { .. })
+            ) {
+                failures.push(format!("{case}: pack_records accepted an invalid source"));
+            }
+            if !matches!(
+                provider.write_sequence_store_sidecar(dir.path(), false),
+                Err(FerroError::Io { .. })
+            ) {
+                failures.push(format!("{case}: sidecar writer accepted an invalid source"));
+            }
+            if dir.path().join(SEQUENCE_STORE_FILENAME).exists() {
+                failures.push(format!("{case}: invalid source was published"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "source ownership failures: {failures:?}"
+        );
+    }
+
+    /// A transcript record is deposited only when its index entry owns the
+    /// bases it describes; a misdescribed entry cannot vouch for an authored
+    /// reference base.
+    #[test]
+    fn deposited_transcript_sequence_requires_source_ownership() {
+        for case in [
+            "wrong offset",
+            "wrong header",
+            "false empty",
+            "short extent",
+            "interior offset",
+        ] {
+            let dir = unvalidated_store_source_fixture(case);
+            let provider = MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(&[dir.path()]).unwrap(),
+                None,
+            );
+            assert!(provider.has_transcript_exact("NC_000001.10"), "{case}");
+            assert!(
+                !provider.has_deposited_transcript_sequence("NC_000001.10"),
+                "{case}: a misdescribed record must not count as deposited"
+            );
+            assert!(
+                provider.has_deposited_transcript_sequence("NC_000001.11"),
+                "{case}: the correctly described sibling stays deposited"
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_store_packing_accepts_owned_empty_records() {
+        let (_, dir) =
+            build_provider_with_transcripts(&[("NC_EMPTY.1", ""), ("NC_000001.11", "AAGT")]);
+        let mut provider = MultiFastaProvider::from_prepared_with_region_cache(
+            PreparedIndex::from_dirs(&[dir.path()]).unwrap(),
+            None,
+        );
+        provider
+            .write_sequence_store_sidecar(dir.path(), false)
+            .unwrap();
+        provider.try_load_sequence_store(&dir.path().join(SEQUENCE_STORE_FILENAME));
+        assert!(provider.has_sequence_store());
+        assert_eq!(
+            provider
+                .get_genomic_sequence_exact("NC_EMPTY.1", 0, 0)
+                .unwrap(),
+            ""
+        );
+        assert!(matches!(
+            provider.get_genomic_sequence_exact("NC_EMPTY.1", 0, 1),
+            Err(FerroError::InvalidCoordinates { .. })
+        ));
+        assert_eq!(
+            provider
+                .get_genomic_sequence_exact("NC_000001.11", 0, 4)
+                .unwrap(),
+            "AAGT"
+        );
+    }
+
+    #[test]
+    fn exact_store_reuse_requires_source_ownership_even_for_empty_probes() {
+        let mut failures = Vec::new();
+        for case in [
+            "wrong offset",
+            "wrong header",
+            "empty wrong header",
+            "false empty",
+        ] {
+            let dir = unvalidated_store_source_fixture(case);
+            let provider_for = || {
+                MultiFastaProvider::from_prepared_with_region_cache(
+                    PreparedIndex::from_dirs(&[dir.path()]).unwrap(),
+                    None,
+                )
+            };
+            let text = provider_for();
+            let length = text.prepared.entry("NC_000001.10").unwrap().length;
+            let wrong_bases = if length == 0 { &b""[..] } else { &b"AAGT"[..] };
+            let path = dir.path().join(SEQUENCE_STORE_FILENAME);
+            // Model a matching store written before the builder authenticated
+            // source headers/extents. Its own directory and alphabet are valid.
+            PackedSequence::from_named_records(&[
+                ("NC_000001.10", wrong_bases),
+                ("NC_000001.11", b"AAGT"),
+            ])
+            .write(&path, text.sequence_fingerprint().unwrap())
+            .unwrap();
+            for explicit in [false, true] {
+                let mut provider = provider_for();
+                if explicit {
+                    provider.enable_sequence_store(&path);
+                } else {
+                    provider.try_load_sequence_store(&path);
+                }
+                assert!(
+                    provider.has_sequence_store(),
+                    "{case}: explicit={explicit}: crafted store must be installed before exact reads"
+                );
+                assert_eq!(
+                    provider
+                        .get_genomic_sequence_exact("NC_000001.11", 0, 4)
+                        .unwrap(),
+                    "AAGT",
+                    "{case}: explicit={explicit}: authentic sibling remains readable"
+                );
+                for (start, end) in [(0, 0), (0, length)] {
+                    let result = provider.get_genomic_sequence_exact("NC_000001.10", start, end);
+                    if !matches!(result, Err(FerroError::Io { .. })) {
+                        failures.push(format!(
+                            "{case}: explicit={explicit} {start}..{end}: {result:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "unvalidated store reuse: {failures:?}");
+    }
+
+    #[test]
+    fn mixed_fasta_sidecar_omits_known_proteins_but_keeps_text_reads() {
+        let proteins = [
+            ("LRG_303p1", "MELK"),
+            ("LRG_303p2", "ACGT"),
+            ("NP_000079.2", "MELK"),
+            ("NP_000080.2", "ACGT"),
+            ("XP_000079.2", "MELK"),
+            ("XP_000080.2", "ACGT"),
+            ("YP_000079.2", "MELK"),
+            ("YP_000080.2", "ACGT"),
+            ("ENSP00000256509", "MELK"),
+        ];
+        let mut records = vec![("NC_000001.11", "ACGT"), ("custom_nucleotide", "TGCA")];
+        records.extend_from_slice(&proteins);
+        let (_, dir) = build_provider_with_transcripts(&records);
+        let provider_for = || {
+            MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(&[dir.path()]).unwrap(),
+                None,
+            )
+        };
+        let text = provider_for();
+        for (name, bases) in proteins {
+            assert_eq!(text.get_sequence(name, 0, 4).unwrap(), bases);
+        }
+        text.write_sequence_store_sidecar(dir.path(), false)
+            .expect("known proteins in a mixed FASTA must not abort prepare");
+        let path = dir.path().join(SEQUENCE_STORE_FILENAME);
+        let mapped = MappedSequence::open(&path, text.sequence_fingerprint().unwrap())
+            .unwrap()
+            .unwrap();
+        for (name, _) in proteins {
+            assert!(
+                mapped.record_index(name).is_none(),
+                "protein {name} must not be packed"
+            );
+        }
+        assert!(mapped.record_index("custom_nucleotide").is_some());
+        let mut stored = provider_for();
+        stored.try_load_sequence_store(&path);
+        assert!(stored.has_sequence_store());
+        for (name, bases) in proteins {
+            assert_eq!(stored.get_sequence(name, 0, 4).unwrap(), bases);
+        }
+        assert_eq!(
+            stored
+                .get_genomic_sequence_exact("NC_000001.11", 0, 4)
+                .unwrap(),
+            "ACGT"
+        );
+    }
+
+    #[test]
+    fn mixed_fasta_sidecar_still_rejects_invalid_nucleotide_records() {
+        for nucleotide_name in ["NC_000001.11", "custom_nucleotide"] {
+            let (_, dir) = build_provider_with_transcripts(&[
+                (nucleotide_name, "ACEG"),
+                ("LRG_303p1", "MELK"),
+            ]);
+            let provider = MultiFastaProvider::from_prepared_with_region_cache(
+                PreparedIndex::from_dirs(&[dir.path()]).unwrap(),
+                None,
+            );
+            match provider.write_sequence_store_sidecar(dir.path(), false) {
+                Err(FerroError::Io { msg }) => assert!(
+                    msg.contains(nucleotide_name),
+                    "must reject the invalid nucleotide record, not the legitimate protein: {msg}"
+                ),
+                other => panic!("invalid nucleotide {nucleotide_name} must fail: {other:?}"),
+            }
+            assert!(!dir.path().join(SEQUENCE_STORE_FILENAME).exists());
+            assert_eq!(provider.get_sequence("LRG_303p1", 0, 4).unwrap(), "MELK");
+        }
+    }
+
+    #[test]
+    fn sequence_store_packing_rejects_invalid_nucleotide_bytes() {
+        let dir = tempdir().unwrap();
+        let provider = indexed_nucleotide_fixture(dir.path(), b"A\0GT");
+        assert!(
+            matches!(
+                provider.pack_records(&["NC_000001.11"]),
+                Err(FerroError::Io { .. })
+            ),
+            "packing must reject invalid source bytes"
+        );
+        assert!(matches!(
+            provider.write_sequence_store_sidecar(dir.path(), false),
+            Err(FerroError::Io { .. })
+        ));
+        assert!(!dir.path().join(SEQUENCE_STORE_FILENAME).exists());
     }
 
     /// End-to-end P3/P4: a store-backed provider serves every range byte-
@@ -7694,7 +9260,14 @@ NC_000001.11\tRefSeq\tmatch\t9000\t9099\t100\t+\t.\tID=a1;Target=NG_008000.1 1 1
     #[test]
     fn reinserting_the_same_block_counts_its_bytes_once() {
         let cache = SequenceRegionCache::new(SEQUENCE_BLOCK_BASES as usize * 4);
-        let key = (0u32, 12u64, 0u64);
+        let key = SequenceBlockKey {
+            file_id: 0,
+            record_offset: 12,
+            record_length: SEQUENCE_BLOCK_BASES * 2,
+            line_bases: 60,
+            line_bytes: 61,
+            block_index: 0,
+        };
         let block: Arc<[u8]> = vec![b'A'; 1_000].into();
 
         cache.insert(key, Arc::clone(&block));
@@ -7715,7 +9288,13 @@ NC_000001.11\tRefSeq\tmatch\t9000\t9099\t100\t+\t.\tID=a1;Target=NG_008000.1 1 1
         assert_eq!(cache.held_bytes(), 2_500);
 
         // A distinct key still adds, so the subtraction is scoped to replacement.
-        cache.insert((0, 12, 1), Arc::clone(&block));
+        cache.insert(
+            SequenceBlockKey {
+                block_index: 1,
+                ..key
+            },
+            Arc::clone(&block),
+        );
         assert_eq!(cache.held_bytes(), 3_500);
     }
 
@@ -9638,6 +11217,24 @@ NC_000001.11\tRefSeq\tmatch\t9000\t9099\t100\t+\t.\tID=a1;Target=NG_008000.1 1 1
         assert!(!provider.has_transcript_exact("NM_TEST.1"));
         // ...but cdot carries the exact version, so it is version-exact.
         assert!(provider.has_transcript_version_exact("NM_TEST.1"));
+    }
+
+    /// Only a transcript whose exact version the FASTA ships has deposited
+    /// bases: an exact-version cdot synthesis is version-exact but rebuilt
+    /// from the genome, and a sibling version's bases are another transcript.
+    #[test]
+    fn deposited_transcript_sequence_is_the_exact_fasta_record() {
+        use crate::reference::transcript::Strand;
+        let (provider, _kept) = build_provider_with_transcripts(&[("NM_212556.4", "TTTTGGGGCC")]);
+        assert!(provider.has_deposited_transcript_sequence("NM_212556.4"));
+        assert!(!provider.has_deposited_transcript_sequence("NM_212556.2"));
+        assert!(!provider.has_deposited_transcript_sequence("NM_212556"));
+
+        let (mut provider, _kept) = build_provider_with_test_genome();
+        let tx = build_single_exon_synthetic_tx(Strand::Plus);
+        provider.cdot_mapper = Some(CdotMapper::from_transcripts(std::iter::once(&tx)));
+        assert!(provider.has_transcript_version_exact("NM_TEST.1"));
+        assert!(!provider.has_deposited_transcript_sequence("NM_TEST.1"));
     }
 
     #[test]

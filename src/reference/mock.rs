@@ -981,6 +981,43 @@ impl ReferenceProvider for JsonProvider {
         Ok(genomic_seq[start..end].to_string())
     }
 
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        let sequence = self.genomic_sequences.get(accession).ok_or_else(|| {
+            FerroError::GenomicReferenceNotAvailable {
+                contig: accession.to_string(),
+                start,
+                end,
+            }
+        })?;
+        crate::reference::provider::validate_exact_genomic_range(
+            accession,
+            start,
+            end,
+            sequence.len() as u64,
+        )?;
+        let bases = sequence.get(start as usize..end as usize).ok_or_else(|| {
+            FerroError::InvalidCoordinates {
+                msg: "Exact genomic range is not on base boundaries".to_string(),
+            }
+        })?;
+        // An exact read returns nucleotides, one byte per requested base; JSON
+        // text is not validated when loaded, so check the served bases here.
+        if bases
+            .bytes()
+            .any(|byte| crate::sequence::complement_base(byte).is_none())
+        {
+            return Err(FerroError::Io {
+                msg: format!("Exact genomic read of {accession} holds a non-nucleotide byte"),
+            });
+        }
+        Ok(bases.to_string())
+    }
+
     fn has_genomic_data(&self) -> bool {
         !self.genomic_sequences.is_empty()
     }
@@ -1022,6 +1059,16 @@ impl ReferenceProvider for JsonProvider {
 
     fn has_transcript_version_exact(&self, id: &str) -> bool {
         !self.non_version_exact.contains(id)
+    }
+
+    /// A transcript loaded with its own sequence, under exactly `id`, and not
+    /// marked as served from another version.
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        !self.non_version_exact.contains(id)
+            && self
+                .transcripts
+                .get(id)
+                .is_some_and(|tx| tx.id == id && tx.sequence.is_some())
     }
 }
 
@@ -1540,6 +1587,42 @@ mod tests {
                 Ok(_) => panic!("expected a wholly-empty reference file to be rejected"),
             }
         }
+    }
+
+    /// JSON genomic text is not validated on load, so exact reads check that
+    /// the served bytes are nucleotides; valid reads and in-bounds empty ranges
+    /// are unchanged.
+    #[test]
+    fn exact_genomic_reads_refuse_non_nucleotide_json_text() {
+        let mut provider = JsonProvider::new();
+        provider.add_genomic_sequence("NC_ACCENT.1", "A\u{e9}T");
+        provider.add_genomic_sequence("NC_BYTE.1", "A*GT");
+        provider.add_genomic_sequence("NC_VALID.1", "ACGTN");
+        for (accession, start, end) in [("NC_ACCENT.1", 1, 3), ("NC_BYTE.1", 1, 2)] {
+            let result = provider.get_genomic_sequence_exact(accession, start, end);
+            assert!(
+                matches!(result, Err(FerroError::Io { .. })),
+                "{accession} {start}..{end}: {result:?}"
+            );
+        }
+        assert_eq!(
+            provider
+                .get_genomic_sequence_exact("NC_VALID.1", 0, 5)
+                .unwrap(),
+            "ACGTN"
+        );
+        assert_eq!(
+            provider
+                .get_genomic_sequence_exact("NC_BYTE.1", 2, 2)
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            provider
+                .get_genomic_sequence_exact("NC_BYTE.1", 2, 4)
+                .unwrap(),
+            "GT"
+        );
     }
 
     #[test]
