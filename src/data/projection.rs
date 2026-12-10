@@ -119,8 +119,13 @@ pub struct Projector {
 impl Projector {
     /// Create a new projector from a cdot mapper.
     pub fn new(cdot: CdotMapper) -> Self {
+        Self::from_shared(std::sync::Arc::new(cdot))
+    }
+
+    /// Create a projector sharing the full immutable cdot corpus and policies.
+    pub(crate) fn from_shared(cdot: std::sync::Arc<CdotMapper>) -> Self {
         Self {
-            mapper: CoordinateMapper::new(cdot),
+            mapper: CoordinateMapper::from_shared(cdot),
             mane_select: std::collections::HashSet::new(),
             mane_plus_clinical: std::collections::HashSet::new(),
             canonical: std::collections::HashSet::new(),
@@ -292,6 +297,23 @@ mod tests {
     use super::*;
     use crate::data::cdot::CdotTranscript;
     use crate::reference::Strand;
+
+    #[test]
+    fn shared_projector_and_clones_retain_the_original_mapper() {
+        let mapper = std::sync::Arc::new(create_test_mapper());
+        let projector = Projector::from_shared(std::sync::Arc::clone(&mapper));
+        assert!(std::ptr::eq(projector.mapper().cdot(), mapper.as_ref()));
+        let cloned = projector.clone();
+        assert!(std::ptr::eq(cloned.mapper().cdot(), mapper.as_ref()));
+        assert_eq!(
+            projector.project("chr1", 1050).unwrap().projections.len(),
+            Projector::new(create_test_mapper())
+                .project("chr1", 1050)
+                .unwrap()
+                .projections
+                .len()
+        );
+    }
 
     fn create_test_mapper() -> CdotMapper {
         let mut cdot = CdotMapper::new();

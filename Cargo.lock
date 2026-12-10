@@ -1009,6 +1009,7 @@ dependencies = [
  "hgvs",
  "indexmap",
  "indicatif",
+ "libc",
  "log",
  "lru",
  "memchr",

@@ -311,12 +311,15 @@ impl VcfRecord {
             && self.alternate[0].starts_with(&self.reference)
     }
 
-    /// Check if this is a simple deletion
+    /// Check if this is a simple deletion: the ALT base is the shared padding
+    /// base, which precedes the deleted bases, or at `POS=1` (where no base
+    /// precedes them) follows them.
     pub fn is_deletion(&self) -> bool {
         self.alternate.len() == 1
             && self.reference.len() > 1
             && self.alternate[0].len() == 1
-            && self.reference.starts_with(&self.alternate[0])
+            && (self.reference.starts_with(&self.alternate[0])
+                || (self.pos == 1 && self.reference.ends_with(&self.alternate[0])))
     }
 
     /// Check if this is a complex variant (delins, MNV, etc.)
@@ -567,6 +570,19 @@ mod tests {
         assert_eq!(record.variant_type(), "DEL");
         assert_eq!(record.reference, "ATG");
         assert_eq!(record.alternate, vec!["A"]);
+    }
+
+    #[test]
+    fn right_padded_deletion_at_position_one_is_a_deletion() {
+        let mut record = VcfRecord::deletion("chr1", 1, "AC");
+        record.alternate = vec!["C".to_string()];
+        assert!(record.is_deletion());
+        assert!(!record.is_complex());
+        assert_eq!(record.variant_type(), "DEL");
+        // Elsewhere a right-padded REF/ALT pair is not the VCF deletion form.
+        record.pos = 2;
+        assert!(!record.is_deletion());
+        assert_eq!(record.variant_type(), "COMPLEX");
     }
 
     #[test]

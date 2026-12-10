@@ -87,6 +87,8 @@ ahash = { version = "0.8", optional = true }
 pyo3 = { version = "0.28", features = ["abi3-py310"], optional = true }
 memmap2 = "0.9"
 memchr = "2.7"
+# SHA-256 of reference source files, binding the prepared sequence store to its FASTAs.
+sha2 = "0.10"
 ureq = { version = "2.9", optional = true }
 log = "0.4"
 # Core dependencies for prepare/check/commands (now part of main binary)
@@ -306,10 +308,9 @@ anyhow = "1"
 # so the test does not depend on `dev` pulling `web-service` in. Cargo unifies
 # the two for test targets.
 toml = "0.8"
-# Used by examples/build_conformance_snapshot.rs to record a per-entry SHA-256 of
-# the harvested bases (snapshot provenance). Examples have access to
-# dev-dependencies, so this stays out of the runtime dependency tree.
-sha2 = "0.10"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 
 # `test = true` because the target carries `#[cfg(test)]` units pinning the
 # clause-unit definition and the quote checker — the two things the rule
