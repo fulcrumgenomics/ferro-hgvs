@@ -663,7 +663,16 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
 
     /// Convert a genomic variant to VCF.
     fn convert_genome(&self, variant: &GenomeVariant) -> Result<VcfConversionResult, FerroError> {
-        genomic_vcf_record(variant, self.provider, self.genome_build, None)
+        let accession = variant.accession.to_string();
+        // A preserved versioned contig must not borrow a sibling version's bases.
+        // Keep the historical lookup for known human aliases and other families.
+        let exact_accession = (variant.accession.version.is_some()
+            && matches!(variant.accession.prefix.as_ref(), "NC" | "NT" | "NW")
+            && crate::liftover::aliases::default_human_aliases()
+                .refseq_to_ucsc(&accession)
+                .is_none())
+        .then_some(accession.as_str());
+        genomic_vcf_record(variant, self.provider, self.genome_build, exact_accession)
     }
 
     /// Build a VCF record using the shared reference-backed genomic builder.
@@ -705,13 +714,14 @@ pub(crate) fn genomic_hgvs_to_vcf_with_reference<P: ReferenceProvider + ?Sized>(
     genomic_vcf_record(variant, provider, genome_build, Some(&accession))
 }
 
-/// Share allele construction while preserving the public converter's legacy lookup policy.
+/// Share allele construction with opt-in exact reads for identity-sensitive callers.
 fn genomic_vcf_record<P: ReferenceProvider + ?Sized>(
     variant: &GenomeVariant,
     provider: &P,
     genome_build: GenomeBuild,
     exact_accession: Option<&str>,
 ) -> Result<VcfConversionResult, FerroError> {
+    reject_compound_genomic_reference(variant)?;
     let builder = ReferenceVcfBuilder {
         provider,
         genome_build,
@@ -1083,8 +1093,9 @@ impl<P: ReferenceProvider + ?Sized> ReferenceVcfBuilder<'_, P> {
     /// All callers in [`Self::build_vcf_record`] supply genomic coordinates
     /// (the CDS/transcript paths map to genomic before calling), so the bases
     /// are fetched from a genomic record, never a transcript-relative sequence.
-    /// The service's exact mode retains the original genomic accession/version;
-    /// the public converter keeps its historical lookup by output `chrom`.
+    /// Exact mode retains the original genomic accession/version for the service
+    /// and preserved unknown versioned contigs. Other public conversions keep
+    /// their historical lookup by output `chrom`.
     ///
     /// Coordinates are validated (`start >= 1`, `end >= start`) before the
     /// 1-based → 0-based half-open conversion, and the returned slice is
@@ -1116,8 +1127,8 @@ impl<P: ReferenceProvider + ?Sized> ReferenceVcfBuilder<'_, P> {
         // sequence lookup only for missing genomic data. Exact conversion has
         // its own opt-in path and must never make that fallback.
         let bases = if let Some(accession) = self.exact_accession {
-            // The service opts in to exact identity. A failed exact lookup must
-            // never fall back to CHROM aliases, generic reads, or sibling versions.
+            // A failed exact lookup must never fall back to CHROM aliases,
+            // generic reads, or sibling versions.
             self.provider
                 .get_genomic_sequence_exact(accession, zb_start, zb_end)?
         } else {
@@ -1160,6 +1171,7 @@ impl<P: ReferenceProvider + ?Sized> ReferenceVcfBuilder<'_, P> {
 /// guarded, because both read the same field of the same struct: unguarded,
 /// this one lowered `g.10+2C>T` and `g.10C>T` to the same `POS=10` row.
 pub fn genomic_hgvs_to_vcf(variant: &GenomeVariant) -> Result<VcfRecord, FerroError> {
+    reject_compound_genomic_reference(variant)?;
     let interval = &variant.loc_edit.location;
     reject_unresolvable_genomic_position(interval, &variant.to_string())?;
     let edit = variant
@@ -1244,6 +1256,22 @@ pub fn genomic_hgvs_to_vcf(variant: &GenomeVariant) -> Result<VcfRecord, FerroEr
     Ok(VcfRecord::new(chrom, pos, reference, alternate))
 }
 
+/// Refuse a compound genomic reference before either converter chooses CHROM.
+/// Its inner reference has an unresolved coordinate frame; neither copying the
+/// wrapper nor falling back to its inner accession number identifies a contig.
+/// Gene-symbol selectors live on the variant, not in `genomic_context`.
+fn reject_compound_genomic_reference(variant: &GenomeVariant) -> Result<(), FerroError> {
+    if variant.accession.genomic_context.is_some() {
+        return Err(FerroError::ConversionError {
+            msg: format!(
+                "unsupported compound genomic reference {}: cannot convert to VCF without resolving its coordinate frame",
+                variant.accession
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Map a RefSeq chromosome accession to its UCSC chromosome name.
 ///
 /// The primary-assembly `NC_` → UCSC mapping is resolved through the shared,
@@ -1254,9 +1282,9 @@ pub fn genomic_hgvs_to_vcf(variant: &GenomeVariant) -> Result<VcfRecord, FerroEr
 /// table is keyed by the fully versioned accession and carries both GRCh37 and
 /// GRCh38 versions of chr1–22, X, Y, and M (e.g. `NC_012920.1` → `chrM`).
 ///
-/// Accessions the table does not describe (alternate loci `NC_06*`, bacterial
-/// `NZ_`, unplaced scaffolds `NT_`/`NW_`) are returned verbatim; anything else
-/// declines with `None`.
+/// Unknown `NC_`/`NT_`/`NW_` genomic accessions retain their full identity,
+/// including the version, so the VCF contig still names the same sequence.
+/// `NZ_` retains its legacy versionless label; other families decline with `None`.
 fn accession_to_chromosome(accession: &str) -> Option<String> {
     use crate::liftover::aliases::default_human_aliases;
 
@@ -1264,14 +1292,14 @@ fn accession_to_chromosome(accession: &str) -> Option<String> {
         return Some(ucsc.to_string());
     }
 
-    // Non-primary contigs the shared table does not cover are passed through
-    // by accession (without version) so callers retain a usable contig label.
-    let base = accession.split('.').next().unwrap_or(accession);
-    if base.starts_with("NC_06")
-        || base.starts_with("NZ_")
-        || base.starts_with("NT_")
-        || base.starts_with("NW_")
+    if accession.starts_with("NC_") || accession.starts_with("NT_") || accession.starts_with("NW_")
     {
+        return Some(accession.to_string());
+    }
+
+    // Keep the existing NZ_ policy separate from the genomic contig fallback.
+    let base = accession.split('.').next().unwrap_or(accession);
+    if base.starts_with("NZ_") {
         return Some(base.to_string());
     }
 
@@ -1335,6 +1363,55 @@ mod tests {
     use crate::reference::MockProvider;
     use std::str::FromStr;
     use std::sync::OnceLock;
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn issue_2344_private_exact_builder_refuses_compound_genomic_references() {
+        let provider = MockProvider::new();
+        for accession in [
+            "NC_000023.11(LRG_199)",
+            "NW_003315947.1(NG_000007.3)",
+            "NT_167244.2(NM_000088.3)",
+            "NC_007112.7(NM_000088.3)",
+        ] {
+            let input = format!("{accession}:g.2A>G");
+            let HgvsVariant::Genome(variant) = crate::parse_hgvs(&input).unwrap() else {
+                panic!("expected genomic variant");
+            };
+            let result =
+                genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38);
+            assert!(
+                matches!(&result, Err(FerroError::ConversionError { msg }) if msg.contains("compound genomic reference") && msg.contains(accession)),
+                "{input}: {result:?}"
+            );
+        }
+        for (accession, chrom) in [
+            ("NC_007112.7", "NC_007112.7"),
+            ("NT_167244.2", "NT_167244.2"),
+            ("NW_003315947.1", "NW_003315947.1"),
+            ("NC_000023.11(BRCA1)", "chrX"),
+            ("NC_012920.1", "chrM"),
+        ] {
+            let input = format!("{accession}:g.2A>G");
+            let HgvsVariant::Genome(variant) = crate::parse_hgvs(&input).unwrap() else {
+                panic!("expected genomic variant");
+            };
+            let record =
+                genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38)
+                    .unwrap()
+                    .record;
+            assert_eq!(
+                (
+                    record.chrom.as_str(),
+                    record.pos,
+                    record.reference.as_str(),
+                    record.alternate.as_slice()
+                ),
+                (chrom, 2, "A", &["G".to_string()][..]),
+                "{input}"
+            );
+        }
+    }
 
     fn create_test_transcript() -> Transcript {
         Transcript {
@@ -1407,7 +1484,7 @@ mod tests {
 
     #[test]
     fn test_accession_to_chromosome_invalid() {
-        assert_eq!(accession_to_chromosome("NC_000025.11"), None);
+        assert_eq!(accession_to_chromosome("NG_000007.3"), None);
         assert_eq!(accession_to_chromosome(""), None);
         assert_eq!(accession_to_chromosome("invalid"), None);
     }
@@ -1584,21 +1661,24 @@ mod tests {
             accession_to_chromosome("NC_012920.1"),
             Some("chrM".to_string())
         );
-        // An unmapped primary contig accession declines.
-        assert_eq!(accession_to_chromosome("NC_000025.11"), None);
+        // An accession outside the human alias table keeps its own identity.
+        assert_eq!(
+            accession_to_chromosome("NC_000025.11"),
+            Some("NC_000025.11".to_string())
+        );
     }
 
     #[test]
     fn test_accession_to_chromosome_non_primary_passthrough() {
-        // Non-primary contigs the shared table does not cover are returned
-        // verbatim (without version) rather than mapped to a fabricated chrN.
+        // Unknown NC_/NT_/NW_ contigs retain their versions rather than
+        // being mapped to fabricated chromosome names.
         assert_eq!(
             accession_to_chromosome("NW_009646201.1"),
-            Some("NW_009646201".to_string())
+            Some("NW_009646201.1".to_string())
         );
         assert_eq!(
             accession_to_chromosome("NT_167244.2"),
-            Some("NT_167244".to_string())
+            Some("NT_167244.2".to_string())
         );
         assert_eq!(
             accession_to_chromosome("NZ_CP011113.1"),
@@ -1606,7 +1686,7 @@ mod tests {
         );
         assert_eq!(
             accession_to_chromosome("NC_060925.1"),
-            Some("NC_060925".to_string())
+            Some("NC_060925.1".to_string())
         );
     }
 
