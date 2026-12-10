@@ -255,7 +255,10 @@ fn refused_insertion_at_the_transcript_edge_keeps_its_sibling_alt() {
 /// `annotate-vcf` reads the same `HGVS_C` and `CONSEQUENCE` for a VCF record
 /// whichever format the annotation came from, and an intronic insertion's
 /// consequence follows the bases it falls between, not the offsets its
-/// two-flank interval names (#2289).
+/// two-flank interval names (#2289). An insertion inside the splice region is
+/// `splice_region_variant` whether or not it touches the dinucleotide, as a
+/// substitution there is (#2304). This term alone does not separate a
+/// canonical site from the wider region; `ANN` impact does.
 #[test]
 fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
     use ferro_hgvs::vcf::{
@@ -301,25 +304,49 @@ fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
             "NM_000001.1:c.151+1_151+2insT",
             "splice_region_variant",
         ),
-        // Between +2 and +3: the dinucleotide is intact.
+        // Between +2 and +3: the dinucleotide is intact, in the splice region.
         (
             302,
             "A",
             "AT",
             "NM_000001.1:c.151+2_151+3insT",
-            "intron_variant",
+            "splice_region_variant",
         ),
-        // Between +7 and +8: both flanks are intronic, so the converter's
-        // distance-only splice-region result does not make it a splice site.
+        // Between +7 and +8: in the splice region, as a substitution at +7 or
+        // +8 is (#2304).
         (
             307,
             "A",
             "AT",
             "NM_000001.1:c.151+7_151+8insT",
+            "splice_region_variant",
+        ),
+        // Between +30 and +31: past the splice region.
+        (
+            330,
+            "A",
+            "AT",
+            "NM_000001.1:c.151+30_151+31insT",
             "intron_variant",
         ),
-        // The acceptor side: -14/-13 (the acceptor's splice region) is
-        // intronic, -1 and the exon's first base is at the exon edge.
+        // Between +8 and +9: classified by the flank farther from the exon,
+        // which is past the splice region.
+        (
+            308,
+            "A",
+            "AT",
+            "NM_000001.1:c.151+8_151+9insT",
+            "intron_variant",
+        ),
+        // The acceptor side: -8/-7 is in the splice region, -14/-13 is past
+        // it, and -1 and the exon's first base is at the exon edge.
+        (
+            492,
+            "A",
+            "AT",
+            "NM_000001.1:c.152-8_152-7insT",
+            "splice_region_variant",
+        ),
         (
             486,
             "A",
@@ -365,6 +392,88 @@ fn annotate_vcf_insertions_near_a_splice_donor_agree_across_formats() {
         }
         for got in info(&record, INFO_CONSEQUENCE) {
             assert_eq!(got, consequence, "{pos} {reference}>{alt}: CONSEQUENCE");
+        }
+    }
+}
+
+/// An intronic substitution's `CONSEQUENCE` and `ANN` impact come from its
+/// intronic offset, whichever format the annotation came from (#2304): a
+/// `<digit>+1` in the HGVS string (`c.151+10`) does not make it canonical.
+#[test]
+fn annotate_vcf_intronic_substitutions_are_classified_by_offset_across_formats() {
+    use ferro_hgvs::vcf::{
+        percent_decode_info_value, InfoValue, VcfAnnotator, VcfRecord, INFO_ANN,
+    };
+
+    // Exon 1 ends at g.300 (c.151); exon 2 starts at g.500 (c.152).
+    let (gff, gtf) = two_exon_coding_transcript_files();
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+
+    // (VCF POS, HGVS_C, ANN consequence, ANN impact)
+    let cases = [
+        (
+            301,
+            "NM_000001.1:c.151+1A>G",
+            "splice_region_variant",
+            "HIGH",
+        ),
+        (
+            303,
+            "NM_000001.1:c.151+3A>G",
+            "splice_region_variant",
+            "LOW",
+        ),
+        (
+            308,
+            "NM_000001.1:c.151+8A>G",
+            "splice_region_variant",
+            "LOW",
+        ),
+        (310, "NM_000001.1:c.151+10A>G", "intron_variant", "MODIFIER"),
+        (321, "NM_000001.1:c.151+21A>G", "intron_variant", "MODIFIER"),
+        (
+            400,
+            "NM_000001.1:c.151+100A>G",
+            "intron_variant",
+            "MODIFIER",
+        ),
+        (488, "NM_000001.1:c.152-12A>G", "intron_variant", "MODIFIER"),
+        (
+            492,
+            "NM_000001.1:c.152-8A>G",
+            "splice_region_variant",
+            "LOW",
+        ),
+        (479, "NM_000001.1:c.152-21A>G", "intron_variant", "MODIFIER"),
+        (
+            498,
+            "NM_000001.1:c.152-2A>G",
+            "splice_region_variant",
+            "HIGH",
+        ),
+    ];
+    for (pos, hgvs_c, term, impact) in cases {
+        let record = VcfRecord::new(
+            "chr1".to_string(),
+            pos,
+            "A".to_string(),
+            vec!["G".to_string()],
+        );
+        for db in [&db_gff, &db_gtf] {
+            let annotated = VcfAnnotator::new(db)
+                .use_ann_field(true)
+                .annotate(&record)
+                .unwrap();
+            let Some(InfoValue::String(ann)) = annotated.info.get(INFO_ANN) else {
+                panic!("{pos}: expected an ANN string");
+            };
+            let fields: Vec<String> = ann.split('|').map(percent_decode_info_value).collect();
+            assert_eq!(
+                (fields[1].as_str(), fields[2].as_str(), fields[8].as_str()),
+                (term, impact, hgvs_c),
+                "{pos} A>G"
+            );
         }
     }
 }

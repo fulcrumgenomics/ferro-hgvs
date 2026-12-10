@@ -571,6 +571,7 @@ mod trans_mosaic_mixed;
 mod uta_loader_tests;
 mod variantvalidator_tests;
 mod vcf_annotate_shared_edit_builder;
+mod vcf_annotate_splice_consequence;
 mod vcf_to_genomic_hgvs_matrix;
 mod web_service_tests;
 mod weight_bound_worked_examples;

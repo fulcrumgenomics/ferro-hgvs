@@ -45,7 +45,11 @@ pub struct HgvsAnnotation {
     /// Intronic position details if applicable: the first intronic end of
     /// the interval in genomic order, or, for a range covering a canonical
     /// splice site, its covered base nearest the exon (`c.51_52-400del`
-    /// reports `+1`, the donor base it deletes, not `-400`).
+    /// reports `+1`, the donor base it deletes, not `-400`). For another
+    /// range or an insertion this need not be the end `intronic_consequence`
+    /// is taken from, so for a range it, `distance_from_exon` and
+    /// `is_deep_intronic` can differ between a plus- and a minus-strand
+    /// transcript.
     pub intron_position: Option<IntronPosition>,
     /// Predicted intronic consequence if applicable.
     ///
@@ -54,10 +58,9 @@ pub struct HgvsAnnotation {
     /// whole intron with its flanking bases, `c.51_52del`), so this can be set
     /// while `is_intronic` is false and `intron_position` is `None`.
     ///
-    /// `annotate-vcf`'s `CONSEQUENCE` and `ANN` INFO fields read this field
-    /// for a canonical donor or acceptor call on a coding transcript and for
-    /// an intronic insertion; other intronic calls still go through the
-    /// HGVS-string match (#2304).
+    /// A range covering no canonical base takes the consequence of its
+    /// intronic end nearest the exon, so a `c.` range gets the same call on
+    /// both strands.
     pub intronic_consequence: Option<IntronicConsequence>,
 }
 
@@ -415,10 +418,9 @@ impl<'a> VcfToHgvsConverter<'a> {
             self.map_end_to_cds(genomic_end, intron_end)?
         };
 
-        // `edit_intronic_consequence` reads the endpoints in genomic order, so
-        // it runs before `transcript_order`; a range covering a canonical
-        // splice-site base is called canonical from its genomic interval
-        // (#2291).
+        // A range covering a canonical splice-site base is called canonical
+        // from its genomic interval (#2291); otherwise the call does not
+        // depend on the order of the two ends.
         let intronic_consequence =
             edit_intronic_consequence(&edit, cds_start.as_ref(), cds_end.as_ref(), canonical);
         let (cds_start, cds_end) = transcript_order(self.transcript.strand, cds_start, cds_end);
@@ -493,7 +495,7 @@ impl<'a> VcfToHgvsConverter<'a> {
             self.map_end_to_tx(genomic_end, intron_end)?
         };
 
-        // Consequence in genomic order, then orient, as in `create_cds_annotation`.
+        // Consequence, then orient, as in `create_cds_annotation`.
         let intronic_consequence =
             edit_intronic_consequence(&edit, tx_start.as_ref(), tx_end.as_ref(), canonical);
         let (tx_start, tx_end) = transcript_order(self.transcript.strand, tx_start, tx_end);
@@ -854,16 +856,19 @@ fn edit_kind(edit: &NaEdit) -> String {
 trait IntronicFlank {
     /// The intronic offset, or `None` for an exonic position.
     fn intronic_offset(&self) -> Option<i64>;
-    /// The splice consequence of this one position, if it is intronic.
-    fn consequence(&self) -> Option<IntronicConsequence>;
+
+    /// The intronic offset if it states a distance: `None` for an exonic
+    /// position and for an unknown offset (`+?` / `-?`), which states none
+    /// (#1767).
+    fn known_offset(&self) -> Option<i64> {
+        self.intronic_offset()
+            .filter(|&o| !crate::hgvs::parser::position::is_unknown_offset(o))
+    }
 }
 
 impl IntronicFlank for CdsPos {
     fn intronic_offset(&self) -> Option<i64> {
         self.offset.filter(|_| self.is_intronic())
-    }
-    fn consequence(&self) -> Option<IntronicConsequence> {
-        IntronicConsequence::from_cds_pos(self)
     }
 }
 
@@ -871,67 +876,66 @@ impl IntronicFlank for TxPos {
     fn intronic_offset(&self) -> Option<i64> {
         self.offset.filter(|_| self.is_intronic())
     }
-    fn consequence(&self) -> Option<IntronicConsequence> {
-        IntronicConsequence::from_tx_pos(self)
+}
+
+/// The intronic base that stands for an edit when it is placed on a
+/// splice-distance ladder. See [`edit_splice_anchor`] for how it is chosen.
+/// Every caller consults the canonical splice-site call first: a range that
+/// covers a canonical base is canonical from its genomic interval, whatever
+/// its anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpliceAnchor {
+    /// The edit is classified as a change at this signed intronic offset
+    /// (positive on the donor side, negative on the acceptor side). It is
+    /// never an unknown-offset sentinel.
+    Offset(i64),
+    /// An insertion between an exon's terminal base and the intronic base
+    /// next to it (`c.51_51+1insT`): the canonical dinucleotide is intact and
+    /// the insertion is in the splice region, so it has no offset of its own.
+    ExonEdgeInsertion,
+}
+
+impl SpliceAnchor {
+    /// This anchor on ferro's fine-grained splice-distance ladder.
+    fn intronic_consequence(self) -> IntronicConsequence {
+        match self {
+            Self::Offset(offset) => IntronicConsequence::from_splice_site_type(
+                crate::reference::transcript::SpliceSiteType::from_signed_offset(offset),
+            ),
+            Self::ExonEdgeInsertion => IntronicConsequence::SpliceRegionVariant,
+        }
     }
 }
 
-/// The intronic splice consequence of `edit`, whose interval maps to `start`
-/// and `end` on the transcript. `canonical` is the canonical splice-site
-/// consequence of the edit's genomic interval, if it covers a canonical base
-/// (`VcfToHgvsConverter::canonical_splice_site_covered`). `place` computes it
-/// only for a multi-base edit that is neither an identity nor an insertion,
-/// so a single base keeps the per-position ladder below.
+/// The [`SpliceAnchor`] of `edit`, whose interval maps to `start` and `end` on
+/// the transcript, or `None` when no intronic base stands for it. The ends may
+/// come in either order: the rules below do not depend on it, so a `c.` or
+/// `n.` edit gets the same anchor on a plus- and a minus-strand transcript.
 ///
-/// - An identity changes nothing, so it has no consequence.
+/// - An identity changes nothing, so it has none.
 /// - An insertion adds bases *between* its two flanks, so it disrupts a site
 ///   only if the insertion point lies inside it, i.e. only if both flanks do.
-///   With both flanks on the same side of the intron's midpoint, it takes the
-///   consequence of the flank farther from the exon: between +1 and +2 (or -2
-///   and -1) it is a canonical splice-site variant, between +2 and +3 (or -3
-///   and -2) it is not. With the flanks on opposite sides of the midpoint,
-///   the insertion is in neither site, so it is classified one base past its
-///   nearer flank instead (the donor side on a tie). Between an exon's last
-///   base and +1 (or -1 and the exon's first base) the canonical dinucleotide
-///   is left intact and the insertion sits in the splice region, so it is a
-///   `SpliceRegionVariant`. This is VEP's insertion convention: its
-///   splice-site test is an overlap of the inserted interval with the two
-///   intronic bases, which a boundary insertion does not overlap. The rule
-///   does not depend on which flank comes first in genomic order. `canonical`
-///   is not consulted: an insertion's interval names its flanks, which are not
-///   the bases it changes.
-/// - Any other multi-base edit that covers a canonical splice-site base is a
-///   canonical splice-site variant (`canonical`), whichever of its bases that
-///   is (#2291). That includes a range running from an exon into the intron
-///   (`c.50_51+2del`), one whose two ends sit either side of a dinucleotide
-///   (`c.52-3_52-2del` covers -2), and one whose ends are both exonic but which
-///   deletes a whole intron (`c.51_52del`). Reading one end only, as before
-///   #2291, under-called all three.
-/// - Otherwise an edit with no intronic end has no consequence, and one with
-///   an intronic end lies inside one intron without touching a canonical base
-///   and takes the consequence of its first intronic end in genomic order:
-///   the callers pass `start` and `end` before [`transcript_order`] puts them
-///   5' to 3' for a minus-strand transcript. One end stands in for the whole
-///   span, so a range can still be under-called between the non-canonical
-///   tiers (`c.51+6_51+8del` on the minus strand takes `+8`).
-///
-/// When the canonical tier fires on an edit with an intronic end,
-/// `HgvsAnnotation::intron_position` is the covered base of the matched site
-/// nearest its exon, so it names the same intron as the consequence. Otherwise
-/// it describes the first intronic end in genomic order, so for an insertion
-/// it may be the flank nearer to or farther from the exon, depending on the
-/// strand and on whether the insertion is on the donor or the acceptor side.
-/// It can therefore differ from the flank the consequence is taken from. On a
-/// minus-strand transcript, `c.51+1_51+2insA` (donor side) has offset 2, the
-/// farther flank and the one its `SpliceDonorVariant` comes from, while
-/// `c.52-2_52-1insA` (acceptor side) has offset -1, the nearer flank, although
-/// its `SpliceAcceptorVariant` comes from -2.
-fn edit_intronic_consequence<P: IntronicFlank>(
+///   With both flanks on the same side of the intron's midpoint, it is
+///   anchored at the flank farther from the exon: between +1 and +2 (or -2
+///   and -1) that is a canonical base, between +2 and +3 (or -3 and -2) it is
+///   not. With the flanks on opposite sides of the midpoint, the insertion is
+///   in neither site, so it is anchored one base past its nearer flank instead
+///   (the donor side on a tie). Between an exon's last base and +1 (or -1 and
+///   the exon's first base) it is [`SpliceAnchor::ExonEdgeInsertion`]. This is
+///   VEP's insertion convention: its splice-site test is an overlap of the
+///   inserted interval with the two intronic bases, which a boundary insertion
+///   does not overlap. An unknown offset on the chosen flank declines.
+/// - Any other edit is anchored at its intronic end nearest the exon, the
+///   donor side on a tie; an end with an unknown offset is skipped. For a
+///   range inside one intron this is the end that reaches the most severe
+///   band, since every ladder is graded by distance from the exon. A range
+///   that covers a canonical base is not classified from its ends at all: see
+///   [`edit_intronic_consequence`].
+fn edit_splice_anchor<P: IntronicFlank>(
     edit: &NaEdit,
     start: Option<&P>,
     end: Option<&P>,
-    canonical: Option<IntronicConsequence>,
-) -> Option<IntronicConsequence> {
+) -> Option<SpliceAnchor> {
     match edit {
         NaEdit::Identity { .. } => None,
         NaEdit::Insertion { .. } => {
@@ -940,22 +944,19 @@ fn edit_intronic_consequence<P: IntronicFlank>(
                 // Flanks on opposite sides of the intron's midpoint (+2 and -2
                 // in a four-base intron): the insertion point lies between the
                 // donor-side and acceptor-side bases, so inside neither
-                // dinucleotide. Classify it as an insertion just past the
-                // nearer flank on that flank's side, the donor side on a tie.
-                // An unknown offset declines, as it does for one flank.
+                // dinucleotide. Anchor it just past the nearer flank on that
+                // flank's side, the donor side on a tie. An unknown offset
+                // declines, as it does for one flank.
                 (Some(s), Some(e)) if (s > 0) != (e > 0) => {
-                    start.consequence()?;
-                    end.consequence()?;
+                    start.known_offset()?;
+                    end.known_offset()?;
                     let (donor, acceptor) = if s > 0 { (s, e) } else { (e, s) };
                     let nearer = if donor.unsigned_abs() <= acceptor.unsigned_abs() {
                         donor
                     } else {
                         acceptor
                     };
-                    let past = nearer.saturating_add(nearer.signum());
-                    Some(IntronicConsequence::from_splice_site_type(
-                        crate::reference::transcript::SpliceSiteType::from_signed_offset(past),
-                    ))
+                    Some(SpliceAnchor::Offset(nearer.saturating_add(nearer.signum())))
                 }
                 (Some(s), Some(e)) => {
                     let farther = if s.unsigned_abs() >= e.unsigned_abs() {
@@ -963,19 +964,80 @@ fn edit_intronic_consequence<P: IntronicFlank>(
                     } else {
                         end
                     };
-                    farther.consequence()
+                    farther.known_offset().map(SpliceAnchor::Offset)
                 }
-                (Some(_), None) | (None, Some(_)) => Some(IntronicConsequence::SpliceRegionVariant),
+                (Some(_), None) | (None, Some(_)) => Some(SpliceAnchor::ExonEdgeInsertion),
                 (None, None) => None,
             }
         }
-        _ => canonical.or_else(|| {
-            [start, end]
-                .into_iter()
-                .flatten()
-                .find(|p| p.intronic_offset().is_some())
-                .and_then(IntronicFlank::consequence)
-        }),
+        _ => [start, end]
+            .into_iter()
+            .flatten()
+            .filter_map(IntronicFlank::known_offset)
+            .min_by_key(|&o| (o.unsigned_abs(), o < 0))
+            .map(SpliceAnchor::Offset),
+    }
+}
+
+/// The [`SpliceAnchor`] of a `c.` or `n.` variant, read from its typed
+/// interval and edit, or `None` for any other variant. `annotate-vcf` places
+/// the anchor on VEP's splice-region ladder; the converter places the same
+/// anchor on ferro's fine-grained one ([`edit_intronic_consequence`]).
+pub(crate) fn variant_splice_anchor(variant: &HgvsVariant) -> Option<SpliceAnchor> {
+    match variant {
+        HgvsVariant::Cds(v) => edit_splice_anchor(
+            v.loc_edit.edit.inner()?,
+            v.loc_edit.location.start.inner(),
+            v.loc_edit.location.end.inner(),
+        ),
+        HgvsVariant::Tx(v) => edit_splice_anchor(
+            v.loc_edit.edit.inner()?,
+            v.loc_edit.location.start.inner(),
+            v.loc_edit.location.end.inner(),
+        ),
+        _ => None,
+    }
+}
+
+/// The intronic splice consequence of `edit`, whose interval maps to `start`
+/// and `end` on the transcript. `canonical` is the canonical splice-site
+/// consequence of the edit's genomic interval, if it covers a canonical base
+/// (`VcfToHgvsConverter::canonical_splice_site_covered`). `place` computes it
+/// only for a multi-base edit that is neither an identity nor an insertion,
+/// so a single base keeps the per-position ladder.
+///
+/// - An identity has no consequence, and an insertion takes the consequence
+///   of its [`edit_splice_anchor`]. `canonical` is not consulted for an
+///   insertion: its interval names its flanks, which are not the bases it
+///   changes.
+/// - Any other multi-base edit that covers a canonical splice-site base is a
+///   canonical splice-site variant (`canonical`), whichever of its bases that
+///   is (#2291). That includes a range running from an exon into the intron
+///   (`c.50_51+2del`), one whose two ends sit either side of a dinucleotide
+///   (`c.52-3_52-2del` covers -2), and one whose ends are both exonic but which
+///   deletes a whole intron (`c.51_52del`).
+/// - Otherwise an edit takes the consequence of its [`edit_splice_anchor`],
+///   its intronic end nearest the exon (#2304), and one with no intronic end
+///   has none.
+///
+/// When the canonical tier fires on an edit with an intronic end,
+/// `HgvsAnnotation::intron_position` is the covered base of the matched site
+/// nearest its exon, so it names the same intron as the consequence. Otherwise
+/// it describes the first intronic end in genomic order, which can differ from
+/// the end or flank the consequence is taken from. On a minus-strand
+/// transcript, `c.51+6_51+8del` has offset 8 while its consequence comes from
+/// +6, and `c.52-2_52-1insA` has offset -1, the nearer flank, although its
+/// `SpliceAcceptorVariant` comes from -2.
+fn edit_intronic_consequence<P: IntronicFlank>(
+    edit: &NaEdit,
+    start: Option<&P>,
+    end: Option<&P>,
+    canonical: Option<IntronicConsequence>,
+) -> Option<IntronicConsequence> {
+    let anchored = || edit_splice_anchor(edit, start, end).map(SpliceAnchor::intronic_consequence);
+    match edit {
+        NaEdit::Identity { .. } | NaEdit::Insertion { .. } => anchored(),
+        _ => canonical.or_else(anchored),
     }
 }
 
@@ -2029,6 +2091,44 @@ mod tests {
             consequence((51, 1), (51, 2)),
             Some(IntronicConsequence::SpliceDonorVariant)
         );
+    }
+
+    /// A range covering no canonical base takes the consequence of its end
+    /// nearest the exon, whichever end comes first in genomic order, so a
+    /// `c.` range gets the same call on both strands (#2304).
+    #[test]
+    fn test_range_covering_no_canonical_base_is_classified_by_its_end_nearest_the_exon() {
+        use crate::hgvs::parser::position::OFFSET_UNKNOWN_POSITIVE;
+        use IntronicConsequence::*;
+
+        let del = NaEdit::Deletion {
+            sequence: None,
+            length: None,
+        };
+        let consequence = |s: (i64, i64), e: (i64, i64)| {
+            edit_intronic_consequence(
+                &del,
+                Some(&CdsPos::with_offset(s.0, s.1)),
+                Some(&CdsPos::with_offset(e.0, e.1)),
+                None,
+            )
+        };
+        for (near, far, expected) in [
+            ((51, 6), (51, 8), SpliceDonorRegionVariant),
+            ((51, 20), (51, 22), SpliceRegionVariant),
+            ((51, 5), (51, 100), SpliceDonorRegionVariant),
+            ((52, -3), (52, -30), SpliceAcceptorRegionVariant),
+            ((52, -20), (52, -22), SpliceRegionVariant),
+            // An unknown offset states no distance, so the known end decides.
+            (
+                (51, 5),
+                (51, OFFSET_UNKNOWN_POSITIVE),
+                SpliceDonorRegionVariant,
+            ),
+        ] {
+            assert_eq!(consequence(near, far), Some(expected), "{near:?}_{far:?}");
+            assert_eq!(consequence(far, near), Some(expected), "{far:?}_{near:?}");
+        }
     }
 
     #[test]
