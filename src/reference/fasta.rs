@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::FerroError;
+#[cfg(feature = "mmap")]
+use crate::hgvs::accession_identity::{
+    accession_base, accession_version_sort_key, AccessionIdentity,
+};
 use crate::reference::provider::ReferenceProvider;
 use crate::reference::transcript::Transcript;
 
@@ -915,16 +919,23 @@ impl ReferenceProvider for MmapFastaProvider {
             return Ok(Arc::clone(tx));
         }
 
-        // Try without version: only match a stored key whose base id (the
-        // segment before the version dot) equals the requested id. A bare
+        // Try without version: match stable IDs, retaining any recognized
+        // PAR-Y discriminator independently of the version. A bare
         // `starts_with` would also match unrelated keys that merely share
         // a prefix (e.g. `chr1-gene.1` for a `chr1` lookup), causing a
         // genomic accession to be resolved as a transcript — see #314.
-        let base_id = id.split('.').next().unwrap_or(id);
-        for (key, tx) in &self.transcripts {
-            if key.split('.').next().unwrap_or(key) == base_id {
-                return Ok(Arc::clone(tx));
-            }
+        let base_id = accession_base(id);
+        let mut candidates = self
+            .transcripts
+            .iter()
+            .filter(|(key, _)| accession_base(key) == base_id);
+        let selected = if matches!(base_id, AccessionIdentity::EnsemblParY(_)) {
+            candidates.max_by_key(|(key, _)| accession_version_sort_key(key))
+        } else {
+            candidates.next()
+        };
+        if let Some((_, tx)) = selected {
+            return Ok(Arc::clone(tx));
         }
 
         Err(FerroError::ReferenceNotFound { id: id.to_string() })

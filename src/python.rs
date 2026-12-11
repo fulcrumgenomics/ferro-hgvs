@@ -2937,7 +2937,9 @@ impl PyVariantProjector {
     /// transcripts.
     ///
     /// Returns projections in clinical priority order (MANE Select first).
-    /// Individual transcript failures are silently skipped.
+    /// Individual transcript failures are skipped unless every retained candidate
+    /// refuses an unsafe raw PAR-Y identity; that case raises ProjectionError.
+    /// Mixed failures of different kinds remain suppressed, even without a success.
     ///
     /// Args:
     ///     hgvs_string: A g. HGVS variant string.
@@ -2947,7 +2949,8 @@ impl PyVariantProjector {
     ///     Empty list when no transcripts overlap the variant.
     ///
     /// Raises:
-    ///     RuntimeError: If parsing or normalization fails.
+    ///     ProjectionError: If parsing, normalization or enumeration fails, or every
+    ///         retained candidate refuses an unsafe raw PAR-Y identity.
     fn project_all(&self, py: Python<'_>, hgvs_string: &str) -> PyResult<Vec<PyVariantProjection>> {
         let hgvs_string = hgvs_string.to_string();
         let result = py.detach(|| self.inner.project_all(&hgvs_string));
@@ -3000,7 +3003,8 @@ impl PyVariantProjector {
     /// Normalize and project an already-parsed g. variant onto ALL
     /// overlapping transcripts.
     ///
-    /// Equivalent to `project_all(str(variant))` but skips the re-parse.
+    /// Equivalent to `project_all(str(variant))` but skips the re-parse, with the
+    /// same error handling, including all-retained-candidates PAR-Y identity refusal.
     ///
     /// Args:
     ///     variant: An HgvsVariant (g.). Will be normalized before projection.
@@ -3070,7 +3074,8 @@ impl PyVariantProjector {
     /// transcripts, skipping re-normalization.
     ///
     /// Callers that pre-normalize once and then fan-out should use this method
-    /// to avoid repeated normalization overhead.
+    /// to avoid repeated normalization overhead. Error handling matches project_all,
+    /// including all-retained-candidates PAR-Y identity refusal.
     ///
     /// Args:
     ///     variant: An already-normalized HgvsVariant.
