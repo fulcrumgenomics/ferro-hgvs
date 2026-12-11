@@ -981,6 +981,33 @@ impl ReferenceProvider for JsonProvider {
         Ok(genomic_seq[start..end].to_string())
     }
 
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        let sequence = self.genomic_sequences.get(accession).ok_or_else(|| {
+            FerroError::GenomicReferenceNotAvailable {
+                contig: accession.to_string(),
+                start,
+                end,
+            }
+        })?;
+        crate::reference::provider::validate_exact_genomic_range(
+            accession,
+            start,
+            end,
+            sequence.len() as u64,
+        )?;
+        sequence
+            .get(start as usize..end as usize)
+            .map(str::to_string)
+            .ok_or_else(|| FerroError::InvalidCoordinates {
+                msg: "Exact genomic range is not on base boundaries".to_string(),
+            })
+    }
+
     fn has_genomic_data(&self) -> bool {
         !self.genomic_sequences.is_empty()
     }

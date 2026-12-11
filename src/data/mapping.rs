@@ -61,12 +61,17 @@ pub struct MappingInfo {
 /// Coordinate mapper for c. ↔ g. conversions.
 #[derive(Debug, Clone)]
 pub struct CoordinateMapper {
-    cdot: CdotMapper,
+    cdot: std::sync::Arc<CdotMapper>,
 }
 
 impl CoordinateMapper {
     /// Create a new coordinate mapper from a cdot mapper.
     pub fn new(cdot: CdotMapper) -> Self {
+        Self::from_shared(std::sync::Arc::new(cdot))
+    }
+
+    /// Create a coordinate mapper sharing the full immutable cdot corpus and policies.
+    pub(crate) fn from_shared(cdot: std::sync::Arc<CdotMapper>) -> Self {
         Self { cdot }
     }
 
@@ -974,7 +979,7 @@ mod tests {
         let mut mapper = create_test_mapper();
         let mut tx = mapper.cdot.get_transcript(id).unwrap().clone();
         tx.cds_end = Some(cds_end);
-        mapper.cdot.add_transcript(id.to_string(), tx);
+        std::sync::Arc::make_mut(&mut mapper.cdot).add_transcript(id.to_string(), tx);
         mapper
     }
 

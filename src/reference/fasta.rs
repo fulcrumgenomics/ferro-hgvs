@@ -240,6 +240,62 @@ impl FastaProvider {
 }
 
 impl ReferenceProvider for FastaProvider {
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        let entry =
+            self.index
+                .get(accession)
+                .ok_or_else(|| FerroError::GenomicReferenceNotAvailable {
+                    contig: accession.to_string(),
+                    start,
+                    end,
+                })?;
+        crate::reference::provider::validate_exact_genomic_range(
+            accession,
+            start,
+            end,
+            entry.length,
+        )?;
+        if start == end {
+            return Ok(String::new());
+        }
+        let file_length = std::fs::metadata(&self.path)
+            .map_err(|error| FerroError::Io {
+                msg: error.to_string(),
+            })?
+            .len();
+        let (file_offset, bytes_to_read) = crate::reference::provider::exact_fasta_byte_span(
+            start,
+            end,
+            entry.offset,
+            entry.line_bases,
+            entry.line_bytes,
+            file_length,
+        )?;
+        let mut file = File::open(&self.path).map_err(|error| FerroError::Io {
+            msg: error.to_string(),
+        })?;
+        file.seek(SeekFrom::Start(file_offset))
+            .map_err(|error| FerroError::Io {
+                msg: error.to_string(),
+            })?;
+        let mut buffer = vec![0; bytes_to_read];
+        file.read_exact(&mut buffer)
+            .map_err(|error| FerroError::Io {
+                msg: error.to_string(),
+            })?;
+        let sequence = buffer
+            .into_iter()
+            .filter(|&base| base != b'\n' && base != b'\r')
+            .map(|base| char::from(base.to_ascii_uppercase()))
+            .collect();
+        crate::reference::provider::check_exact_genomic_read(sequence, end - start)
+    }
+
     fn get_transcript(&self, id: &str) -> Result<Arc<Transcript>, FerroError> {
         self.transcripts
             .get(id)
@@ -599,6 +655,17 @@ impl CachedFastaProvider {
 }
 
 impl ReferenceProvider for CachedFastaProvider {
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        // The generic cache may contain alias-resolved entries; never reuse it
+        // for an exact read, even when the string key is identical.
+        self.inner.get_genomic_sequence_exact(accession, start, end)
+    }
+
     fn get_transcript(&self, id: &str) -> Result<Arc<Transcript>, FerroError> {
         self.inner.get_transcript(id)
     }
@@ -909,6 +976,41 @@ impl MmapFastaProvider {
 
 #[cfg(feature = "mmap")]
 impl ReferenceProvider for MmapFastaProvider {
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        let entry =
+            self.index
+                .get(accession)
+                .ok_or_else(|| FerroError::GenomicReferenceNotAvailable {
+                    contig: accession.to_string(),
+                    start,
+                    end,
+                })?;
+        crate::reference::provider::validate_exact_genomic_range(
+            accession,
+            start,
+            end,
+            entry.length,
+        )?;
+        if start == end {
+            return Ok(String::new());
+        }
+        crate::reference::provider::validate_exact_fasta_layout(
+            start,
+            end,
+            entry.offset,
+            entry.line_bases,
+            entry.line_bytes,
+            self.mmap.len() as u64,
+        )?;
+        let sequence = self.get_sequence_from_mmap(entry, start, end)?;
+        crate::reference::provider::check_exact_genomic_read(sequence, end - start)
+    }
+
     fn get_transcript(&self, id: &str) -> Result<Arc<Transcript>, FerroError> {
         // Handle versioned and unversioned lookups
         if let Some(tx) = self.transcripts.get(id) {

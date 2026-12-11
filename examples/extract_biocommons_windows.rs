@@ -159,6 +159,22 @@ impl ReferenceProvider for RecordingProvider {
         Ok(out)
     }
 
+    fn get_genomic_sequence_exact(
+        &self,
+        contig: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        let out = self.inner.get_genomic_sequence_exact(contig, start, end)?;
+        self.rec
+            .borrow_mut()
+            .contig_ranges
+            .entry(contig.to_string())
+            .or_default()
+            .push((start, end));
+        Ok(out)
+    }
+
     fn has_transcript(&self, id: &str) -> bool {
         self.inner.has_transcript(id)
     }

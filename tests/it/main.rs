@@ -73,6 +73,8 @@ mod issue_2294_vcf_build_flag;
 mod issue_2302_vcf_intronic_genomic_reference;
 mod issue_2317_annotate_vcf_consequence;
 mod issue_2321_vcf_json_escape;
+mod issue_2342_exact_genomic_reference;
+mod issue_2342_service_hgvs_to_vcf;
 mod recommended_form_pins;
 mod repeat_input_idempotency;
 mod repeat_lowering_sibling_junction;

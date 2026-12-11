@@ -154,7 +154,7 @@ fn anchor_position_before(start: u64, hgvs_string: &str) -> Result<u64, FerroErr
 /// shared trunk for `convert_cds`, `convert_tx`, `convert_rna` and
 /// `convert_genome`, and it receives the edit in the *description's own*
 /// coordinate frame while
-/// [`HgvsToVcfConverter::get_reference_sequence`] reads the genomic contig by
+/// [`ReferenceVcfBuilder::get_reference_sequence`] reads the genomic contig by
 /// chromosome name. A `c.`-frame range resolved against genomic coordinates
 /// would return the wrong bases with nothing to show for it — trading a visibly
 /// malformed record for a silently wrong one. Doing it correctly needs the
@@ -661,60 +661,122 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
         })
     }
 
-    /// Convert a genomic variant to VCF
+    /// Convert a genomic variant to VCF.
     fn convert_genome(&self, variant: &GenomeVariant) -> Result<VcfConversionResult, FerroError> {
-        let hgvs_string = variant.to_string();
-        let warnings = Vec::new();
-
-        let interval = &variant.loc_edit.location;
-        reject_unresolvable_genomic_position(interval, &hgvs_string)?;
-        let edit = variant
-            .loc_edit
-            .edit
-            .inner()
-            .ok_or_else(|| FerroError::ConversionError {
-                msg: format!(
-                    "Genomic variant with unknown edit cannot be converted to VCF: {}",
-                    hgvs_string
-                ),
-            })?;
-
-        let genomic_start = interval
-            .start
-            .inner()
-            .ok_or_else(|| FerroError::ConversionError {
-                msg: format!(
-                    "Genomic variant with unknown start position cannot be converted to VCF: {}",
-                    hgvs_string
-                ),
-            })?
-            .base;
-        let genomic_end = interval
-            .end
-            .inner()
-            .ok_or_else(|| FerroError::ConversionError {
-                msg: format!(
-                    "Genomic variant with unknown end position cannot be converted to VCF: {}",
-                    hgvs_string
-                ),
-            })?
-            .base;
-
-        // For genomic variants, we need to derive chromosome from accession
-        // NC_000001.11 -> chr1, etc.
-        let chrom = accession_to_chromosome(&variant.accession.to_string())
-            .unwrap_or_else(|| variant.accession.number.to_string());
-
-        let record =
-            self.build_vcf_record(&chrom, genomic_start, genomic_end, edit, &hgvs_string)?;
-
-        Ok(VcfConversionResult {
-            record,
-            hgvs_string,
-            warnings,
-        })
+        genomic_vcf_record(variant, self.provider, self.genome_build, None)
     }
 
+    /// Build a VCF record using the shared reference-backed genomic builder.
+    fn build_vcf_record(
+        &self,
+        chrom: &str,
+        start: u64,
+        end: u64,
+        edit: &NaEdit,
+        hgvs_string: &str,
+    ) -> Result<VcfRecord, FerroError> {
+        ReferenceVcfBuilder {
+            provider: self.provider,
+            genome_build: self.genome_build,
+            exact_accession: None,
+        }
+        .build_vcf_record(chrom, start, end, edit, hgvs_string)
+    }
+
+    /// Map CDS position to genomic position
+    fn cds_to_genomic(&self, cds_pos: &CdsPos) -> Result<u64, FerroError> {
+        self.mapper
+            .cds_to_genomic(cds_pos)?
+            .ok_or_else(|| FerroError::ConversionError {
+                msg: format!("Could not map CDS position {} to genomic", cds_pos),
+            })
+    }
+}
+
+/// Convert a genomic description using exact accession-bound reference reads.
+/// Authored substitutions still need no read; any required read must be exact.
+#[cfg(feature = "web-service")]
+pub(crate) fn genomic_hgvs_to_vcf_with_reference<P: ReferenceProvider + ?Sized>(
+    variant: &GenomeVariant,
+    provider: &P,
+    genome_build: GenomeBuild,
+) -> Result<VcfConversionResult, FerroError> {
+    let accession = variant.accession.to_string();
+    genomic_vcf_record(variant, provider, genome_build, Some(&accession))
+}
+
+/// Share allele construction while preserving the public converter's legacy lookup policy.
+fn genomic_vcf_record<P: ReferenceProvider + ?Sized>(
+    variant: &GenomeVariant,
+    provider: &P,
+    genome_build: GenomeBuild,
+    exact_accession: Option<&str>,
+) -> Result<VcfConversionResult, FerroError> {
+    let builder = ReferenceVcfBuilder {
+        provider,
+        genome_build,
+        exact_accession,
+    };
+    let hgvs_string = variant.to_string();
+    let warnings = Vec::new();
+
+    let interval = &variant.loc_edit.location;
+    reject_unresolvable_genomic_position(interval, &hgvs_string)?;
+    let edit = variant
+        .loc_edit
+        .edit
+        .inner()
+        .ok_or_else(|| FerroError::ConversionError {
+            msg: format!(
+                "Genomic variant with unknown edit cannot be converted to VCF: {}",
+                hgvs_string
+            ),
+        })?;
+
+    let genomic_start = interval
+        .start
+        .inner()
+        .ok_or_else(|| FerroError::ConversionError {
+            msg: format!(
+                "Genomic variant with unknown start position cannot be converted to VCF: {}",
+                hgvs_string
+            ),
+        })?
+        .base;
+    let genomic_end = interval
+        .end
+        .inner()
+        .ok_or_else(|| FerroError::ConversionError {
+            msg: format!(
+                "Genomic variant with unknown end position cannot be converted to VCF: {}",
+                hgvs_string
+            ),
+        })?
+        .base;
+
+    // For genomic variants, we need to derive chromosome from accession
+    // NC_000001.11 -> chr1, etc.
+    let chrom = accession_to_chromosome(&variant.accession.to_string())
+        .unwrap_or_else(|| variant.accession.number.to_string());
+
+    let record =
+        builder.build_vcf_record(&chrom, genomic_start, genomic_end, edit, &hgvs_string)?;
+
+    Ok(VcfConversionResult {
+        record,
+        hgvs_string,
+        warnings,
+    })
+}
+
+/// Genomic allele recovery shared by transcript and genomic entry points.
+struct ReferenceVcfBuilder<'a, P: ReferenceProvider + ?Sized> {
+    provider: &'a P,
+    genome_build: GenomeBuild,
+    exact_accession: Option<&'a str>,
+}
+
+impl<P: ReferenceProvider + ?Sized> ReferenceVcfBuilder<'_, P> {
     /// Build a VCF record from genomic coordinates and edit
     fn build_vcf_record(
         &self,
@@ -1004,15 +1066,6 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
         Ok(record)
     }
 
-    /// Map CDS position to genomic position
-    fn cds_to_genomic(&self, cds_pos: &CdsPos) -> Result<u64, FerroError> {
-        self.mapper
-            .cds_to_genomic(cds_pos)?
-            .ok_or_else(|| FerroError::ConversionError {
-                msg: format!("Could not map CDS position {} to genomic", cds_pos),
-            })
-    }
-
     /// Get a single reference base at a 1-based genomic position on `chrom`.
     fn get_reference_base(&self, chrom: &str, pos: u64) -> Result<char, FerroError> {
         let bases = self.get_reference_sequence(chrom, pos, pos)?;
@@ -1029,10 +1082,9 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
     ///
     /// All callers in [`Self::build_vcf_record`] supply genomic coordinates
     /// (the CDS/transcript paths map to genomic before calling), so the bases
-    /// are fetched from the provider's genomic contig — keyed by the same
-    /// `chrom` name used for the output VCF record — rather than from the
-    /// transcript-relative sequence (which is in a different coordinate frame
-    /// and would yield the wrong base for genomic positions).
+    /// are fetched from a genomic record, never a transcript-relative sequence.
+    /// The service's exact mode retains the original genomic accession/version;
+    /// the public converter keeps its historical lookup by output `chrom`.
     ///
     /// Coordinates are validated (`start >= 1`, `end >= start`) before the
     /// 1-based → 0-based half-open conversion, and the returned slice is
@@ -1060,19 +1112,22 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
         let zb_end = end;
         let expected_len = (zb_end - zb_start) as usize;
 
-        // The genomic accession is the contig name; prefer the dedicated
-        // genomic path and fall back to `get_sequence` for providers that
-        // store contigs under the generic sequence map. Only the "no genomic
-        // data" decline (`GenomicReferenceNotAvailable`) triggers the fallback;
-        // any other genomic error (e.g. an out-of-range fetch from a provider
-        // that *does* serve this contig) is propagated as-is rather than masked
-        // by whatever the generic path returns.
-        let bases = match self.provider.get_genomic_sequence(chrom, zb_start, zb_end) {
-            Ok(seq) => seq,
-            Err(FerroError::GenomicReferenceNotAvailable { .. }) => {
-                self.provider.get_sequence(chrom, zb_start, zb_end)?
+        // Legacy conversion prefers genomic lookup and falls back to generic
+        // sequence lookup only for missing genomic data. Exact conversion has
+        // its own opt-in path and must never make that fallback.
+        let bases = if let Some(accession) = self.exact_accession {
+            // The service opts in to exact identity. A failed exact lookup must
+            // never fall back to CHROM aliases, generic reads, or sibling versions.
+            self.provider
+                .get_genomic_sequence_exact(accession, zb_start, zb_end)?
+        } else {
+            match self.provider.get_genomic_sequence(chrom, zb_start, zb_end) {
+                Ok(seq) => seq,
+                Err(FerroError::GenomicReferenceNotAvailable { .. }) => {
+                    self.provider.get_sequence(chrom, zb_start, zb_end)?
+                }
+                Err(other) => return Err(other),
             }
-            Err(other) => return Err(other),
         };
 
         if bases.len() != expected_len {
@@ -1377,6 +1432,11 @@ mod tests {
         let transcript = create_test_transcript();
         let mut provider = MockProvider::new();
         let converter = converter_with_genomic_chr1(&transcript, &mut provider, "ACGTACGT");
+        let converter = ReferenceVcfBuilder {
+            provider: converter.provider,
+            genome_build: converter.genome_build,
+            exact_accession: None,
+        };
 
         assert_eq!(converter.get_reference_base("chr1", 1).unwrap(), 'A');
         assert_eq!(converter.get_reference_base("chr1", 2).unwrap(), 'C');
@@ -1391,6 +1451,11 @@ mod tests {
         let transcript = create_test_transcript();
         let mut provider = MockProvider::new();
         let converter = converter_with_genomic_chr1(&transcript, &mut provider, "ACGT");
+        let converter = ReferenceVcfBuilder {
+            provider: converter.provider,
+            genome_build: converter.genome_build,
+            exact_accession: None,
+        };
 
         assert!(converter.get_reference_base("chr1", 0).is_err());
     }
@@ -1400,6 +1465,11 @@ mod tests {
         let transcript = create_test_transcript();
         let mut provider = MockProvider::new();
         let converter = converter_with_genomic_chr1(&transcript, &mut provider, "ACGTACGT");
+        let converter = ReferenceVcfBuilder {
+            provider: converter.provider,
+            genome_build: converter.genome_build,
+            exact_accession: None,
+        };
 
         // Correct 1-based inclusive range maps to the right bases.
         assert_eq!(

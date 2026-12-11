@@ -2078,7 +2078,9 @@ impl MultiFastaProvider {
             return Ok(hit);
         }
         let block_start = index * SEQUENCE_BLOCK_BASES;
-        let block_end = (block_start + SEQUENCE_BLOCK_BASES).min(entry.length);
+        let block_end = block_start
+            .saturating_add(SEQUENCE_BLOCK_BASES)
+            .min(entry.length);
         let block: Arc<[u8]> = self
             .decode_range(name, entry, block_start, block_end)?
             .into();
@@ -4388,6 +4390,79 @@ impl ReferenceProvider for MultiFastaProvider {
         self.get_sequence_from_index(&resolved, &entry, start, end, true)
     }
 
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        // own_record accepts only indexed identity and LRG's documented bare/g
+        // spelling, never primary-build aliases or version substitution.
+        let name =
+            self.own_record(accession)
+                .ok_or_else(|| FerroError::GenomicReferenceNotAvailable {
+                    contig: accession.to_string(),
+                    start,
+                    end,
+                })?;
+        let entry =
+            self.prepared
+                .entry(&name)
+                .ok_or_else(|| FerroError::GenomicReferenceNotAvailable {
+                    contig: accession.to_string(),
+                    start,
+                    end,
+                })?;
+        crate::reference::provider::validate_exact_genomic_range(
+            accession,
+            start,
+            end,
+            entry.length,
+        )?;
+        if start == end {
+            return Ok(String::new());
+        }
+        let stored = self
+            .sequence_store
+            .as_ref()
+            .is_some_and(|store| store.record_index(&name).is_some());
+        if !stored {
+            let path = self
+                .prepared
+                .path_for(entry.file_id)
+                .ok_or_else(|| FerroError::Io {
+                    msg: "Exact genomic index names an unavailable file".to_string(),
+                })?;
+            let file_length = std::fs::metadata(path)
+                .map_err(|error| FerroError::Io {
+                    msg: error.to_string(),
+                })?
+                .len();
+            // A cache miss decodes whole blocks, not just the requested bases.
+            // Validate the same expanded window before unchecked decoder arithmetic.
+            let (decode_start, decode_end) = if self.region_cache.is_some() {
+                let first = start / SEQUENCE_BLOCK_BASES * SEQUENCE_BLOCK_BASES;
+                let last = (end - 1) / SEQUENCE_BLOCK_BASES * SEQUENCE_BLOCK_BASES;
+                (
+                    first,
+                    last.saturating_add(SEQUENCE_BLOCK_BASES).min(entry.length),
+                )
+            } else {
+                (start, end)
+            };
+            crate::reference::provider::validate_exact_fasta_layout(
+                decode_start,
+                decode_end,
+                entry.offset,
+                entry.line_bases,
+                entry.line_bytes,
+                file_length,
+            )?;
+        }
+        let sequence = self.get_sequence_from_index(&name, &entry, start, end, true)?;
+        crate::reference::provider::check_exact_genomic_read(sequence, end - start)
+    }
+
     fn has_genomic_data(&self) -> bool {
         // Precomputed at construction (the index is immutable afterward); see
         // `prepared_index::index_has_genomic_data`. Previously this scanned
@@ -4549,6 +4624,40 @@ mod tests {
     /// Tests pass it so their per-build expectations stay pinned to the heuristic.
     fn heuristic_infer(acc: &crate::hgvs::variant::Accession) -> Option<&'static str> {
         crate::liftover::aliases::infer_genome_build_from_accession(acc)
+    }
+
+    #[test]
+    fn exact_reads_validate_cache_expanded_index_spans() {
+        for line_bytes in [u64::MAX, 100] {
+            for cached in [false, true] {
+                let dir = tempdir().unwrap();
+                std::fs::write(dir.path().join("genome.fa"), ">NC_000001.10\nACGT\n").unwrap();
+                std::fs::write(
+                    dir.path().join("genome.fa.fai"),
+                    format!("NC_000001.10\t4\t14\t1\t{line_bytes}\n"),
+                )
+                .unwrap();
+                let mut provider = MultiFastaProvider::from_directory(dir.path()).unwrap();
+                provider.region_cache = cached.then(|| SequenceRegionCache::new(1024));
+                // The first base itself is in-file. A cache miss also decodes the
+                // final base, whose indexed position overflows or is beyond EOF.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    provider.get_genomic_sequence_exact("NC_000001.10", 0, 1)
+                }));
+                if cached {
+                    assert!(
+                        matches!(result, Ok(Err(FerroError::Io { .. }))),
+                        "cached={cached} line_bytes={line_bytes}: {result:?}"
+                    );
+                } else {
+                    assert_eq!(result.unwrap().unwrap(), "A");
+                }
+                assert!(matches!(
+                    provider.get_genomic_sequence_exact("NC_000001.10", 0, 4),
+                    Err(FerroError::Io { .. })
+                ));
+            }
+        }
     }
 
     // ----------------------------------------------------------------------
