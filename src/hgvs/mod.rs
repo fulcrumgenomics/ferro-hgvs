@@ -3,6 +3,7 @@
 //! This module contains the complete type system for representing HGVS variants
 //! and a nom-based parser for parsing HGVS strings.
 
+pub(crate) mod accession_identity;
 pub mod alignment_symbols;
 pub mod bare_transcript_introns;
 pub mod edit;
