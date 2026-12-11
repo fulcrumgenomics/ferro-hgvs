@@ -46,8 +46,8 @@ so genomic conversion rejects it rather than renaming it `NC_000001.11`.
 The description keeps the bare transcript reference
 (`NM_000088.3:c.51+1A>G`) when the contig has no `NC_`/`NT_`/`NW_` accession (an alt or unplaced
 UCSC name, for example), when the record's contig is not the transcript's sequence, and when the
-transcript ID has no version (an unversioned ID inside the parentheses would read back as a gene
-symbol). LRG transcripts also stay bare (`LRG_199t1:c.357+1G>A`), since an LRG is its own genomic
+transcript ID would read back as a gene symbol inside the parentheses (for example, an unversioned
+custom ID). Recognized unversioned Ensembl transcript IDs can use the wrapper. LRG transcripts also stay bare (`LRG_199t1:c.357+1G>A`), since an LRG is its own genomic
 reference. The library's strict parse configuration (`ErrorConfig::strict()`) refuses these bare
 forms as W4007, including the LRG one for now, and lenient parsing accepts them; `ferro parse` does
 not apply W4007. `extract-hgvs --search` matches a wrapped value when the value as written or the

@@ -13,6 +13,7 @@ use crate::hgvs::bare_transcript_introns::names_intronic_position;
 use crate::hgvs::edit::{Base, InsertedSequence, NaEdit, Sequence};
 use crate::hgvs::interval::{CdsInterval, GenomeInterval, TxInterval};
 use crate::hgvs::location::{CdsPos, GenomePos, TxPos};
+use crate::hgvs::parser::accession::parse_accession as parse_hgvs_accession;
 use crate::hgvs::variant::{Accession, CdsVariant, GenomeVariant, HgvsVariant, LocEdit, TxVariant};
 use crate::liftover::aliases::default_human_aliases;
 use crate::project::accession::parse_accession;
@@ -175,6 +176,9 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// outside the transcript, or a range whose interval maps onto the
     /// transcript at one end only (a deletion running past the transcript's
     /// 3' end is refused, not collapsed onto its one mapped end, #2291).
+    /// A c./n. description also fails when the loaded transcript ID cannot be
+    /// written as a reference without renaming it, or its displayed gene
+    /// selector would read as a different reference or gene.
     ///
     /// A c./n. annotation is in the transcript's orientation: on a minus-strand
     /// transcript the bases are reverse-complemented and a two-position
@@ -195,13 +199,13 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// suppresses the wrapper when it does not resolve to the same accession.
     /// This applies to every transcript namespace (RefSeq on `c.` or `n.`,
     /// Ensembl, custom IDs) whose wrapped form reads back with the transcript
-    /// as the reference (in practice, a versioned ID), except LRG, whose
+    /// as the reference (including unversioned Ensembl IDs), except LRG, whose
     /// transcripts are annotated on their own LRG genomic sequence
     /// (`LRG_199t1:c.357+1G>A`). A description with no intronic position
     /// keeps the bare transcript reference, and so does an intronic one when
     /// no genomic accession is known, when the record is not shown to be on
     /// the transcript's sequence, or when the wrapped form would not read
-    /// back with the transcript as the reference (an unversioned ID).
+    /// back with the transcript as the reference (an unversioned custom ID).
     pub fn convert(&self, vcf: &VcfRecord) -> Result<Vec<HgvsAnnotation>, FerroError> {
         let mut annotations = Vec::new();
 
@@ -222,6 +226,9 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// and comes back as an error here; a caller that wants to skip those
     /// rather than treat them as failures can test
     /// [`is_reserved_allele`](super::is_reserved_allele) first.
+    /// A c./n. description also returns `ConversionError` when the loaded
+    /// transcript ID cannot be written without renaming it, or its displayed
+    /// gene selector would read as a different reference or gene.
     pub fn convert_each(&self, vcf: &VcfRecord) -> Vec<Result<HgvsAnnotation, FerroError>> {
         vcf.alternate
             .iter()
@@ -474,7 +481,7 @@ impl<'a> VcfToHgvsConverter<'a> {
             }
         };
 
-        let accession = self.build_accession();
+        let accession = self.build_accession()?;
         let variant = HgvsVariant::Cds(CdsVariant {
             accession,
             gene_symbol: self.transcript.gene_symbol.clone(),
@@ -544,7 +551,7 @@ impl<'a> VcfToHgvsConverter<'a> {
             }
         };
 
-        let accession = self.build_accession();
+        let accession = self.build_accession()?;
         let variant = HgvsVariant::Tx(TxVariant {
             accession,
             gene_symbol: self.transcript.gene_symbol.clone(),
@@ -817,28 +824,109 @@ impl<'a> VcfToHgvsConverter<'a> {
         (record == genomic).then_some(genomic)
     }
 
-    /// Build an accession from the transcript ID
-    fn build_accession(&self) -> Accession {
-        // Parse transcript ID to extract prefix, number, and version
-        // Format: PREFIX_NUMBER.VERSION (e.g., NM_000088.3) or ENST00000000.VERSION
-        let id = &self.transcript.id;
-
-        if let Some((base, version)) = id.rsplit_once('.') {
-            let version_num: Option<u32> = version.parse().ok();
-            if let Some((prefix, number)) = base.split_once('_') {
-                Accession::new(prefix, number, version_num)
-            } else if base.starts_with("ENST") || base.starts_with("ENSG") {
-                // Ensembl format: ENST00000000000
-                let prefix = &base[..4];
-                let number = &base[4..];
-                Accession::with_style(prefix, number, version_num, true)
-            } else {
-                Accession::new(base, "", version_num)
+    /// The accession a `c.`/`n.` description of this transcript is written
+    /// on: the transcript ID as loaded, or an error when it cannot be written
+    /// without naming a different accession (#2341).
+    ///
+    /// The ID is read with ferro's own accession parser, so the written
+    /// reference is the one the parser reads back. This replaced a hand split
+    /// on `.` and `_` that renamed every ID not shaped `PREFIX_NNN.V`: `tx1`
+    /// became `tx1_`, `U43746.1` became `U43746_.1`, and
+    /// `ENST00000000001.1_PAR_Y` became `ENST00000000001`, an unversioned ID
+    /// no transcript was loaded under that also stands for its chrX twin.
+    ///
+    /// Three outcomes, by how the parser reads `<id>:c.`:
+    ///
+    /// - It reads the whole ID as an accession that renders back as the ID:
+    ///   that accession, so RefSeq, Ensembl of any species, LRG and custom
+    ///   IDs keep the structure the parser gives them (and with it the gene
+    ///   selector policy of [`Accession::admits_gene_selector`]).
+    /// - It reads the whole ID as a *different* accession (`NM_000088.03` as
+    ///   `NM_000088.3`, `LRG_199t1.1` as `LRG_199t1`), or as a compound
+    ///   `genomic(transcript)` reference: an error. Writing it would silently
+    ///   name another sequence.
+    /// - It stops inside the ID or reads nothing (`ENST00000000001.1_PAR_Y`
+    ///   stops after `.1`): the ID verbatim, as an opaque accession, when it
+    ///   is printable ASCII with no `:`, `(` or `)`. The description then
+    ///   fails to parse at the first character the parser did not take,
+    ///   rather than reading as a prefix of the ID; `:`, `(` and `)` are what
+    ///   would let the rest of it read as a separator, a gene selector or a
+    ///   compound reference, so an ID containing one is an error instead.
+    ///
+    /// The actual reference emitted by Display, including any gene selector,
+    /// is also checked with a complete description. If it parses as another
+    /// reference or gene, conversion fails rather than omitting the selector.
+    /// Opaque IDs, including `_PAR_Y`, remain verbatim and may not parse.
+    ///
+    /// "Reads back" is the default parser's reading. Lenient parsing may
+    /// still correct an ID (a lowercase `nm_` prefix, say), with a warning.
+    fn build_accession(&self) -> Result<Accession, FerroError> {
+        const ACCESSION_PROBE_SUFFIX: &str = ":c.";
+        let id = self.transcript.id.as_str();
+        // The parser needs the `:<type>.` separator to end a custom
+        // accession; the coordinate type does not change how it reads the
+        // reference.
+        let probe = format!("{id}{ACCESSION_PROBE_SUFFIX}");
+        let refuse = |why: String| {
+            FerroError::ConversionError {
+            msg: format!(
+                "transcript ID '{id}' cannot be written as an HGVS reference sequence: {why}; check the transcript ID and gene symbol in the annotation source"
+            ),
+        }
+        };
+        let check_selector = |accession: Accession| {
+            // Use Display itself so the probe includes exactly the selector
+            // emitted on c./n. output, without duplicating its visibility rule.
+            let written = CdsVariant {
+                accession: accession.clone(),
+                gene_symbol: self.transcript.gene_symbol.clone(),
+                loc_edit: LocEdit::new(
+                    CdsInterval::point(CdsPos::new(1)),
+                    NaEdit::position_identity(),
+                ),
             }
-        } else if let Some((prefix, number)) = id.split_once('_') {
-            Accession::new(prefix, number, None)
-        } else {
-            Accession::new(id.as_str(), "", None)
+            .to_string();
+            if let Ok(parsed) = crate::parse_hgvs(&written) {
+                let expected_gene = if accession.admits_gene_selector() {
+                    self.transcript.gene_symbol.as_deref()
+                } else {
+                    None
+                };
+                if parsed.accession() != Some(&accession) || parsed.gene_symbol() != expected_gene {
+                    return Err(refuse(format!(
+                        "with its gene selector it reads back as '{parsed}'"
+                    )));
+                }
+            }
+            // Opaque IDs such as _PAR_Y deliberately remain verbatim even
+            // when the default parser cannot read the resulting description.
+            Ok(accession)
+        };
+        if let Ok((rest, accession)) = parse_hgvs_accession(&probe) {
+            if rest == ACCESSION_PROBE_SUFFIX {
+                if let Some(outer) = &accession.genomic_context {
+                    return Err(refuse(format!(
+                        "it reads back as a compound reference to '{}' on '{outer}'",
+                        accession.transcript_accession()
+                    )));
+                }
+                if accession.full() != id {
+                    return Err(refuse(format!("it reads back as '{accession}'")));
+                }
+                return check_selector(accession);
+            }
+        }
+        if id.is_empty() {
+            return Err(refuse("it is empty".to_string()));
+        }
+        match id
+            .chars()
+            .find(|&c| !c.is_ascii_graphic() || matches!(c, ':' | '(' | ')'))
+        {
+            None => check_selector(Accession::with_style(id, "", None, true)),
+            Some(c) => Err(refuse(format!(
+                "it contains {c:?}, which would end or qualify the reference"
+            ))),
         }
     }
 }
@@ -1243,9 +1331,10 @@ fn is_versioned_refseq_genomic(name: &str) -> bool {
 /// through ferro's own parser as itself: the transcript as the reference
 /// accession and the outer one as its genomic context.
 ///
-/// An unversioned transcript ID inside parentheses (`NC_000001.11(CUSTOM_TX)`)
+/// An unversioned custom ID inside parentheses (`NC_000001.11(CUSTOM_TX)`)
 /// is read as a gene selector on the chromosome instead, so the transcript
-/// would be lost as the reference; such an ID keeps the bare form.
+/// would be lost as the reference; such an ID keeps the bare form. Recognized
+/// unversioned Ensembl transcript IDs read back as the reference and can wrap.
 fn reads_back_as_compound(wrapped: &Accession) -> bool {
     let rendered = wrapped.full();
     let probe = format!("{rendered}:c.");
@@ -2987,7 +3076,7 @@ mod tests {
         let mut transcript = create_test_transcript();
         transcript.id = "NM_000088.3".to_string();
         let converter = VcfToHgvsConverter::new(&transcript);
-        let acc = converter.build_accession();
+        let acc = converter.build_accession().unwrap();
         assert_eq!(&*acc.prefix, "NM");
         assert_eq!(&*acc.number, "000088");
         assert_eq!(acc.version, Some(3));
@@ -2998,7 +3087,7 @@ mod tests {
         let mut transcript = create_test_transcript();
         transcript.id = "ENST00000000123.4".to_string();
         let converter = VcfToHgvsConverter::new(&transcript);
-        let acc = converter.build_accession();
+        let acc = converter.build_accession().unwrap();
         assert_eq!(&*acc.prefix, "ENST");
         assert_eq!(&*acc.number, "00000000123");
         assert_eq!(acc.version, Some(4));
@@ -3010,7 +3099,7 @@ mod tests {
         let mut transcript = create_test_transcript();
         transcript.id = "NM_000088".to_string();
         let converter = VcfToHgvsConverter::new(&transcript);
-        let acc = converter.build_accession();
+        let acc = converter.build_accession().unwrap();
         assert_eq!(&*acc.prefix, "NM");
         assert_eq!(&*acc.number, "000088");
         assert_eq!(acc.version, None);
@@ -3021,9 +3110,105 @@ mod tests {
         let mut transcript = create_test_transcript();
         transcript.id = "TRANSCRIPT123".to_string();
         let converter = VcfToHgvsConverter::new(&transcript);
-        let acc = converter.build_accession();
-        assert_eq!(&*acc.prefix, "TRANSCRIPT123");
-        assert_eq!(&*acc.number, "");
+        let acc = converter.build_accession().unwrap();
+        assert_eq!(acc.to_string(), "TRANSCRIPT123");
+    }
+
+    /// Each ID renders back exactly as loaded (#2341).
+    #[test]
+    fn test_build_accession_renders_the_id_as_loaded() {
+        for id in [
+            "tx1",
+            "U43746.1",
+            "ENSMUST00000000001.2",
+            "ENST00000000001.1_PAR_Y",
+            "NM_000088.3",
+            "ENST00000367770.5",
+            "LRG_199t1",
+            "rna-NM_000088.3",
+            "MYTX.4294967296",
+            "gene:tx1",
+        ] {
+            let mut transcript = create_test_transcript();
+            transcript.id = id.to_string();
+            let acc = VcfToHgvsConverter::new(&transcript)
+                .build_accession()
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(acc.to_string(), id);
+            assert!(acc.genomic_context.is_none(), "{id}");
+        }
+    }
+
+    /// The accession is the parser's own reading, so a parsed description
+    /// compares equal field by field, not only as text.
+    #[test]
+    fn test_build_accession_is_the_parsers_reading() {
+        for id in [
+            "tx1",
+            "U43746.1",
+            "ENSMUST00000000001.2",
+            "NM_000088.3",
+            "ENST00000367770.5",
+            "LRG_199t1",
+            "rna-NM_000088.3",
+            "MYTX.4294967296",
+            "gene:tx1",
+        ] {
+            let mut transcript = create_test_transcript();
+            transcript.id = id.to_string();
+            let acc = VcfToHgvsConverter::new(&transcript)
+                .build_accession()
+                .unwrap();
+            let written = CdsVariant {
+                accession: acc.clone(),
+                gene_symbol: transcript.gene_symbol.clone(),
+                loc_edit: LocEdit::new(
+                    CdsInterval::point(CdsPos::new(1)),
+                    NaEdit::position_identity(),
+                ),
+            }
+            .to_string();
+            let parsed = crate::parse_hgvs(&written).unwrap();
+            assert_eq!(parsed.accession(), Some(&acc), "{written}");
+            let gene = if acc.admits_gene_selector() {
+                transcript.gene_symbol.as_deref()
+            } else {
+                None
+            };
+            assert_eq!(parsed.gene_symbol(), gene, "{written}");
+        }
+    }
+
+    /// An ID the parser reads as another accession, or whose text could read
+    /// as a separator, selector or compound reference, is refused rather than
+    /// written (#2341).
+    #[test]
+    fn test_build_accession_refuses_an_id_it_cannot_write() {
+        for (id, reason) in [
+            ("NM_000088.03", "reads back as 'NM_000088.3'"),
+            ("LRG_199t1.1", "reads back as 'LRG_199t1'"),
+            ("tx(1)", "contains '('"),
+            ("tx1(g1", "contains '('"),
+            (
+                "NC_000001.11(NM_000088.3)",
+                "compound reference to 'NM_000088.3' on 'NC_000001.11'",
+            ),
+            ("tx:c.1", "contains ':'"),
+            ("tx 1", "contains ' '"),
+            ("tx\t1", "contains '\\t'"),
+            ("tx\u{00e9}", "contains '\u{00e9}'"),
+            ("", "it is empty"),
+        ] {
+            let mut transcript = create_test_transcript();
+            transcript.id = id.to_string();
+            match VcfToHgvsConverter::new(&transcript).build_accession() {
+                Err(FerroError::ConversionError { msg }) => {
+                    assert!(msg.contains(&format!("'{id}'")), "{id}: {msg}");
+                    assert!(msg.contains(reason), "{id}: {msg}");
+                }
+                other => panic!("{id}: expected a refusal, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -4236,11 +4421,10 @@ mod tests {
 
     #[test]
     fn test_custom_transcript_id_is_wrapped_only_when_it_reads_back_as_the_reference() {
-        // An unversioned ID inside `NC_…(…)` parses back as a gene selector on
-        // the chromosome, so the transcript would be lost as the reference;
-        // it keeps the bare form. The trailing `_` some IDs get is the
-        // pre-existing ID rendering tracked in #2341, not this rule.
-        for id in ["CUSTOM_TX", "tx1", "gene1.t1", "ENST00000000001"] {
+        // An unversioned custom ID inside `NC_…(…)` parses back as a gene
+        // selector on the chromosome, so it keeps the bare form rather than
+        // lose the transcript as the reference.
+        for id in ["CUSTOM_TX", "tx1", "gene1.t1"] {
             let mut tx = create_test_transcript();
             tx.id = id.to_string();
             let emitted = convert_one(&tx, 1500, "A", "G").hgvs_string();
@@ -4249,11 +4433,50 @@ mod tests {
             assert!(emitted.ends_with(":c.51+401A>G"), "{id}: {emitted}");
         }
         // A versioned custom ID is read back as the transcript in genomic
-        // context, so it is wrapped like any other. (An ID with no `_`, such
-        // as `MYTX.1`, is also wrapped but rendered `MYTX_.1`: #2341.)
+        // context, so it is wrapped like any other.
         let mut tx = create_test_transcript();
         tx.id = "CUSTOM_TX.1".to_string();
         assert_converted(&tx, 1500, "A", "G", "NC_000001.11(CUSTOM_TX.1):c.51+401A>G");
+
+        // The parser recognizes an Ensembl transcript without a version too;
+        // preserving its loaded ID makes that compound reference round-trip.
+        tx.id = "ENST00000000001".to_string();
+        let emitted = convert_one(&tx, 1500, "A", "G").hgvs_string();
+        assert_eq!(emitted, "NC_000001.11(ENST00000000001):c.51+401A>G");
+        let parsed = crate::parse_hgvs(&emitted).unwrap();
+        let accession = parsed.accession().unwrap();
+        assert_eq!(accession.transcript_accession(), tx.id);
+        assert_eq!(
+            accession
+                .genomic_context
+                .as_ref()
+                .map(|a| a.full())
+                .as_deref(),
+            Some("NC_000001.11")
+        );
+        assert_eq!(parsed.gene_symbol(), None);
+        assert_eq!(parsed.to_string(), emitted);
+
+        // Strict mode still requires a version independently of the compound
+        // identity check; lenient mode warns without changing that identity.
+        use crate::error_handling::{ErrorConfig, ErrorType};
+        use crate::hgvs::parser::parse_hgvs_with_config;
+        let lenient = parse_hgvs_with_config(&emitted, ErrorConfig::lenient()).unwrap();
+        assert_eq!(lenient.result, parsed);
+        assert_eq!(
+            lenient
+                .warnings
+                .iter()
+                .map(|w| w.error_type)
+                .collect::<Vec<_>>(),
+            vec![ErrorType::MissingVersion]
+        );
+        let strict = parse_hgvs_with_config(&emitted, ErrorConfig::strict()).unwrap_err();
+        assert!(
+            matches!(&strict, FerroError::Parse { msg, .. }
+                if msg == "Accession 'ENST00000000001' is missing a version suffix"),
+            "{strict}"
+        );
     }
 
     #[test]
