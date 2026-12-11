@@ -281,8 +281,11 @@ UNSTABLE EVALUATION SWITCH: FERRO_PARTITION
     canonical  the member-count-minimal minimal alignment
     canonical-coalesced
                canonical, plus the delins.md:44-47 merge -- a split whose
-               payload realigns as one block becomes a single delins.
-               THE DEFAULT; also used when unset or empty.
+               payload realigns as one block becomes a single delins. The
+               default up to and including v1.0.0; set it by name to reproduce
+               that output.
+    ruled      the ruled partitioner (the ruled driver). THE DEFAULT; also
+               used when unset or empty.
 
   An unrecognised value is REFUSED: this command exits with an error BEFORE it
   reads any input, naming the value you gave and the arms this build has. It
@@ -294,9 +297,9 @@ UNSTABLE EVALUATION SWITCH: FERRO_PARTITION
   The refusal is delivered here, at the entry point, rather than by panicking
   from inside the normalizer. A development-only switch must not be able to
   abort a process that merely happens to have the variable set, so in a release
-  build the library itself falls safe to `live` and leaves the refusal for a
-  binary to report. Every arm is still honoured in every build -- it is only the
-  handling of a value that names NO arm that differs.
+  build the library itself falls safe to the default (`ruled`) and leaves the
+  refusal for a binary to report. Every arm available in this build is honoured;
+  the handling of an unavailable or unrecognised name differs.
 
   It is read once per process and cached, so it cannot be changed after the
   first variant is normalized. That is also why this is an environment variable
@@ -311,6 +314,12 @@ UNSTABLE EVALUATION SWITCH: FERRO_PARTITION
       ferro normalize -i variants.txt --reference DIR -f tsv -j 10 > candidate.tsv
     diff <(cut -f3 shipped.tsv) <(cut -f3 candidate.tsv)
 ")]
+    #[cfg_attr(
+        feature = "dev",
+        command(
+            after_long_help = "Dev-only partition arm: op-extract (available only in builds with the dev feature)."
+        )
+    )]
     Normalize {
         /// HGVS variant to normalize
         variant: Option<String>,
@@ -4709,7 +4718,13 @@ mod tests {
             .expect("`normalize` subcommand")
             .clone();
         let help = normalize.render_long_help().to_string();
-        for value in ["live", "shadow", "canonical", "canonical-coalesced"] {
+        for value in [
+            "live",
+            "shadow",
+            "canonical",
+            "canonical-coalesced",
+            "ruled",
+        ] {
             assert!(
                 help.contains(value),
                 "`normalize --help` does not mention the `{value}` partition rule; \
@@ -4718,6 +4733,21 @@ mod tests {
                  reader learns which arms the build has"
             );
         }
+        if cfg!(feature = "dev") {
+            assert!(
+                help.contains("op-extract"),
+                "dev-only arm must be documented"
+            );
+        } else {
+            assert!(
+                !help.contains("op-extract"),
+                "release help must not advertise the dev-only arm"
+            );
+        }
+        assert!(
+            !help.contains("Every arm is still honoured in every build"),
+            "help must distinguish build-dependent arm availability"
+        );
         assert!(
             help.contains("FERRO_PARTITION"),
             "the switch itself must be named in the help"

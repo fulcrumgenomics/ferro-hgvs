@@ -238,6 +238,48 @@ fn window_outcome(
     )
 }
 
+/// Original, former, and current spellings converge and stay fixed at the pinned form.
+fn assert_spelling_converges(
+    nz: &Normalizer<JsonProvider>,
+    descriptions: [&str; 3],
+    expected: &str,
+) {
+    for desc in descriptions {
+        let input = parse_hgvs(desc).expect("parse equivalent spelling");
+        for direction in [ShuffleDirection::ThreePrime, ShuffleDirection::FivePrime] {
+            let options = FromSequencesOptions::default().with_direction(direction);
+            let derived = nz
+                .rederive(&input, &options, false)
+                .expect("rederive alias");
+            assert_eq!(derived.to_string(), expected, "{direction:?}: {desc}");
+            assert_eq!(
+                nz.rederive(&derived, &options, false)
+                    .expect("rederive fixed point")
+                    .to_string(),
+                expected,
+                "{direction:?} fixed point: {desc}"
+            );
+        }
+        let normalized = nz.normalize(&input).expect("normalize alias");
+        assert_eq!(normalized.to_string(), expected, "normalize: {desc}");
+        assert_eq!(
+            nz.normalize(&normalized)
+                .expect("normalize fixed point")
+                .to_string(),
+            expected,
+            "normalize fixed point: {desc}"
+        );
+        assert_eq!(
+            nz.normalize_with_diagnostics(&input)
+                .expect("normalize alias with diagnostics")
+                .result
+                .to_string(),
+            expected,
+            "diagnostic normalize: {desc}"
+        );
+    }
+}
+
 /// Build `(reference_window, alternate_window)` from a TEMPLATE window
 /// `[win_lo..=win_hi]` (1-based): delete the 1-based positions in `dels`, and
 /// insert `payload` immediately after 1-based `ins_after`. `position` for
@@ -291,18 +333,72 @@ fn tightest_del_run_then_big_insertion_rederives() {
     let nz = Normalizer::new(provider(TEMPLATE));
     let desc = "NC_TEST.1:g.[335delT;336delT;337delT;338delC;339delC;340delT;341delT;342delC;343_344insCCCGAACAAAGAAATCACGTCTCTCGGAGG]";
     let got = rederive(&nz, desc, false);
-    // Pin the exact derived members, not merely that they re-apply.
-    // `merge_coincident_insertions` concatenates coincident payloads in list
-    // order, and that order is trusted rather than verified (see the module doc),
-    // with `verify_round_trip` the only backstop — so a wrong concatenation that
-    // still re-applied would pass an `is_ok()` check. Captured from the current
-    // run; if a deliberate derivation change moves it, update the string.
+    // Pin the source-adjacent peel, not merely that it re-applies. The former
+    // `342_343dup` source was separated from `340T>G`; `341_342dup` touches it
+    // and no longer shares the trailing insertion's slot. The direct Cut test
+    // below keeps the historical coincident-slot payload-order guard.
     let Outcome::Ok(derived) = got else {
         panic!("{}: {}", got.tag(), got.detail());
     };
     assert_eq!(
-        derived, "NC_TEST.1:g.[336delinsCCCGAACAAAGAAA;338_339insA;340T>G;343_344insCTCGGAGG]",
+        derived,
+        "NC_TEST.1:g.[336delinsCCCGAACAAAGAAA;338_339insA;340T>G;341_342dup;343_344insCGGAGG]",
         "the #2201 derivation for the tightest reported case is pinned"
+    );
+    assert_spelling_converges(
+        &nz,
+        [
+            desc,
+            "NC_TEST.1:g.[336delinsCCCGAACAAAGAAA;338_339insA;340T>G;343_344insCTCGGAGG]",
+            &derived,
+        ],
+        &derived,
+    );
+}
+
+/// Keep the original collision covered even when derivation chooses another peel.
+#[test]
+fn historical_coincident_dup_ins_folds_in_payload_order() {
+    use ferro_hgvs::partition::metrics::{RefApplier, SequenceApplier};
+    use ferro_hgvs::partition::ruled::{Cut, Label, Run};
+    use ferro_hgvs::partition::{BlockCtx, EditKind, FrameContext, Member, Molecule, Provenance};
+
+    let ctx = BlockCtx {
+        reference: b"CT",
+        resulting: b"CTCTCGGAGG",
+        frame: &FrameContext::NonCoding,
+        molecule: Molecule::Dna,
+        provenance: &Provenance::none(),
+    };
+    let cut = Cut::new(
+        &ctx,
+        vec![
+            Run {
+                ref_start: 2,
+                ref_end: 2,
+                alt: b"CT".to_vec(),
+                label: Label::Dup,
+                locked: true,
+            },
+            Run::unlabelled(2, 2, b"CGGAGG".to_vec()),
+        ],
+    )
+    .expect("the historical dup+ins collision must fold");
+    let partition = cut.to_partition();
+    assert_eq!(
+        partition.members,
+        vec![Member {
+            kind: EditKind::Ins,
+            ref_start: 2,
+            ref_end: 2,
+            inserted: b"CTCGGAGG".to_vec(),
+        }],
+        "one insertion retains the historical payload order"
+    );
+    assert!(!cut.runs()[0].locked, "the folded insertion is unlocked");
+    assert_eq!(
+        RefApplier.apply(ctx.reference, &partition),
+        Some(b"CTCTCGGAGG".to_vec())
     );
 }
 
@@ -1092,7 +1188,17 @@ fn t4d_mitochondrial_axis_rederives() {
         .expect("m. axis must derive")
         .to_string();
     assert_eq!(
-        derived, "NC_012920.1:m.[336delinsCCCGAACAAAGAAA;338_339insA;340T>G;343_344insCTCGGAGG]",
+        derived,
+        "NC_012920.1:m.[336delinsCCCGAACAAAGAAA;338_339insA;340T>G;341_342dup;343_344insCGGAGG]",
         "the m. axis derives the m.-prefixed counterpart of the tightest g. case"
+    );
+    assert_spelling_converges(
+        &nz,
+        [
+            desc,
+            "NC_012920.1:m.[336delinsCCCGAACAAAGAAA;338_339insA;340T>G;343_344insCTCGGAGG]",
+            &derived,
+        ],
+        &derived,
     );
 }

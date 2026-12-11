@@ -1294,8 +1294,13 @@ pub(crate) const FIVE_PRIME: Census = Census {
     // three sum to `converged`'s +46 above. Its 5'UTR fold then moves all three
     // DOWN again — `split_two` -64, `split_three` -26, `split_more` -12 — as the
     // CDS/5'UTR straddle families converge; those three sum to `converged`'s +102.
-    split_two: 869,
-    split_three: 50,
+    // The early CDS-end bound removes an unsupported codon merge around c.*3
+    // (DNA/delins.md:18, delins-codon-carve-out-gap-one). The two strand families
+    // s00-c3{p,m}-cds-end-dup-dup-p2-sep2 gain a third 5' form: split_two -2,
+    // split_three +2, NOT improved confluence. All other counters are unchanged;
+    // spec_corpus_regressions pins every spelling in both directions/strands.
+    split_two: 867,
+    split_three: 52,
     split_more: 10,
     underdetermined: 0,
     // Re-blessed DOWN to zero by #1650, the same four `cds-end` families as at 3'.

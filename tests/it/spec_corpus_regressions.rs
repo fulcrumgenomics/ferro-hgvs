@@ -527,6 +527,69 @@ fn a_deletion_flush_against_an_insertion_at_the_cds_end_changes_the_sequence() {
     }
 }
 
+/// DNA/delins.md:18 and `delins-codon-carve-out-gap-one` require the two changes
+/// to affect one amino acid. Continuing the codon grid into the 3'UTR used to
+/// merge insertions around c.*3 into c.*3delinsTTAAT. Neither strand has an amino
+/// acid there. Preserve the independently licensed pieces instead.
+///
+/// These are the spellings of s00-c3{p,m}-cds-end-dup-dup-p2-sep2, constructed
+/// independently of row enumeration. They still do not converge: removing the
+/// unsupported merge adds a third 5' form, not a confluence improvement.
+#[test]
+fn utr_insertions_do_not_merge_on_the_codon_grid_past_the_cds() {
+    let core = at_core();
+    for strand in [Strand::Plus, Strand::Minus] {
+        let frame = Frame::build(RefShape::CodingMultiExon(strand), &core);
+        let (cds_start, cds_end) = frame.cds().expect("a coding frame has a CDS");
+        let last_cds = cds_end - cds_start + 1;
+        assert_eq!(&frame.served()[cds_end - 1..cds_end + 5], "TTTAAT");
+        let dups = format!("NM_TEST.1:c.[{last_cds}_*1dup;*4_*5dup]");
+        let repeat = format!("NM_TEST.1:c.[{last_cds}_*2T[5];*4_*5dup]");
+        let first_ins = format!("NM_TEST.1:c.[{}_{}insTT;*4_*5dup]", last_cds - 1, last_cds);
+        let second_ins = format!("NM_TEST.1:c.[{last_cds}_*1dup;*3_*4insAT]");
+        let reversed = format!("NM_TEST.1:c.[*4_*5dup;{last_cds}_*1dup]");
+        let single = "NM_TEST.1:c.*3delinsTTAAT";
+        let denoted = match denotation_of(frame.provider(), frame.served(), &dups) {
+            Denotation::Sequence(sequence) => sequence,
+            other => panic!("the two dups must denote a concrete sequence: {other:?}"),
+        };
+        let cases = [
+            (dups.as_str(), dups.as_str(), repeat.as_str()),
+            ("NM_TEST.1:c.*2_*5delinsTTTAATAT", single, single),
+            (first_ins.as_str(), repeat.as_str(), repeat.as_str()),
+            (
+                "NM_TEST.1:c.[*2_*3insTT;*4_*5dup]",
+                repeat.as_str(),
+                repeat.as_str(),
+            ),
+            (second_ins.as_str(), dups.as_str(), repeat.as_str()),
+            (reversed.as_str(), dups.as_str(), repeat.as_str()),
+        ];
+        for direction in [ShuffleDirection::FivePrime, ShuffleDirection::ThreePrime] {
+            for (input, five_prime, three_prime) in cases {
+                assert_eq!(
+                    denotation_of(frame.provider(), frame.served(), input),
+                    Denotation::Sequence(denoted.clone()),
+                    "every family spelling must denote the same concrete sequence"
+                );
+                let output = normalize(&frame, input, direction);
+                let expected = if direction == ShuffleDirection::FivePrime {
+                    five_prime
+                } else {
+                    three_prime
+                };
+                assert_eq!(output, expected, "{strand:?} {direction:?}: {input}");
+                assert_eq!(
+                    denotation_of(frame.provider(), frame.served(), &output),
+                    Denotation::Sequence(denoted.clone()),
+                    "{strand:?} {direction:?}: {input} -> {output} must preserve bases"
+                );
+                assert_eq!(normalize(&frame, &output, direction), output);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // A negative result, pinned because it is worth as much as a defect
 // ---------------------------------------------------------------------------
