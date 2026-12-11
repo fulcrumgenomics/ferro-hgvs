@@ -3343,14 +3343,18 @@ impl MultiFastaProvider {
                         Some(b) => cdot.get_transcript_on_build_exact(&resolved, b),
                         None => cdot.get_transcript_exact(&resolved),
                     };
-                    if let Some(tx) = cdot_tx_opt {
-                        // cdot's flat exon table and CDS bounds on the
-                        // 1-based inclusive axes `TxExon` uses (#742). The
-                        // CDS bounds are already flat transcript offsets —
-                        // `from_genome_build` maps cdot's gap-collapsed
-                        // `start_codon`/`stop_codon` onto the exon table's own
-                        // space (#1619) — so this is a pure basis shift.
-                        let flat = tx.flat_coordinates();
+                    // cdot's flat exon table and CDS bounds on the 1-based
+                    // inclusive axes `TxExon` uses (#742). The CDS bounds are
+                    // already flat transcript offsets — `from_genome_build`
+                    // maps cdot's gap-collapsed `start_codon`/`stop_codon` onto
+                    // the exon table's own space (#1619) — so this is a pure
+                    // basis shift. A record whose coordinates cannot be
+                    // shifted is not used, and neither is another build's
+                    // copy of it below: invalid coordinates are not a missing
+                    // alignment.
+                    let cdot_flat = cdot_tx_opt.map(|tx| (tx, tx.flat_coordinates()));
+                    let cdot_invalid = matches!(cdot_flat, Some((_, None)));
+                    if let Some((tx, Some(flat))) = cdot_flat {
                         let exons: Vec<TxExon> = flat.exons;
 
                         // Validate exon continuity - for mRNA transcripts, tx coordinates
@@ -3391,9 +3395,14 @@ impl MultiFastaProvider {
                                 cds_start_incomplete: tx.cds_start_incomplete,
                             }
                         }
-                    } else if let Some(tx) = (build_hint.is_none())
+                    } else if let Some((tx, cds_start)) = (build_hint.is_none() && !cdot_invalid)
                         .then(|| cdot.get_transcript_exact_any_build(&resolved))
                         .flatten()
+                        .and_then(|tx| match tx.cds_start {
+                            // 0-based → 1-based
+                            Some(start) => Some((tx, Some(start.checked_add(1)?))),
+                            None => Some((tx, None)),
+                        })
                     {
                         // #718: the exact version is absent from the active cdot
                         // build but present in another loaded build. CDS in
@@ -3407,7 +3416,7 @@ impl MultiFastaProvider {
                         TranscriptMetadata {
                             gene_symbol: tx.gene_name.clone(),
                             strand: tx.strand,
-                            cds_start: tx.cds_start.map(|s| s + 1), // 0-based → 1-based
+                            cds_start,
                             cds_end: tx.cds_end,
                             chromosome: None,
                             exons: vec![TxExon {
@@ -4307,6 +4316,12 @@ impl ReferenceProvider for MultiFastaProvider {
                 .cdot_mapper
                 .as_ref()
                 .is_some_and(|cdot| cdot.has_transcript_exact(id))
+    }
+
+    /// Only the transcript FASTA's own record for exactly `id` is deposited;
+    /// an exact-version cdot synthesis rebuilds the bases from the genome.
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        self.has_transcript_exact(id)
     }
 
     fn get_sequence(&self, id: &str, start: u64, end: u64) -> Result<String, FerroError> {
@@ -9211,6 +9226,30 @@ NC_000001.11\tRefSeq\tmatch\t9000\t9099\t100\t+\t.\tID=a1;Target=NG_008000.1 1 1
     /// cdot primary = GRCh37, no caller build hint → resulting
     /// `Transcript.genome_build` must be GRCh37, not the historical default.
     #[test]
+    fn an_overflowing_cdot_cds_start_is_not_read_through_the_any_build_fallback() {
+        use crate::data::cdot::CdotMapper;
+
+        let (mut provider, _kept) = build_provider_with_genome_and_named_tx("NM_TEST.1");
+        let json = format!(
+            r#"{{"transcripts": {{"NM_TEST.1": {{"contig": "NC_TEST.1", "strand": "+",
+                "exons": [[10, 30, 0, 20]], "cds_start": {}, "cds_end": 20}}}}}}"#,
+            u64::MAX
+        );
+        provider.cdot_mapper =
+            Some(CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap());
+        for strict in [false, true] {
+            let loaded = if strict {
+                provider.get_transcript_strict("NM_TEST.1")
+            } else {
+                provider.get_transcript("NM_TEST.1").map(|tx| (*tx).clone())
+            }
+            .expect("the FASTA record is served without the invalid cdot frame");
+            assert_eq!(loaded.cds_start, None, "strict={strict}");
+            assert_eq!(loaded.chromosome, None, "strict={strict}");
+        }
+    }
+
+    #[test]
     fn test_main_path_falls_back_to_cdot_primary_build_grch37() {
         use crate::data::cdot::CdotMapper;
         use crate::reference::transcript::{GenomeBuild, Strand};
@@ -9638,6 +9677,24 @@ NC_000001.11\tRefSeq\tmatch\t9000\t9099\t100\t+\t.\tID=a1;Target=NG_008000.1 1 1
         assert!(!provider.has_transcript_exact("NM_TEST.1"));
         // ...but cdot carries the exact version, so it is version-exact.
         assert!(provider.has_transcript_version_exact("NM_TEST.1"));
+    }
+
+    /// Only a transcript whose exact version the FASTA ships has deposited
+    /// bases: an exact-version cdot synthesis is version-exact but rebuilt
+    /// from the genome, and a sibling version's bases are another transcript.
+    #[test]
+    fn deposited_transcript_sequence_is_the_exact_fasta_record() {
+        use crate::reference::transcript::Strand;
+        let (provider, _kept) = build_provider_with_transcripts(&[("NM_212556.4", "TTTTGGGGCC")]);
+        assert!(provider.has_deposited_transcript_sequence("NM_212556.4"));
+        assert!(!provider.has_deposited_transcript_sequence("NM_212556.2"));
+        assert!(!provider.has_deposited_transcript_sequence("NM_212556"));
+
+        let (mut provider, _kept) = build_provider_with_test_genome();
+        let tx = build_single_exon_synthetic_tx(Strand::Plus);
+        provider.cdot_mapper = Some(CdotMapper::from_transcripts(std::iter::once(&tx)));
+        assert!(provider.has_transcript_version_exact("NM_TEST.1"));
+        assert!(!provider.has_deposited_transcript_sequence("NM_TEST.1"));
     }
 
     #[test]

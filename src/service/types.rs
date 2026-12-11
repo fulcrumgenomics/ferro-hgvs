@@ -1191,7 +1191,10 @@ pub struct VcfToHgvsResponse {
     /// Protein HGVS notation (if applicable)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hgvs_p: Option<String>,
-    /// Error message if conversion failed
+    /// Why a requested description is absent. It can accompany valid
+    /// descriptions: for example, `hgvs_g` and `hgvs_c` with no `hgvs_p` when
+    /// protein prediction is unavailable. Use every description that is present,
+    /// even when `error` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Processing time in milliseconds
