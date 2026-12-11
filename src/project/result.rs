@@ -14,10 +14,11 @@ use crate::normalize::NormalizationWarning;
 /// the axis code alone (#1198).
 ///
 /// Each field names the like-named axis of [`VariantProjection`] and holds an
-/// explanation written for a user to read — see the projector's
-/// `variant_decline_explanation`, which drops the `FerroError` class label and
-/// refuses to record errors that describe the reference data rather than the
-/// variant.
+/// explanation written for a user to read. Variant-derived explanations pass
+/// through the projector's `variant_decline_explanation`, which drops the
+/// `FerroError` class label and excludes reference-data errors. The protein
+/// metadata-identity refusal below is recorded separately: it explains why
+/// writing that axis would rename a loaded reference key.
 ///
 /// **`None` does not mean "no reason exists."** A field is `None` when that axis
 /// is present, when it was never applicable to the input, *or* when its decline
@@ -27,7 +28,9 @@ use crate::normalize::NormalizationWarning;
 /// insertion (#1264, in `project_variant_inner`), the two bare-transcript direct
 /// paths where the axis declines because the *description* names no genomic
 /// parent rather than because the reference lacks an alignment (#1713), and an
-/// allele's carry-up of whichever member recorded one.
+/// allele's carry-up of whichever member recorded one. `protein` records a
+/// refused PAR-Y metadata identifier whose canonical spelling would name a
+/// different raw reference key, including an allele member's carried-up refusal.
 ///
 /// **Populated is not the same as complete.** The projector still has
 /// articulated-but-unrecorded declines: on `genomic`, the re-anchor failure in

@@ -12,6 +12,7 @@
 //! part. The former name `MockProvider` remains as a compatibility alias.
 
 use crate::error::FerroError;
+use crate::hgvs::accession_identity::accession_base;
 use crate::hgvs::variant::Accession;
 use crate::reference::provider::{GenomicPlacement, ReferenceProvider};
 use crate::reference::transcript::{Strand, Transcript};
@@ -762,6 +763,7 @@ impl ReferenceProvider for JsonProvider {
             if let Some(parent) = accession.genomic_context.as_deref() {
                 if let Some(build) = self.infer_genome_build(parent) {
                     let tx_id = accession.transcript_accession();
+                    let query_base = accession_base(&tx_id);
                     // Apply the same unversioned → versioned base-accession rule
                     // [`Self::get_transcript`] uses (`NM_123` resolves to a
                     // stored `NM_123.1`): an exact-key lookup would miss a
@@ -772,8 +774,7 @@ impl ReferenceProvider for JsonProvider {
                     // miss never resolves a different version.
                     let matches_tx_id = |keyed_id: &str| {
                         keyed_id == tx_id.as_str()
-                            || (!tx_id.contains('.')
-                                && keyed_id.split('.').next().unwrap_or(keyed_id) == tx_id.as_str())
+                            || (!tx_id.contains('.') && accession_base(keyed_id) == query_base)
                     };
                     if let Some(tx) =
                         self.build_transcripts
@@ -819,8 +820,8 @@ impl ReferenceProvider for JsonProvider {
             }
         }
 
-        // Try without version: only match a stored key whose base id (the
-        // segment before the version dot) equals the requested id. A bare
+        // Try without version: only match a stored key whose stable base
+        // (retaining a recognized PAR-Y tag) equals the requested id. A bare
         // `starts_with` would also match unrelated keys that merely share
         // a prefix (e.g. `chr1-gene.1` for a `chr1` lookup), causing a
         // genomic accession to be resolved as a transcript — see #311.
@@ -830,8 +831,9 @@ impl ReferenceProvider for JsonProvider {
         // different version. The fallback only bridges `NM_000088` →
         // `NM_000088.3`.
         if !id.contains('.') {
+            let query_base = accession_base(id);
             for (key, tx) in &self.transcripts {
-                if key.split('.').next().unwrap_or(key) == id {
+                if accession_base(key) == query_base {
                     return Ok(Arc::clone(tx));
                 }
             }
@@ -879,16 +881,17 @@ impl ReferenceProvider for JsonProvider {
         let protein_seq = if let Some(seq) = self.proteins.get(accession) {
             seq.clone()
         } else if !accession.contains('.') {
-            // Try without version: match a stored key whose base accession
-            // (the segment before the version dot) equals the requested
+            // Try without version: match a stored key whose stable base
+            // (retaining a recognized PAR-Y tag) equals the requested
             // accession. Strict base-id equality avoids the prefix-collision
             // failure mode that `get_transcript` had pre-#311.
             //
             // Gated on an unversioned query — a versioned miss must not
             // cross-version fall back (mirrors `get_transcript` above).
             let mut found = None;
+            let query_base = accession_base(accession);
             for (key, seq) in &self.proteins {
-                if key.split('.').next().unwrap_or(key) == accession {
+                if accession_base(key) == query_base {
                     found = Some(seq.clone());
                     break;
                 }
@@ -932,8 +935,9 @@ impl ReferenceProvider for JsonProvider {
             return Ok(seq.len() as u64);
         }
         if !accession.contains('.') {
+            let query_base = accession_base(accession);
             for (key, seq) in &self.proteins {
-                if key.split('.').next().unwrap_or(key) == accession {
+                if accession_base(key) == query_base {
                     return Ok(seq.len() as u64);
                 }
             }

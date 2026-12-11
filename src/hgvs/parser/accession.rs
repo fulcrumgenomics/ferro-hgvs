@@ -633,8 +633,22 @@ fn parse_ensembl_accession(input: &str, allow_compound: bool) -> IResult<&str, A
     let (input, prefix) = parse_ensembl_prefix(input)?;
     let (input, number) = digit1.parse(input)?;
     let (input, version) = opt(preceded(tag("."), parse_version)).parse(input)?;
+    let (input, par_y) = opt(tag("_PAR_Y")).parse(input)?;
 
-    let outer = Accession::with_style(prefix, number, version, true);
+    // HGVS delegates identifier structure to its source database
+    // (assets/hgvs-nomenclature/docs/background/refseq.md:21-25). GENCODE
+    // releases 25-43 appended _PAR_Y to Y-PAR gene/transcript identifiers:
+    // https://www.gencodegenes.org/pages/faq.html
+    // https://www.gencodegenes.org/pages/data_format.html
+    // Keep that discriminator independent of the numeric version for both
+    // direct and compound references; otherwise an inner transcript becomes
+    // a gene selector. This shared Ensembl rule is lexical compatibility, not
+    // a claim that GENCODE issued every accepted feature/species combination.
+    let outer = if par_y.is_some() {
+        Accession::with_style(prefix, format!("{number}_PAR_Y"), version, true)
+    } else {
+        Accession::with_style(prefix, number, version, true)
+    };
 
     // Compound reference syntax: outer(inner), e.g. `ENSG…(ENST…)`. See
     // `try_compound_suffix`.

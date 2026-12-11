@@ -845,7 +845,7 @@ impl<'a> VcfToHgvsConverter<'a> {
     ///   `NM_000088.3`, `LRG_199t1.1` as `LRG_199t1`), or as a compound
     ///   `genomic(transcript)` reference: an error. Writing it would silently
     ///   name another sequence.
-    /// - It stops inside the ID or reads nothing (`ENST00000000001.1_PAR_Y`
+    /// - It stops inside the ID or reads nothing (`ENST00000000001.1_PAR_X`
     ///   stops after `.1`): the ID verbatim, as an opaque accession, when it
     ///   is printable ASCII with no `:`, `(` or `)`. The description then
     ///   fails to parse at the first character the parser did not take,
@@ -856,7 +856,9 @@ impl<'a> VcfToHgvsConverter<'a> {
     /// The actual reference emitted by Display, including any gene selector,
     /// is also checked with a complete description. If it parses as another
     /// reference or gene, conversion fails rather than omitting the selector.
-    /// Opaque IDs, including `_PAR_Y`, remain verbatim and may not parse.
+    /// Recognized `_PAR_Y` Ensembl IDs retain their typed transcript identity;
+    /// opaque IDs such as the unsupported `_PAR_X` spelling remain verbatim
+    /// and may not parse.
     ///
     /// "Reads back" is the default parser's reading. Lenient parsing may
     /// still correct an ID (a lowercase `nm_` prefix, say), with a warning.
@@ -898,7 +900,7 @@ impl<'a> VcfToHgvsConverter<'a> {
                     )));
                 }
             }
-            // Opaque IDs such as _PAR_Y deliberately remain verbatim even
+            // Unsupported IDs such as _PAR_X deliberately remain verbatim even
             // when the default parser cannot read the resulting description.
             Ok(accession)
         };

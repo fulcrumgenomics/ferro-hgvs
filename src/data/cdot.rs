@@ -24,6 +24,9 @@
 //! For type-safe coordinate handling, see [`crate::coords`].
 
 use crate::error::FerroError;
+use crate::hgvs::accession_identity::{
+    accession_base, ensembl_par_y_base_version, AccessionFallbackIndex, AccessionIdentity,
+};
 use crate::hgvs::location::CdsPos;
 use crate::liftover::aliases::ContigAliases;
 use crate::reference::transcript::GenomeBuild;
@@ -44,7 +47,7 @@ use superintervals::IntervalMap;
 /// and the choice of an `i8` strand / flattened cigar encoding — stay contained
 /// to the cache layer. `from_rkyv_file`/`to_rkyv_file` convert at the boundary.
 mod rkyv_cache {
-    use super::{CdotMapper, CdotTranscript, CigarOp};
+    use super::{AccessionFallbackIndex, CdotMapper, CdotTranscript, CigarOp};
     use crate::error::FerroError;
     use crate::reference::Strand;
     use rkyv::{Archive, Deserialize, Serialize};
@@ -66,7 +69,10 @@ mod rkyv_cache {
     // a v3 cache would rehydrate the 58 gapped GRCh38 builds with a CDS short by
     // the enclosed gap, which is exactly the defect this bump exists to stop
     // surviving in a cache.
-    pub(super) const RKYV_FORMAT_VERSION: u32 = 4;
+    // v5: base_to_versioned retains the Ensembl PAR-Y discriminator and ranks
+    // its numeric versions independently of the untagged twin.
+    // v6: index keys retain the recognized-PAR-Y versus legacy category.
+    pub(super) const RKYV_FORMAT_VERSION: u32 = 6;
 
     #[derive(Archive, Serialize, Deserialize)]
     pub(super) struct RkyvCigar {
@@ -97,7 +103,8 @@ mod rkyv_cache {
         pub(super) transcripts: HashMap<String, RkyvTx>,
         pub(super) contig_index: HashMap<String, Vec<String>>,
         pub(super) contig_alias_to_canonical: HashMap<String, String>,
-        pub(super) base_to_versioned: HashMap<String, String>,
+        pub(super) legacy_base_to_versioned: HashMap<String, String>,
+        pub(super) par_y_base_to_versioned: HashMap<String, String>,
         pub(super) lrg_to_refseq: HashMap<String, String>,
         pub(super) primary_build: Option<String>,
         pub(super) alt_build_transcripts: HashMap<String, HashMap<String, RkyvTx>>,
@@ -211,7 +218,7 @@ mod rkyv_cache {
     pub(super) struct CdotMaps {
         pub contig_index: FxHashMap<String, Vec<String>>,
         pub contig_alias_to_canonical: FxHashMap<String, String>,
-        pub base_to_versioned: FxHashMap<String, String>,
+        pub base_to_versioned: AccessionFallbackIndex,
         pub lrg_to_refseq: FxHashMap<String, String>,
         pub primary_build: Option<String>,
         pub alt_build_transcripts: FxHashMap<String, FxHashMap<String, CdotTranscript>>,
@@ -262,7 +269,10 @@ mod rkyv_cache {
         Ok(CdotMaps {
             contig_index,
             contig_alias_to_canonical: str_map(&a.contig_alias_to_canonical),
-            base_to_versioned: str_map(&a.base_to_versioned),
+            base_to_versioned: AccessionFallbackIndex::from_maps(
+                str_map(&a.legacy_base_to_versioned),
+                str_map(&a.par_y_base_to_versioned),
+            ),
             lrg_to_refseq: str_map(&a.lrg_to_refseq),
             primary_build: a.primary_build.as_ref().map(|s| s.as_str().to_string()),
             alt_build_transcripts,
@@ -367,7 +377,10 @@ mod rkyv_cache {
             // it succeeds is the unchecked path in `root()` sound.
             let root = rkyv::access::<ArchivedRkyvSnapshot, rkyv::rancor::Error>(&self.mmap[..])
                 .map_err(|e| FerroError::Io {
-                    msg: format!("cdot rkyv archive failed structural validation: {e}"),
+                    msg: format!(
+                        "cdot rkyv archive failed structural validation \
+                         (expected schema {RKYV_FORMAT_VERSION}; regenerate older caches): {e}"
+                    ),
                 })?;
             let version = root.format_version.to_native();
             if version != RKYV_FORMAT_VERSION {
@@ -478,6 +491,11 @@ mod rkyv_cache {
                     None
                 }
             }
+        }
+
+        pub(super) fn get_with_key(&self, accession: &str) -> Option<(&str, &CdotTranscript)> {
+            let (key, _) = self.root().transcripts.get_key_value(accession)?;
+            Some((key.as_str(), self.get(accession)?))
         }
 
         /// Genomic extent `(min_exon_start, max_exon_end)` of `accession`, read
@@ -600,8 +618,15 @@ mod rkyv_cache {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-            base_to_versioned: m
+            legacy_base_to_versioned: m
                 .base_to_versioned
+                .legacy()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            par_y_base_to_versioned: m
+                .base_to_versioned
+                .par_y()
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
@@ -649,7 +674,8 @@ mod rkyv_cache {
             transcripts,
             contig_index: HashMap::new(),
             contig_alias_to_canonical: HashMap::new(),
-            base_to_versioned: HashMap::new(),
+            legacy_base_to_versioned: HashMap::new(),
+            par_y_base_to_versioned: HashMap::new(),
             lrg_to_refseq: HashMap::new(),
             primary_build: None,
             alt_build_transcripts: HashMap::new(),
@@ -717,16 +743,48 @@ const CDOT_BINCODE_MAGIC: [u8; 4] = *b"FCDT";
 // `RKYV_FORMAT_VERSION`, not after it: a *fresh* v3 bincode cache is loaded in
 // preference to the JSON and then PROMOTED to an rkyv archive, so leaving it at
 // 3 would launder the stale values into a current-version rkyv file.
-const CDOT_BINCODE_VERSION: u32 = 4;
+// v5: invalidate the old PAR-Y-colliding base index in both formats; otherwise
+// a v4 bincode cache could be promoted into a current rkyv archive.
+// v6: store separate recognized-PAR-Y and legacy buckets, not a shared base.
+const CDOT_BINCODE_VERSION: u32 = 6;
 
-/// Parse the integer version suffix of an accession (`"NM_003002.4"` -> `Some(4)`),
-/// or `None` when there is no trailing numeric `.<n>`. Used to pick the highest
-/// version deterministically when resolving a base accession to a specific one.
+/// Parse the numeric version, including before a recognized PAR-Y tag.
+/// Other IDs retain the legacy first-dot numeric-version rule. Used to rank
+/// versions when resolving a base accession to a specific one.
 fn accession_version(accession: &str) -> Option<u32> {
+    if let Some((_, version)) = ensembl_par_y_base_version(accession) {
+        return version;
+    }
     accession
         .split('.')
         .nth(1)
         .and_then(|v| v.parse::<u32>().ok())
+}
+
+/// Match only version-bearing siblings for the alternate-build fallback.
+/// Ordinary/opaque IDs retain its legacy prefix-plus-dot rule; recognized PAR-Y
+/// IDs use the discriminator-aware base and an independent numeric version.
+fn versioned_base_matches(accession: &str, identity: AccessionIdentity<'_>) -> bool {
+    if let Some((key_base, version)) = ensembl_par_y_base_version(accession) {
+        return key_base == identity && version.is_some();
+    }
+    let AccessionIdentity::Legacy(base) = identity else {
+        return false;
+    };
+    accession.starts_with(base) && accession[base.len()..].starts_with('.')
+}
+
+/// Prefer higher numeric versions, with the primary index's raw-key tie-break
+/// only for recognized PAR-Y references. Legacy equal-version ties stay first.
+fn prefer_alternate_version(
+    candidate: (u32, &str),
+    current: (u32, &str),
+    identity: AccessionIdentity<'_>,
+) -> bool {
+    candidate.0 > current.0
+        || (matches!(identity, AccessionIdentity::EnsemblParY(_))
+            && candidate.0 == current.0
+            && candidate.1 > current.1)
 }
 
 /// cdot transcript alignment data (normalized internal representation).
@@ -1938,7 +1996,7 @@ struct CdotMapperSnapshot {
     transcripts: HashMap<String, CdotTranscriptSnapshot>,
     contig_index: HashMap<String, Vec<String>>,
     contig_alias_to_canonical: HashMap<String, String>,
-    base_to_versioned: HashMap<String, String>,
+    base_to_versioned: AccessionFallbackIndex,
     lrg_to_refseq: HashMap<String, String>,
     /// Genome build the snapshot was produced under, or `None` if the
     /// snapshot pre-dates the build-tracking format (only reachable via a
@@ -1958,11 +2016,12 @@ struct CdotMapperSnapshot {
 struct CdotMapperSnapshotRef<'a> {
     // These borrow the runtime `FxHashMap` fields. serde/bincode serialize a map
     // as length + entries regardless of the hasher, so the on-disk byte layout is
-    // identical to the previous `HashMap`-backed snapshot.
+    // identical to the previous `HashMap`-backed snapshot for ordinary maps.
+    // The categorized fallback index deliberately stores two maps in schema 6.
     transcripts: HashMap<&'a String, CdotTranscriptSnapshotRef<'a>>,
     contig_index: &'a FxHashMap<String, Vec<String>>,
     contig_alias_to_canonical: &'a FxHashMap<String, String>,
-    base_to_versioned: &'a FxHashMap<String, String>,
+    base_to_versioned: &'a AccessionFallbackIndex,
     lrg_to_refseq: &'a FxHashMap<String, String>,
     primary_build: Option<&'a str>,
     alt_build_transcripts: HashMap<&'a String, HashMap<&'a String, CdotTranscriptSnapshotRef<'a>>>,
@@ -2078,7 +2137,7 @@ pub struct CdotMapper {
     /// Allows lookups by UCSC-style names when `contig_index` keys are RefSeq accessions.
     contig_alias_to_canonical: FxHashMap<String, String>,
     /// Index from base accession (without version) to versioned accession.
-    base_to_versioned: FxHashMap<String, String>,
+    base_to_versioned: AccessionFallbackIndex,
     /// LRG transcript to RefSeq transcript mapping (e.g., "LRG_1t1" -> "NM_000088.3").
     lrg_to_refseq: FxHashMap<String, String>,
     /// Per-transcript data on builds OTHER than the primary load build.
@@ -2236,6 +2295,13 @@ impl CdotMapper {
         self.archive.as_ref()?.get(accession)
     }
 
+    fn primary_transcript_with_key(&self, accession: &str) -> Option<(&str, &CdotTranscript)> {
+        if let Some((key, tx)) = self.transcripts.get_key_value(accession) {
+            return Some((key.as_str(), tx));
+        }
+        self.archive.as_ref()?.get_with_key(accession)
+    }
+
     /// Is `accession` present in the primary build? Avoids materializing the
     /// record when it lives only in the archive.
     fn primary_contains(&self, accession: &str) -> bool {
@@ -2311,7 +2377,7 @@ impl CdotMapper {
             transcripts: FxHashMap::default(),
             contig_index: FxHashMap::default(),
             contig_alias_to_canonical: FxHashMap::default(),
-            base_to_versioned: FxHashMap::default(),
+            base_to_versioned: AccessionFallbackIndex::default(),
             lrg_to_refseq: FxHashMap::default(),
             alt_build_transcripts: FxHashMap::default(),
             primary_build: Some("GRCh38".to_string()),
@@ -2509,7 +2575,7 @@ impl CdotMapper {
             // deserializes into plain `HashMap`s).
             contig_index: snapshot.contig_index.into_iter().collect(),
             contig_alias_to_canonical: snapshot.contig_alias_to_canonical.into_iter().collect(),
-            base_to_versioned: snapshot.base_to_versioned.into_iter().collect(),
+            base_to_versioned: snapshot.base_to_versioned,
             lrg_to_refseq: snapshot.lrg_to_refseq.into_iter().collect(),
             // Alt-build maps are now part of the serialized format (v1), so
             // NG/NC-parent-aware resolution (#332) works on the fast path too.
@@ -3139,18 +3205,15 @@ impl CdotMapper {
         // `NM_003002.2` — absent from cdot — would resolve to `.3` or `.4`
         // arbitrarily, shifting CDS coordinates by the versions' length delta).
         // Pick the highest version deterministically so the fallback is stable.
-        if let Some(base) = accession.split('.').next() {
-            let replace = match self.base_to_versioned.get(base) {
-                None => true,
-                Some(existing) => {
-                    (accession_version(&accession), accession.as_str())
-                        > (accession_version(existing), existing.as_str())
-                }
-            };
-            if replace {
-                self.base_to_versioned
-                    .insert(base.to_string(), accession.clone());
+        let replace = match self.base_to_versioned.get(&accession) {
+            None => true,
+            Some(existing) => {
+                (accession_version(&accession), accession.as_str())
+                    > (accession_version(existing), existing.as_str())
             }
+        };
+        if replace {
+            self.base_to_versioned.insert(&accession, accession.clone());
         }
 
         self.transcripts.insert(accession, transcript);
@@ -3347,43 +3410,48 @@ impl CdotMapper {
     /// Supports version fallback: if "NM_000088.2" is not found but "NM_000088.3"
     /// exists, the latter will be returned.
     pub fn get_transcript(&self, accession: &str) -> Option<&CdotTranscript> {
+        self.get_transcript_with_key(accession).map(|(_, tx)| tx)
+    }
+
+    /// Resolve metadata together with its raw loaded key, without renaming it.
+    pub(crate) fn get_transcript_with_key(
+        &self,
+        accession: &str,
+    ) -> Option<(&str, &CdotTranscript)> {
         // First try direct lookup
-        if let Some(tx) = self.primary_transcript(accession) {
-            return Some(tx);
+        if let Some(hit) = self.primary_transcript_with_key(accession) {
+            return Some(hit);
         }
 
         // Try version fallback (e.g., NM_000088.2 -> NM_000088.3)
-        if let Some(base) = accession.split('.').next() {
-            if let Some(versioned) = self.base_to_versioned.get(base) {
-                if let Some(tx) = self.primary_transcript(versioned) {
-                    return Some(tx);
-                }
+        if let Some(versioned) = self.base_to_versioned.get(accession) {
+            if let Some(hit) = self.primary_transcript_with_key(versioned) {
+                return Some(hit);
             }
         }
 
         // For LRG transcripts, try to find via RefSeq mapping
         if accession.starts_with("LRG_") {
             if let Some(refseq) = self.lrg_to_refseq.get(accession) {
-                // Try direct lookup of RefSeq
-                if let Some(tx) = self.primary_transcript(refseq) {
-                    return Some(tx);
+                if let Some(hit) = self.primary_transcript_with_key(refseq) {
+                    return Some(hit);
                 }
-                // Try version fallback for RefSeq too
                 if let Some(base) = refseq.split('.').next() {
                     if let Some(versioned) = self.base_to_versioned.get(base) {
-                        if let Some(tx) = self.primary_transcript(versioned) {
-                            return Some(tx);
+                        if let Some(hit) = self.primary_transcript_with_key(versioned) {
+                            return Some(hit);
                         }
                     }
                 }
             }
         }
 
-        // Deferred Ensembl (#964): an `ENS*` accession absent from the primary
-        // (RefSeq) map resolves via the lazily-loaded Ensembl mapper, including
-        // that mapper's own version fallback. RefSeq accessions never reach here
-        // for Ensembl, so a pure-RefSeq workload never materializes it.
-        self.ensembl_fallback(accession, |ens| ens.get_transcript(accession))
+        if accession.starts_with("ENS") {
+            self.deferred_ensembl_mapper()?
+                .get_transcript_with_key(accession)
+        } else {
+            None
+        }
     }
 
     /// Version-**exact** transcript lookup: like [`get_transcript`](Self::get_transcript)
@@ -3520,6 +3588,15 @@ impl CdotMapper {
     /// asks for that build's view of the NM, so the resulting transcript
     /// carries the correct chromosome alignment.
     pub fn get_transcript_on_build(&self, accession: &str, build: &str) -> Option<&CdotTranscript> {
+        self.get_transcript_on_build_with_key(accession, build)
+            .map(|(_, tx)| tx)
+    }
+
+    pub(crate) fn get_transcript_on_build_with_key(
+        &self,
+        accession: &str,
+        build: &str,
+    ) -> Option<(&str, &CdotTranscript)> {
         // Treat unknown primary build (bincode snapshots without the field)
         // as a match: `alt_build_transcripts` is empty for those mappers so
         // the only data available lives in `transcripts`, and probing that
@@ -3529,7 +3606,7 @@ impl CdotMapper {
             None => true,
         };
         if primary_matches {
-            return self.get_transcript(accession);
+            return self.get_transcript_with_key(accession);
         }
         // Alt-build path: resolve LRG → RefSeq before consulting the alt
         // map so build-specific lookups honor the same LRG fallback as
@@ -3547,8 +3624,8 @@ impl CdotMapper {
         // Eagerly-captured alt views for this build, if any. Absent when the
         // build is deferred (consulted below).
         if let Some(alt) = self.alt_build_transcripts.get(build) {
-            if let Some(tx) = alt.get(resolved) {
-                return Some(tx);
+            if let Some((key, tx)) = alt.get_key_value(resolved) {
+                return Some((key.as_str(), tx));
             }
             // Version fallback within the alt-build map. Deterministically pick
             // the highest numeric version among siblings sharing the base, rather
@@ -3556,30 +3633,27 @@ impl CdotMapper {
             // hold more than one version of the same base accession, and
             // returning whichever the hasher landed on first was nondeterministic
             // across runs (#389 follow-up).
-            if let Some(base) = resolved.split('.').next() {
-                let mut best: Option<(u32, &CdotTranscript)> = None;
-                for (k, v) in alt {
-                    if !(k.starts_with(base) && k[base.len()..].starts_with('.')) {
-                        continue;
-                    }
-                    let ver = k[base.len() + 1..]
-                        .split('.')
-                        .next()
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(0);
-                    if best.is_none_or(|(cur, _)| ver > cur) {
-                        best = Some((ver, v));
-                    }
+            let base = accession_base(resolved);
+            let mut best: Option<(u32, &str, &CdotTranscript)> = None;
+            for (k, v) in alt {
+                if !versioned_base_matches(k, base) {
+                    continue;
                 }
-                if let Some((_, tx)) = best {
-                    return Some(tx);
+                let ver = accession_version(k).unwrap_or(0);
+                if best.is_none_or(|(cur, key, _)| {
+                    prefer_alternate_version((ver, k.as_str()), (cur, key), base)
+                }) {
+                    best = Some((ver, k.as_str(), v));
                 }
+            }
+            if let Some((_, key, tx)) = best {
+                return Some((key, tx));
             }
         }
         // Not in the eagerly-captured alt views — consult a deferred secondary
         // build (e.g. a manifest's GRCh37 cdot) loaded lazily on first use.
         self.deferred_alt_mapper(build)?
-            .get_transcript_on_build(accession, build)
+            .get_transcript_on_build_with_key(accession, build)
     }
 
     /// Record a secondary build to load lazily on first use, instead of folding
@@ -3730,13 +3804,11 @@ impl CdotMapper {
                 builds.push(primary);
             }
         }
+        let base = accession_base(accession);
         for (build, alt) in &self.alt_build_transcripts {
             // Direct hit, or versioned-base fallback.
-            let hit = alt.contains_key(accession)
-                || accession.split('.').next().is_some_and(|base| {
-                    alt.keys()
-                        .any(|k| k.starts_with(base) && k[base.len()..].starts_with('.'))
-                });
+            let hit =
+                alt.contains_key(accession) || alt.keys().any(|k| versioned_base_matches(k, base));
             if hit {
                 builds.push(build.clone());
             }
@@ -4139,6 +4211,717 @@ impl CdotMapper {
 impl Default for CdotMapper {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod issue_2352_par_y_consumer_tests {
+    use super::*;
+
+    mod phase7 {
+        use super::*;
+
+        #[rstest::rstest]
+        fn phase8_recognized_tie_reduction_is_independent_of_candidate_order(
+            #[values(false, true)] reverse: bool,
+            #[values(false, true)] higher: bool,
+        ) {
+            let canonical = "ENST00000000001.2_PAR_Y";
+            let padded = if higher {
+                "ENST00000000001.03_PAR_Y"
+            } else {
+                "ENST00000000001.02_PAR_Y"
+            };
+            let candidates = if reverse {
+                [padded, canonical]
+            } else {
+                [canonical, padded]
+            };
+            let winner = candidates
+                .into_iter()
+                .reduce(|current, candidate| {
+                    if prefer_alternate_version(
+                        (accession_version(candidate).unwrap(), candidate),
+                        (accession_version(current).unwrap(), current),
+                        accession_base(Y_BASE),
+                    ) {
+                        candidate
+                    } else {
+                        current
+                    }
+                })
+                .unwrap();
+            assert_eq!(winner, if higher { padded } else { canonical });
+        }
+
+        #[rstest::rstest]
+        #[case::ordinary(["NM_CONTROL.02", "NM_CONTROL.2"])]
+        #[case::opaque(["ENST00000000001_PAR_Y.02", "ENST00000000001_PAR_Y.2"])]
+        fn phase8_legacy_equal_version_reduction_retains_first_candidate(
+            #[case] candidates: [&str; 2],
+            #[values(false, true)] reverse: bool,
+        ) {
+            let [first, second] = if reverse {
+                [candidates[1], candidates[0]]
+            } else {
+                candidates
+            };
+            assert!(!prefer_alternate_version(
+                (2, second),
+                (2, first),
+                accession_base(first)
+            ));
+            assert!(prefer_alternate_version(
+                (3, second),
+                (2, first),
+                accession_base(first)
+            ));
+        }
+
+        fn family(
+            stable: u64,
+            higher: bool,
+            reverse: bool,
+        ) -> (CdotMapper, String, String, String) {
+            let canonical = format!("ENST{stable:011}.2_PAR_Y");
+            let padded = format!("ENST{stable:011}.0{}_PAR_Y", if higher { 3 } else { 2 });
+            let mut value: serde_json::Value =
+                serde_json::from_str(&cdot_json(&[&canonical, &padded])).unwrap();
+            value["transcripts"][&canonical]["gene_name"] = serde_json::json!("canonical-marker");
+            value["transcripts"][&padded]["gene_name"] = serde_json::json!("padded-marker");
+            let json = value.to_string();
+            let mut mapper = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+            let alt = mapper.alt_build_transcripts.get_mut("GRCh37").unwrap();
+            let canonical_tx = alt.remove(&canonical).unwrap();
+            let padded_tx = alt.remove(&padded).unwrap();
+            if reverse {
+                alt.insert(padded.clone(), padded_tx);
+                alt.insert(canonical.clone(), canonical_tx);
+            } else {
+                alt.insert(canonical.clone(), canonical_tx);
+                alt.insert(padded.clone(), padded_tx);
+            }
+            (mapper, json, canonical, padded)
+        }
+
+        fn backend(
+            mapper: CdotMapper,
+            json: &str,
+            mode: &str,
+            dir: &std::path::Path,
+        ) -> CdotMapper {
+            match mode {
+                "cold" => mapper,
+                "bin" => {
+                    let path = dir.join("metadata.bin");
+                    mapper.to_bincode_file(&path).unwrap();
+                    CdotMapper::from_bincode_file(path).unwrap()
+                }
+                "rkyv" => {
+                    let path = dir.join("metadata.rkyv");
+                    mapper.to_rkyv_file(&path).unwrap();
+                    CdotMapper::from_rkyv_file(path).unwrap()
+                }
+                "deferred" => {
+                    let path = dir.join("metadata.json");
+                    std::fs::write(&path, json).unwrap();
+                    let mut root = mapper;
+                    root.alt_build_transcripts.clear();
+                    root.defer_secondary_build("GRCh37", path);
+                    root
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        fn assert_record(
+            hit: Option<(&str, &CdotTranscript)>,
+            key: &str,
+            marker: &str,
+            build: &str,
+        ) {
+            let (actual_key, tx) = hit.expect("resolved raw key and metadata");
+            assert_eq!(actual_key, key, "{build}");
+            assert_eq!(tx.gene_name.as_deref(), Some(marker), "{build}: {key}");
+            assert_eq!(
+                tx.contig,
+                if build == "GRCh38" {
+                    "NC_000024.10"
+                } else {
+                    "NC_000024.9"
+                }
+            );
+        }
+
+        #[rstest::rstest]
+        fn equal_and_higher_padding_keep_key_and_record_in_every_backend(
+            #[values("cold", "bin", "rkyv", "deferred")] mode: &str,
+            #[values("GRCh38", "GRCh37")] build: &str,
+            #[values(false, true)] higher: bool,
+            #[values(false, true)] reverse: bool,
+        ) {
+            // Exercise both insertion orders without changing the comparator.
+            for stable in 1..=64 {
+                let (mapper, json, canonical, padded) = family(stable, higher, reverse);
+                let dir = tempfile::tempdir().unwrap();
+                let mapper = backend(mapper, &json, mode, dir.path());
+                let (winner, marker) = if higher {
+                    (&padded, "padded-marker")
+                } else {
+                    (&canonical, "canonical-marker")
+                };
+                for query in [
+                    format!("ENST{stable:011}_PAR_Y"),
+                    format!("ENST{stable:011}.1_PAR_Y"),
+                ] {
+                    assert_record(
+                        mapper.get_transcript_on_build_with_key(&query, build),
+                        winner,
+                        marker,
+                        build,
+                    );
+                }
+                // Exact keys win regardless of whether padding is safe to render.
+                assert_record(
+                    mapper.get_transcript_on_build_with_key(&canonical, build),
+                    &canonical,
+                    "canonical-marker",
+                    build,
+                );
+                assert_record(
+                    mapper.get_transcript_on_build_with_key(&padded, build),
+                    &padded,
+                    "padded-marker",
+                    build,
+                );
+                if build == "GRCh38" {
+                    assert_record(
+                        mapper.get_transcript_with_key(&format!("ENST{stable:011}_PAR_Y")),
+                        winner,
+                        marker,
+                        build,
+                    );
+                }
+            }
+        }
+
+        #[rstest::rstest]
+        fn padded_only_key_survives_archived_primary_and_alternate(
+            #[values("cold", "bin", "rkyv", "deferred")] mode: &str,
+            #[values("GRCh38", "GRCh37")] build: &str,
+        ) {
+            let padded = "ENST00000000001.02_PAR_Y";
+            let mut value: serde_json::Value = serde_json::from_str(&cdot_json(&[padded])).unwrap();
+            value["transcripts"][padded]["gene_name"] = serde_json::json!("padded-only-marker");
+            let json = value.to_string();
+            let mapper = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mapper = backend(mapper, &json, mode, dir.path());
+            assert_record(
+                mapper.get_transcript_on_build_with_key(Y_BASE, build),
+                padded,
+                "padded-only-marker",
+                build,
+            );
+            if build == "GRCh38" {
+                assert_record(
+                    mapper.get_transcript_with_key(Y_BASE),
+                    padded,
+                    "padded-only-marker",
+                    build,
+                );
+            }
+        }
+
+        #[rstest::rstest]
+        fn deferred_ensembl_returns_loaded_key_not_requested_selector(
+            #[values("json", "bin", "rkyv")] mode: &str,
+        ) {
+            let padded = "ENST00000000001.02_PAR_Y";
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("ensembl.{mode}"));
+            let mut value: serde_json::Value = serde_json::from_str(&cdot_json(&[padded])).unwrap();
+            value["transcripts"][padded]["gene_name"] = serde_json::json!("deferred-marker");
+            let json = value.to_string();
+            let source = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+            match mode {
+                "json" => std::fs::write(&path, json).unwrap(),
+                "bin" => source.to_bincode_file(&path).unwrap(),
+                "rkyv" => source.to_rkyv_file(&path).unwrap(),
+                _ => unreachable!(),
+            }
+            let mut root = CdotMapper::new();
+            root.defer_ensembl_primary_merge(path);
+            assert!(root.get_transcript_with_key("NM_ABSENT.1").is_none());
+            assert!(!root.deferred_ensembl_loaded());
+            assert_record(
+                root.get_transcript_with_key(Y_BASE),
+                padded,
+                "deferred-marker",
+                "GRCh38",
+            );
+            assert!(root.deferred_ensembl_loaded());
+            assert_record(
+                root.get_transcript_on_build_with_key(Y_BASE, "GRCh38"),
+                padded,
+                "deferred-marker",
+                "GRCh38",
+            );
+            assert_record(
+                root.get_transcript_on_build_with_key(padded, "GRCh38"),
+                padded,
+                "deferred-marker",
+                "GRCh38",
+            );
+        }
+    }
+
+    const X: &str = "ENST00000000001.100";
+    const Y2: &str = "ENST00000000001.2_PAR_Y";
+    const Y10: &str = "ENST00000000001.10_PAR_Y";
+    const Y_BASE: &str = "ENST00000000001_PAR_Y";
+    const Y_MISSING_VERSION: &str = "ENST00000000001.1_PAR_Y";
+
+    /// Distinct gene labels are independent witnesses for which record won.
+    fn cdot_json(ids: &[&str]) -> String {
+        let mut transcripts = serde_json::Map::new();
+        for id in ids {
+            transcripts.insert(
+                (*id).to_string(),
+                serde_json::json!({
+                    "gene_name": id,
+                    "start_codon": 0,
+                    "stop_codon": 9,
+                    "genome_builds": {
+                        "GRCh38": {
+                            "contig": "NC_000024.10", "strand": "+",
+                            "exons": [[100, 109, 1, 0, 9, "M9"]]
+                        },
+                        "GRCh37": {
+                            "contig": "NC_000024.9", "strand": "+",
+                            "exons": [[200, 209, 1, 0, 9, "M9"]]
+                        }
+                    }
+                }),
+            );
+        }
+        serde_json::json!({"transcripts": transcripts}).to_string()
+    }
+
+    fn mapper(ids: &[&str]) -> CdotMapper {
+        CdotMapper::from_reader_with_build(cdot_json(ids).as_bytes(), "GRCh38").unwrap()
+    }
+
+    fn assert_ranked_lookup(mapper: &CdotMapper, build: &str) {
+        for query in [Y_BASE, Y_MISSING_VERSION] {
+            let tx = mapper.get_transcript_on_build(query, build).unwrap();
+            assert_eq!(tx.gene_name.as_deref(), Some(Y10), "{build}: {query}");
+            assert_eq!(
+                tx.contig,
+                if build == "GRCh38" {
+                    "NC_000024.10"
+                } else {
+                    "NC_000024.9"
+                }
+            );
+        }
+        let x = mapper
+            .get_transcript_on_build("ENST00000000001", build)
+            .unwrap();
+        assert_eq!(x.gene_name.as_deref(), Some(X));
+        assert_eq!(
+            mapper
+                .get_transcript_on_build(Y2, build)
+                .unwrap()
+                .gene_name
+                .as_deref(),
+            Some(Y2),
+            "exact version takes precedence over latest-version fallback"
+        );
+        assert!(mapper
+            .get_transcript_on_build_exact(Y_MISSING_VERSION, build)
+            .is_none());
+    }
+
+    #[test]
+    fn primary_fallback_refuses_cross_twin_identity() {
+        for (stored, missing) in [(X, Y_MISSING_VERSION), (Y2, X)] {
+            let mapper = mapper(&[stored]);
+            assert!(
+                mapper.get_transcript(missing).is_none(),
+                "{stored} -> {missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn alternate_build_fallback_refuses_cross_twin_identity() {
+        for (stored, missing) in [(X, Y_MISSING_VERSION), (Y2, X)] {
+            let mapper = mapper(&[stored]);
+            assert!(
+                mapper.get_transcript_on_build(missing, "GRCh37").is_none(),
+                "{stored} -> {missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn primary_fallback_ranks_y_numerically_and_keeps_x_independent() {
+        assert_ranked_lookup(&mapper(&[Y2, Y10, X]), "GRCh38");
+    }
+
+    #[test]
+    fn alternate_build_fallback_ranks_y_numerically_and_keeps_x_independent() {
+        assert_ranked_lookup(&mapper(&[Y2, Y10, X]), "GRCh37");
+    }
+
+    #[test]
+    fn availability_does_not_claim_builds_from_other_twin() {
+        for (stored, missing) in [(X, Y_MISSING_VERSION), (Y2, X)] {
+            let mapper = mapper(&[stored]);
+            assert!(
+                mapper.available_builds_for(missing).is_empty(),
+                "{stored} -> {missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn availability_finds_bare_y_in_both_builds() {
+        let mapper = mapper(&[Y2, Y10]);
+        let mut builds = mapper.available_builds_for(Y_BASE);
+        builds.sort();
+        assert_eq!(builds, vec!["GRCh37", "GRCh38"]);
+    }
+
+    #[test]
+    fn bincode_roundtrip_keeps_y_index_and_numeric_ranking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cdot.bin");
+        mapper(&[Y2, Y10, X]).to_bincode_file(&path).unwrap();
+        let loaded = CdotMapper::from_bincode_file(&path).unwrap();
+        for build in ["GRCh38", "GRCh37"] {
+            assert_ranked_lookup(&loaded, build);
+        }
+    }
+
+    #[test]
+    fn rkyv_roundtrip_keeps_y_index_and_numeric_ranking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cdot.rkyv");
+        mapper(&[Y2, Y10, X]).to_rkyv_file(&path).unwrap();
+        let loaded = CdotMapper::from_rkyv_file(&path).unwrap();
+        for build in ["GRCh38", "GRCh37"] {
+            assert_ranked_lookup(&loaded, build);
+        }
+    }
+
+    #[test]
+    fn legacy_sibling_caches_rebuild_from_json_without_stale_bincode_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("cdot.json");
+        let bin_path = dir.path().join("cdot.bin");
+        let rkyv_path = dir.path().join("cdot.rkyv");
+        std::fs::write(&json_path, cdot_json(&[Y2, Y10, X])).unwrap();
+        write_legacy_bincode(&bin_path);
+        write_legacy_rkyv(&rkyv_path);
+
+        let (loaded, source) = CdotMapper::load_with_source(&json_path).unwrap();
+        assert_eq!(source, CdotLoadSource::JsonFallback);
+        for build in ["GRCh38", "GRCh37"] {
+            assert_ranked_lookup(&loaded, build);
+        }
+        assert!(!CdotMapper::bincode_is_current(&bin_path));
+        assert!(CdotMapper::rkyv_is_current(&rkyv_path));
+        let (warm, source) = CdotMapper::load_with_source(&json_path).unwrap();
+        assert_eq!(source, CdotLoadSource::Archive);
+        for build in ["GRCh38", "GRCh37"] {
+            assert_ranked_lookup(&warm, build);
+        }
+    }
+
+    #[test]
+    fn alternate_build_matcher_preserves_ordinary_and_opaque_version_policies() {
+        for key in ["NM_TEST.2", "NM_TEST.bad", "NM_TEST.2.extra"] {
+            assert!(versioned_base_matches(key, accession_base("NM_TEST")));
+        }
+        for key in ["NM_TEST", "NM_TESTER.2", "NM_OTHER.2"] {
+            assert!(!versioned_base_matches(key, accession_base("NM_TEST")));
+        }
+        assert!(versioned_base_matches(Y10, accession_base(Y_BASE)));
+        assert!(!versioned_base_matches(Y_BASE, accession_base(Y_BASE)));
+        assert!(!versioned_base_matches(
+            Y10,
+            accession_base("ENST00000000001")
+        ));
+        assert!(!versioned_base_matches(X, accession_base(Y_BASE)));
+        assert_eq!(accession_version("custom.2.extra"), Some(2));
+        assert_eq!(accession_version("custom.bad.2"), None);
+    }
+
+    mod phase3 {
+        use super::*;
+
+        const OPAQUE: &str = "ENST00000000001_PAR_Y.100";
+        const OPAQUE_MISSING: &str = "ENST00000000001_PAR_Y.99";
+
+        fn assert_mixed_identity(mapper: &CdotMapper, build: &str) {
+            for query in [Y_BASE, Y_MISSING_VERSION, Y2] {
+                let tx = mapper.get_transcript_on_build(query, build).unwrap();
+                assert_eq!(tx.gene_name.as_deref(), Some(Y2), "{build}: {query}");
+            }
+            for query in [OPAQUE, OPAQUE_MISSING] {
+                let tx = mapper.get_transcript_on_build(query, build).unwrap();
+                assert_eq!(tx.gene_name.as_deref(), Some(OPAQUE), "{build}: {query}");
+            }
+        }
+
+        #[test]
+        fn primary_index_keeps_recognized_y_beside_higher_opaque_version() {
+            assert_mixed_identity(&mapper(&[Y2, OPAQUE]), "GRCh38");
+        }
+
+        #[test]
+        fn alternate_build_keeps_recognized_y_beside_higher_opaque_version() {
+            assert_mixed_identity(&mapper(&[Y2, OPAQUE]), "GRCh37");
+        }
+
+        #[test]
+        fn missing_recognized_y_does_not_resolve_opaque_metadata_on_either_build() {
+            let mapper = mapper(&[OPAQUE]);
+            for build in ["GRCh38", "GRCh37"] {
+                assert_eq!(
+                    mapper
+                        .get_transcript_on_build(OPAQUE, build)
+                        .unwrap()
+                        .gene_name
+                        .as_deref(),
+                    Some(OPAQUE)
+                );
+                for query in [Y_BASE, Y_MISSING_VERSION] {
+                    assert!(
+                        mapper.get_transcript_on_build(query, build).is_none(),
+                        "{build}: recognized {query} resolved opaque metadata"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn availability_does_not_claim_recognized_y_from_opaque_metadata() {
+            let mapper = mapper(&[OPAQUE]);
+            for query in [Y_BASE, Y_MISSING_VERSION] {
+                assert!(mapper.available_builds_for(query).is_empty(), "{query}");
+            }
+            let mut builds = mapper.available_builds_for(OPAQUE);
+            builds.sort();
+            assert_eq!(builds, vec!["GRCh37", "GRCh38"]);
+        }
+
+        #[test]
+        fn bincode_roundtrip_preserves_recognized_versus_opaque_identity() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mixed.bin");
+            mapper(&[Y2, OPAQUE]).to_bincode_file(&path).unwrap();
+            let loaded = CdotMapper::from_bincode_file(&path).unwrap();
+            for build in ["GRCh38", "GRCh37"] {
+                assert_mixed_identity(&loaded, build);
+            }
+        }
+
+        #[test]
+        fn rkyv_roundtrip_preserves_recognized_versus_opaque_identity() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mixed.rkyv");
+            mapper(&[Y2, OPAQUE]).to_rkyv_file(&path).unwrap();
+            let loaded = CdotMapper::from_rkyv_file(&path).unwrap();
+            for build in ["GRCh38", "GRCh37"] {
+                assert_mixed_identity(&loaded, build);
+            }
+        }
+
+        // Freeze the schema-5 wire layouts, not the future runtime index type.
+        #[derive(serde::Serialize)]
+        struct Schema5Bincode<'a> {
+            transcripts: HashMap<&'a String, CdotTranscriptSnapshotRef<'a>>,
+            contig_index: &'a FxHashMap<String, Vec<String>>,
+            contig_alias_to_canonical: &'a FxHashMap<String, String>,
+            base_to_versioned: HashMap<&'a str, &'a str>,
+            lrg_to_refseq: &'a FxHashMap<String, String>,
+            primary_build: Option<&'a str>,
+            alt_build_transcripts:
+                HashMap<&'a String, HashMap<&'a String, CdotTranscriptSnapshotRef<'a>>>,
+        }
+
+        #[derive(rkyv::Archive, rkyv::Serialize)]
+        struct Schema5Rkyv {
+            format_version: u32,
+            transcripts: HashMap<String, rkyv_cache::RkyvTx>,
+            contig_index: HashMap<String, Vec<String>>,
+            contig_alias_to_canonical: HashMap<String, String>,
+            base_to_versioned: HashMap<String, String>,
+            lrg_to_refseq: HashMap<String, String>,
+            primary_build: Option<String>,
+            alt_build_transcripts: HashMap<String, HashMap<String, rkyv_cache::RkyvTx>>,
+        }
+
+        pub(super) fn write_old_bincode<'a>(
+            path: &Path,
+            mapper: &'a CdotMapper,
+            version: u32,
+            index: HashMap<&'a str, &'a str>,
+        ) {
+            let snapshot = Schema5Bincode {
+                transcripts: mapper
+                    .transcripts
+                    .iter()
+                    .map(|(k, v)| (k, v.into()))
+                    .collect(),
+                contig_index: &mapper.contig_index,
+                contig_alias_to_canonical: &mapper.contig_alias_to_canonical,
+                base_to_versioned: index,
+                lrg_to_refseq: &mapper.lrg_to_refseq,
+                primary_build: mapper.primary_build.as_deref(),
+                alt_build_transcripts: mapper
+                    .alt_build_transcripts
+                    .iter()
+                    .map(|(build, txs)| (build, txs.iter().map(|(k, v)| (k, v.into())).collect()))
+                    .collect(),
+            };
+            let mut bytes = CDOT_BINCODE_MAGIC.to_vec();
+            bytes.extend_from_slice(&version.to_le_bytes());
+            bincode::options()
+                .with_fixint_encoding()
+                .serialize_into(&mut bytes, &snapshot)
+                .unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        #[test]
+        fn schema5_bincode_colliding_index_is_rejected_or_rebuilt() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("schema5.bin");
+            let mapper = mapper(&[Y2, OPAQUE]);
+            write_old_bincode(&path, &mapper, 5, HashMap::from([(Y_BASE, OPAQUE)]));
+            if CdotMapper::bincode_is_current(&path) {
+                let loaded = CdotMapper::from_bincode_file(&path).unwrap();
+                for build in ["GRCh38", "GRCh37"] {
+                    assert_mixed_identity(&loaded, build);
+                }
+            } else {
+                assert!(CdotMapper::from_bincode_file(&path).is_err());
+            }
+        }
+
+        pub(super) fn write_old_rkyv(
+            path: &Path,
+            mapper: &CdotMapper,
+            version: u32,
+            index: HashMap<String, String>,
+        ) {
+            let tx_map =
+                |txs: &FxHashMap<String, CdotTranscript>| -> HashMap<String, rkyv_cache::RkyvTx> {
+                    txs.iter()
+                        .map(|(k, tx)| (k.clone(), rkyv_cache::tx_to_rkyv(tx)))
+                        .collect()
+                };
+            let snapshot = Schema5Rkyv {
+                format_version: version,
+                transcripts: tx_map(&mapper.transcripts),
+                contig_index: mapper
+                    .contig_index
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                contig_alias_to_canonical: mapper
+                    .contig_alias_to_canonical
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                base_to_versioned: index,
+                lrg_to_refseq: mapper
+                    .lrg_to_refseq
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                primary_build: mapper.primary_build.clone(),
+                alt_build_transcripts: mapper
+                    .alt_build_transcripts
+                    .iter()
+                    .map(|(build, txs)| (build.clone(), tx_map(txs)))
+                    .collect(),
+            };
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).unwrap();
+            std::fs::write(path, &bytes).unwrap();
+        }
+
+        #[test]
+        fn schema5_rkyv_colliding_index_is_rejected_or_rebuilt() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("schema5.rkyv");
+            let mapper = mapper(&[Y2, OPAQUE]);
+            write_old_rkyv(
+                &path,
+                &mapper,
+                5,
+                HashMap::from([(Y_BASE.to_string(), OPAQUE.to_string())]),
+            );
+            if rkyv_cache::RKYV_FORMAT_VERSION == 5 {
+                assert!(
+                    CdotMapper::rkyv_is_current(&path),
+                    "schema-5 fixture must be valid"
+                );
+            }
+            if CdotMapper::rkyv_is_current(&path) {
+                let loaded = CdotMapper::from_rkyv_file(&path).unwrap();
+                for build in ["GRCh38", "GRCh37"] {
+                    assert_mixed_identity(&loaded, build);
+                }
+            } else {
+                assert!(CdotMapper::from_rkyv_file(&path).is_err());
+            }
+        }
+    }
+
+    fn write_legacy_bincode(path: &Path) {
+        let mapper = mapper(&[Y2, Y10, X]);
+        // Preserve the schema-4 wire layout and its original colliding index.
+        phase3::write_old_bincode(path, &mapper, 4, HashMap::from([("ENST00000000001", X)]));
+    }
+
+    #[test]
+    fn legacy_bincode_index_is_rejected_or_rebuilt_not_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.bin");
+        write_legacy_bincode(&path);
+        if CdotMapper::bincode_is_current(&path) {
+            let loaded = CdotMapper::from_bincode_file(&path).unwrap();
+            assert_ranked_lookup(&loaded, "GRCh38");
+        } else {
+            assert!(CdotMapper::from_bincode_file(&path).is_err());
+        }
+    }
+
+    fn write_legacy_rkyv(path: &Path) {
+        phase3::write_old_rkyv(
+            path,
+            &mapper(&[Y2, Y10, X]),
+            4,
+            HashMap::from([("ENST00000000001".to_string(), X.to_string())]),
+        );
+    }
+
+    #[test]
+    fn legacy_rkyv_index_is_rejected_or_rebuilt_not_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.rkyv");
+        write_legacy_rkyv(&path);
+        if CdotMapper::rkyv_is_current(&path) {
+            let loaded = CdotMapper::from_rkyv_file(&path).unwrap();
+            assert_ranked_lookup(&loaded, "GRCh38");
+        } else {
+            assert!(CdotMapper::from_rkyv_file(&path).is_err());
+        }
     }
 }
 

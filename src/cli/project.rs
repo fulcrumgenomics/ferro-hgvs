@@ -187,10 +187,10 @@ fn unavailable_reason(axis: Axis, decline: Option<&str>) -> String {
     }
 }
 
-/// The accession base (everything before the version dot), for version-flex
-/// matching of a user-supplied `--transcript` against enumerated results.
-fn accession_base(acc: &str) -> &str {
-    acc.split('.').next().unwrap_or(acc)
+/// The stable accession base, retaining a recognized PAR-Y discriminator, for
+/// version-flex matching of a user-supplied `--transcript` against results.
+fn accession_base(acc: &str) -> crate::hgvs::accession_identity::AccessionIdentity<'_> {
+    crate::hgvs::accession_identity::accession_base(acc)
 }
 
 /// Project `variant` to the requested `axis`.

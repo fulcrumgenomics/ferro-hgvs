@@ -80,6 +80,9 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 
 use crate::data::cdot::CdotMapper;
 use crate::error::FerroError;
+use crate::hgvs::accession_identity::{
+    accession_base, ensembl_par_y_base_version, par_y_version_is_padded, AccessionIdentity,
+};
 use crate::reference::authoritative::CanonicalOverrides;
 use crate::reference::prepared_index::{load_fai_index, FastaIndexEntry, PreparedIndex};
 use crate::reference::provider::{AlignmentGap, GenomicPlacement, ReferenceProvider};
@@ -1941,13 +1944,12 @@ impl MultiFastaProvider {
 
         // Try with version stripped (fallback for transcripts with different versions)
         // Skip for chromosome accessions that should have been resolved by aliases above
-        if let Some(base) = name.split('.').next() {
-            // Only use version fallback for transcript accessions, not chromosomes
-            // Chromosome accessions (NC_*) should use aliases, not version fallback
-            if !base.starts_with("NC_") {
-                if let Some(versioned) = self.prepared.versioned_for(base) {
-                    return Some(versioned.to_string());
-                }
+        let base = accession_base(name);
+        // Only use version fallback for transcript accessions, not chromosomes.
+        // Chromosome accessions (NC_*) should use aliases, not version fallback.
+        if !matches!(base, AccessionIdentity::Legacy(base) if base.starts_with("NC_")) {
+            if let Some(versioned) = self.prepared.versioned_for(name) {
+                return Some(versioned.to_string());
             }
         }
 
@@ -3511,10 +3513,10 @@ impl MultiFastaProvider {
         // fall back to the primary-build view. See #389.
         if let Some(ref cdot) = self.cdot_mapper {
             let cdot_tx = match build_hint {
-                Some(b) => cdot.get_transcript_on_build(id, b),
-                None => cdot.get_transcript(id),
+                Some(b) => cdot.get_transcript_on_build_with_key(id, b),
+                None => cdot.get_transcript_with_key(id),
             };
-            if let Some(tx) = cdot_tx {
+            if let Some((raw_key, tx)) = cdot_tx {
                 // cdot.get_transcript does its own version-strip fallback
                 // (NM_FOO.1 -> NM_FOO.2 if only .2 is loaded). If that fired,
                 // the bases we synthesize will come from a *different* cdot
@@ -3553,7 +3555,14 @@ impl MultiFastaProvider {
                          the prepared reference's transcript FASTA and re-run `ferro prepare`."
                     );
                 }
-                return self.synthesize_transcript_from_cdot(id, tx, build_hint);
+                // Preserve an unrepresentable PAR-Y source key so projection
+                // cannot mistake synthesis's requested-ID alias for that key.
+                // Ordinary, canonical and LRG synthesis retain their namespace.
+                let mut synthesized = self.synthesize_transcript_from_cdot(id, tx, build_hint)?;
+                if ensembl_par_y_base_version(id).is_some() && par_y_version_is_padded(raw_key) {
+                    synthesized.id = raw_key.to_string();
+                }
+                return Ok(synthesized);
             }
         }
 
@@ -4543,6 +4552,49 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::tempdir;
+
+    mod issue_2352_par_y_phase7 {
+        use super::*;
+
+        #[rstest::rstest]
+        #[case::ordinary_version("NM_CONTROL.1")]
+        #[case::ordinary_bare("NM_CONTROL")]
+        #[case::lrg_alias("LRG_123t1")]
+        fn genome_synthesis_preserves_ordinary_and_lrg_requested_identity(#[case] requested: &str) {
+            let dir = tempdir().unwrap();
+            let genome_id = "NC_000024.10";
+            let sequence = "ATGAAATAAACGACT";
+            let genome = format!("C{}{}", "N".repeat(998), sequence);
+            let fasta = dir.path().join("genome.fna");
+            std::fs::write(&fasta, format!(">{genome_id}\n{genome}\n")).unwrap();
+            std::fs::write(
+                dir.path().join("genome.fna.fai"),
+                format!(
+                    "{genome_id}\t{}\t{}\t{}\t{}\n",
+                    genome.len(),
+                    genome_id.len() + 2,
+                    genome.len(),
+                    genome.len() + 1,
+                ),
+            )
+            .unwrap();
+            let json = serde_json::json!({"transcripts": {"NM_CONTROL.2": {
+                "gene_name": "ordinary-marker", "start_codon": 0, "stop_codon": 9,
+                "genome_builds": {"GRCh38": {"contig": genome_id, "strand": "+", "exons": [[999, 1014, 1, 1, 15, "M15"]]}}
+            }}}).to_string();
+            let mut cdot = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+            cdot.insert_lrg_mapping("LRG_123t1".to_string(), "NM_CONTROL.2".to_string());
+            let cdot_path = dir.path().join("provider.bin");
+            cdot.to_bincode_file(&cdot_path).unwrap();
+            let provider = MultiFastaProvider::with_cdot(fasta, cdot_path).unwrap();
+            let tx = provider.get_transcript(requested).unwrap();
+            assert_eq!(tx.id, requested);
+            assert_eq!(tx.gene_symbol.as_deref(), Some("ordinary-marker"));
+            assert_eq!(tx.sequence.as_deref(), Some(sequence));
+            assert_eq!((tx.cds_start, tx.cds_end), (Some(1), Some(9)));
+            assert_eq!(tx.chromosome.as_deref(), Some(genome_id));
+        }
+    }
 
     /// The bundled hardcoded build inferer, matching what the placement parsers
     /// used before the layered assembly-report table was threaded through (#716).

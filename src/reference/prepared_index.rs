@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use rustc_hash::FxHashMap;
 
 use crate::error::FerroError;
+use crate::hgvs::accession_identity::{ensembl_par_y_base_version, AccessionFallbackIndex};
 
 /// Index entry for a sequence in a FASTA file.
 #[derive(Debug, Clone, Copy)]
@@ -58,9 +59,12 @@ pub(crate) struct FastaIndexEntry {
     pub(crate) line_bytes: u64,
 }
 
-/// Parse the integer version suffix of an accession (`"NM_003002.4"` -> `Some(4)`),
-/// or `None` when there is no trailing numeric `.<n>`.
+/// Parse the numeric version, including before a recognized PAR-Y tag.
+/// Other IDs retain the legacy trailing-dot numeric-version rule.
 fn accession_version(accession: &str) -> Option<u32> {
+    if let Some((_, version)) = ensembl_par_y_base_version(accession) {
+        return version;
+    }
     accession
         .rsplit_once('.')
         .and_then(|(_, v)| v.parse::<u32>().ok())
@@ -76,15 +80,10 @@ fn accession_version(accession: &str) -> Option<u32> {
 /// wins is fragile regardless). Keying on `(version, accession)` gives a stable
 /// total order: the newest version always wins, independent of insertion or
 /// iteration order.
-fn build_base_to_versioned(
-    index: &FxHashMap<String, FastaIndexEntry>,
-) -> FxHashMap<String, String> {
-    let mut map: FxHashMap<String, String> = FxHashMap::default();
+fn build_base_to_versioned(index: &FxHashMap<String, FastaIndexEntry>) -> AccessionFallbackIndex {
+    let mut map = AccessionFallbackIndex::default();
     for name in index.keys() {
-        let Some(base) = name.split('.').next() else {
-            continue;
-        };
-        let replace = match map.get(base) {
+        let replace = match map.get(name) {
             None => true,
             Some(existing) => {
                 (accession_version(name), name.as_str())
@@ -92,7 +91,7 @@ fn build_base_to_versioned(
             }
         };
         if replace {
-            map.insert(base.to_string(), name.clone());
+            map.insert(name, name.clone());
         }
     }
     map
@@ -136,7 +135,7 @@ pub(crate) struct PreparedIndex {
     /// also makes iteration deterministic across runs.
     index: FxHashMap<String, FastaIndexEntry>,
     /// Base accession (no version) -> highest-versioned accession present.
-    base_to_versioned: FxHashMap<String, String>,
+    base_to_versioned: AccessionFallbackIndex,
     /// Whether the index contains any genomic (chromosome) sequences, computed
     /// once at construction. `has_genomic_data` is queried on the per-variant
     /// normalization path; computing it by scanning all ~270k index keys on
@@ -286,10 +285,11 @@ impl PreparedIndex {
         self.files.len()
     }
 
-    /// Resolve a base accession (no version) to the highest-versioned
-    /// accession present, per `build_base_to_versioned`.
-    pub(crate) fn versioned_for(&self, base: &str) -> Option<&str> {
-        self.base_to_versioned.get(base).map(String::as_str)
+    /// Resolve a raw query to its category's highest-versioned accession.
+    /// Keep the raw query intact: stripping its version first could turn an
+    /// opaque tag-before-version ID into a recognized bare PAR-Y ID.
+    pub(crate) fn versioned_for(&self, id: &str) -> Option<&str> {
+        self.base_to_versioned.get(id).map(String::as_str)
     }
 
     /// Whether `index` holds any genomic (chromosome) sequence — see the

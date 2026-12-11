@@ -588,6 +588,8 @@ mod issue_2000_nextest_stall_phase;
 mod issue_2034_mosaic_chimeric_reference_first;
 mod issue_2325_utr3_intron_anchor;
 mod issue_2341_transcript_id_rendering;
+mod issue_2352_gencode_par_y;
+mod issue_2352_par_y_consumers;
 mod report_failure_degrades;
 mod report_failure_provenance;
 mod reported_confluence_pairs;
