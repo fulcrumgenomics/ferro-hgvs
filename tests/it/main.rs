@@ -74,6 +74,7 @@ mod issue_2302_vcf_intronic_genomic_reference;
 mod issue_2303_service_vcf_to_hgvs;
 mod issue_2317_annotate_vcf_consequence;
 mod issue_2321_vcf_json_escape;
+mod issue_2343_service_protein_effects;
 mod recommended_form_pins;
 mod repeat_input_idempotency;
 mod repeat_lowering_sibling_junction;

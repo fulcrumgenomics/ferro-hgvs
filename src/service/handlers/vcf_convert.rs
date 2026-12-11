@@ -5,11 +5,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::data::cdot::{CdotMapper, CdotTranscript, CigarOp};
+use crate::data::projection::Projector;
+use crate::error_handling::ErrorConfig;
 use crate::hgvs::edit::NaEdit;
 use crate::hgvs::variant::{CdsVariant, GenomeVariant, HgvsVariant};
+use crate::normalize::{NormalizeConfig, Normalizer, ShuffleDirection};
 use crate::project::accession::parse_accession;
+use crate::project::VariantProjector;
+use crate::reference::mock::JsonProvider;
 use crate::reference::transcript::GenomeBuild as LibGenomeBuild;
-use crate::reference::{Strand, Transcript};
+use crate::reference::{ReferenceProvider, Strand, Transcript};
 use crate::service::handlers::tx_position::resolve_tx_start;
 use crate::service::{
     server::AppState,
@@ -59,6 +64,7 @@ pub async fn vcf_to_hgvs(
     // transcript's exon count, so it runs off the async executor, as parsing
     // does in `hgvs_to_vcf`.
     let cdot = state.cdot.clone();
+    let reference = state.reference.clone();
     let (hgvs_g, hgvs_c, hgvs_p, error) = tokio::task::spawn_blocking(move || {
         convert_vcf_to_hgvs(
             &request.chrom,
@@ -67,7 +73,10 @@ pub async fn vcf_to_hgvs(
             &request.alt,
             &request.build,
             request.transcript.as_deref(),
-            cdot.as_ref(),
+            ForwardReferences {
+                cdot: cdot.as_deref(),
+                sequence: reference.as_deref(),
+            },
         )
     })
     .await
@@ -139,6 +148,12 @@ pub async fn hgvs_to_vcf(
     }
 }
 
+#[derive(Default)]
+struct ForwardReferences<'a> {
+    cdot: Option<&'a CdotMapper>,
+    sequence: Option<&'a (dyn ReferenceProvider + Send + Sync)>,
+}
+
 /// Convert VCF fields to HGVS notation
 ///
 /// The g. edit and interval come from the library's VCF edit builder (the one
@@ -156,7 +171,7 @@ fn convert_vcf_to_hgvs(
     alt: &str,
     build: &GenomeBuild,
     transcript: Option<&str>,
-    cdot: Option<&Arc<CdotMapper>>,
+    references: ForwardReferences<'_>,
 ) -> (
     Option<String>,
     Option<String>,
@@ -223,8 +238,9 @@ fn convert_vcf_to_hgvs(
                 accession: &accession,
                 build,
                 span: (start, end),
+                reference: references.sequence,
             };
-            convert_to_transcript_notation(&request, tx_id, cdot)
+            convert_to_transcript_notation(&request, tx_id, references.cdot)
         }
         (Some(tx_id), _) => (
             None,
@@ -236,14 +252,7 @@ fn convert_vcf_to_hgvs(
         (None, _) => (None, None, None),
     };
 
-    // Combine errors
-    let error = if transcript.is_some() && hgvs_c.is_none() && tx_error.is_some() {
-        tx_error
-    } else {
-        None
-    };
-
-    (Some(hgvs_g), hgvs_c, hgvs_p, error)
+    (Some(hgvs_g), hgvs_c, hgvs_p, tx_error)
 }
 
 /// A VCF record to describe on a transcript, with what the g. side already
@@ -258,6 +267,7 @@ struct TranscriptRequest<'a> {
     /// First and last base of the record's g. interval (the two flanks for an
     /// insertion).
     span: (u64, u64),
+    reference: Option<&'a (dyn ReferenceProvider + Send + Sync)>,
 }
 
 /// Whether `id` ends in a numeric version, as in `NM_000088.3`.
@@ -339,14 +349,12 @@ fn transcript_from_cdot(id: &str, tx: &CdotTranscript, build: LibGenomeBuild) ->
 /// start, #972) gets neither c. nor p.; the error says why and carries the n.
 /// description.
 ///
-/// The p. is `<protein>:p.<codon>`, the codon of the c. interval's
-/// transcript-5' position when that position is a CDS base. For an insertion
-/// that is the 5' flank. A record whose 5' position is in a UTR or an intron
-/// gets no p., even if it runs on into the CDS, and an identity gets none.
+/// The p. is the typed effect predictor's description, using verified reference
+/// sequence and identity. A protein-only refusal retains the g./c. descriptions.
 fn convert_to_transcript_notation(
     request: &TranscriptRequest<'_>,
     transcript_id: &str,
-    cdot: Option<&Arc<CdotMapper>>,
+    cdot: Option<&CdotMapper>,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let refuse = |msg: String| (None, None, Some(msg));
 
@@ -426,8 +434,14 @@ fn convert_to_transcript_notation(
             variant.accession = parse_accession(transcript_id);
             variant.accession.genomic_context = genomic_context;
             variant.gene_symbol = None;
-            let hgvs_p = protein_position(&variant, cdot_tx, transcript_id);
-            (Some(variant.to_string()), hgvs_p, None)
+            match predict_service_protein(request, &variant, cdot, cdot_tx) {
+                Ok(protein) => (Some(variant.to_string()), Some(protein), None),
+                Err(reason) => (
+                    Some(variant.to_string()),
+                    None,
+                    Some(format!("Protein prediction unavailable: {reason}")),
+                ),
+            }
         }
         HgvsVariant::Tx(mut variant) => {
             // A transcript with no CDS, or with an incomplete CDS start (#972),
@@ -450,36 +464,281 @@ fn convert_to_transcript_notation(
     }
 }
 
-/// `<protein>:p.<codon>` for a c. description whose transcript-5' position is
-/// a CDS base (not UTR, not intronic), and `None` otherwise or for an
-/// identity.
-fn protein_position(
+/// Freeze only a verified selected record, not the shared mapper/provider corpus.
+/// Diagnostics at this boundary are fixed text: provider errors may expose paths.
+fn predict_service_protein(
+    request: &TranscriptRequest<'_>,
     variant: &CdsVariant,
-    cdot_tx: &CdotTranscript,
-    transcript_id: &str,
-) -> Option<String> {
+    mapper: &CdotMapper,
+    selected: &CdotTranscript,
+) -> Result<String, &'static str> {
+    let provider = request
+        .reference
+        .ok_or("reference provider is not configured")?;
+    let requested_id = variant.accession.transcript_accession();
+    if has_version(&requested_id) && !provider.has_transcript_version_exact(&requested_id) {
+        return Err("the exact transcript version is unavailable");
+    }
+    let accession =
+        parse_accession(&requested_id).with_genomic_context(parse_accession(request.accession));
+    let transcript = provider
+        .get_transcript_for_accession(&accession)
+        .map_err(|_| "the selected transcript sequence could not be read")?;
+    let concrete_id = &transcript.id;
+    // For unversioned requests, certify the provider's concrete ID against the
+    // very record used for c., not an equal-looking sibling version/build.
+    if (has_version(&requested_id) && concrete_id != &requested_id)
+        || (!has_version(&requested_id)
+            && concrete_id.split('.').next() != requested_id.split('.').next())
+        || !provider.has_transcript_version_exact(concrete_id)
+        || !mapper
+            .get_transcript_on_build_exact(concrete_id, request.build.as_str())
+            .is_some_and(|record| std::ptr::eq(record, selected))
+    {
+        return Err("the selected transcript identity or build could not be verified");
+    }
+    let expected = transcript_from_cdot(concrete_id, selected, request.record.genome_build);
+    if transcript.genome_build != expected.genome_build
+        || transcript.strand != expected.strand
+        || transcript.cds_start != expected.cds_start
+        || transcript.cds_end != expected.cds_end
+        || transcript.cds_start_incomplete != expected.cds_start_incomplete
+        || transcript.exons != expected.exons
+        || transcript.genomic_start != expected.genomic_start
+        || transcript.genomic_end != expected.genomic_end
+        || transcript
+            .chromosome
+            .as_deref()
+            .and_then(|c| cdot_contig_accession(c, request.build))
+            .as_deref()
+            != Some(request.accession)
+    {
+        return Err("reference metadata disagrees with the selected transcript frame");
+    }
+    let protein_id = match (
+        selected.protein.as_deref(),
+        transcript.protein_id.as_deref(),
+    ) {
+        (Some(a), Some(b)) if a != b => return Err("reference protein identities conflict"),
+        (Some(id), _) | (_, Some(id)) if !id.trim().is_empty() => id,
+        _ => return Err("an authoritative protein accession is unavailable"),
+    };
+    let sequence = transcript
+        .sequence
+        .as_deref()
+        .ok_or("transcript sequence is unavailable")?;
+    verify_protein_sequence(&transcript, sequence)?;
+    verify_original_reference(request, selected, sequence)?;
+    // Ordinary UTR edits do not describe a protein change. Keep the predictor's
+    // bounded CDS-spanning policies, rather than treating *N as c.N.
+    let (Some(start), Some(end)) = (
+        variant.loc_edit.location.start.inner(),
+        variant.loc_edit.location.end.inner(),
+    ) else {
+        return Err("the effect predictor requires known edit bounds");
+    };
     if matches!(variant.loc_edit.edit.inner(), Some(NaEdit::Identity { .. })) {
-        return None;
+        return Err("the effect predictor does not support identity edits");
     }
-    let start = variant.loc_edit.location.start.inner()?;
-    if start.base <= 0 || start.offset.is_some() || start.utr3 {
-        return None;
+    if start.utr3 || (end.base <= 0 && !end.utr3) || start.offset.is_some() || end.offset.is_some()
+    {
+        return Err("the effect predictor does not support this noncoding edit");
     }
-    // Calculate protein position: (cds_pos - 1) / 3 + 1
-    let prot_position = ((start.base - 1) / 3 + 1) as u64;
-    // Protein accession: the authoritative cdot value if present, else the
-    // transcript accession itself. We do NOT infer `NP_*`/`XP_*` from
-    // `NM_*`/`XM_*` by preserving the number — RefSeq does not guarantee the
-    // NM and NP numbers match, so that is frequently wrong (#808). Emitting
-    // unconditionally here also keeps the `p.` for coding `ENST_`/custom
-    // transcripts that have CDS bounds but no authoritative `cdot.protein`. A
-    // non-coding transcript never reaches here: the converter describes it on
-    // n.
-    let prot_acc = cdot_tx
+
+    // The predictor uses the standard nuclear code, not mitochondrial or
+    // transcript-specific recoding. Gate the resolved reference, not its alias.
+    if request.accession.starts_with("NC_012920.") {
+        return Err("the mitochondrial genetic code is not supported");
+    }
+    // Seed the build without round-tripping any records (which would lose CIGARs).
+    let mut local_mapper = CdotMapper::from_transcripts_with_build(
+        std::iter::empty::<&Transcript>(),
+        request.build.as_str(),
+    );
+    let mut local_record = selected.clone();
+    // Fill only absent protein metadata from the verified authoritative source.
+    local_record.protein = Some(protein_id.to_string());
+    local_mapper.add_transcript(concrete_id.clone(), local_record);
+    let mut frozen = JsonProvider::new();
+    frozen.add_transcript((*transcript).clone());
+    let normalize_config =
+        NormalizeConfig::for_entry_point(ShuffleDirection::ThreePrime, ErrorConfig::strict());
+    let mut input = variant.clone();
+    input.accession = parse_accession(concrete_id);
+    // Normalization can move an initiation-overlapping indel into the CDS.
+    // Certify the exact edit consumed below, not its pre-shuffle placement.
+    let normalized = Normalizer::with_config(frozen.clone(), normalize_config.clone())
+        .normalize(&HgvsVariant::Cds(input))
+        .map_err(|_| "the effect predictor could not resolve this edit")?;
+    let HgvsVariant::Cds(normalized_cds) = &normalized else {
+        return Err("the effect predictor could not resolve this edit");
+    };
+    if normalized_cds.accession != parse_accession(concrete_id) {
+        return Err("the normalized transcript identity could not be verified");
+    }
+    verify_supported_translation(normalized_cds, &transcript, sequence)?;
+    let predictor = VariantProjector::new(Projector::new(local_mapper), frozen)
+        .with_normalize_config(normalize_config);
+    let prediction = predictor
+        .project_normalized(&normalized, concrete_id)
+        .map_err(|_| "the effect predictor could not resolve this edit")?
         .protein
-        .clone()
-        .unwrap_or_else(|| transcript_id.to_string());
-    Some(format!("{}:p.{}", prot_acc, prot_position))
+        .ok_or("the effect predictor does not support this edit")?;
+    // The service must not accept an inferred namespace or transcript-ID fallback.
+    if prediction
+        .accession()
+        .is_none_or(|a| a.transcript_accession() != protein_id)
+    {
+        return Err("the predicted protein identity could not be verified");
+    }
+    Ok(prediction.to_string())
+}
+
+fn verify_protein_sequence(transcript: &Transcript, sequence: &str) -> Result<(), &'static str> {
+    let mut end = 0_u64;
+    for exon in &transcript.exons {
+        if end.checked_add(1) != Some(exon.start) || exon.end < exon.start {
+            return Err("transcript sequence bounds are incomplete");
+        }
+        end = exon.end;
+    }
+    let aligned_end = end;
+    if aligned_end > sequence.len() as u64
+        || !sequence
+            .bytes()
+            .all(|b| matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T'))
+    {
+        return Err("transcript sequence is incomplete or ambiguous");
+    }
+    let (Some(start), Some(end)) = (transcript.cds_start, transcript.cds_end) else {
+        return Err("complete CDS bounds are unavailable");
+    };
+    if start == 0
+        || start > end
+        || end > aligned_end
+        || (end - start + 1) % 3 != 0
+        || transcript.cds_start_incomplete
+    {
+        return Err("CDS bounds are incomplete or invalid");
+    }
+    let terminal = &sequence.as_bytes()[(end - 3) as usize..end as usize];
+    if !is_standard_stop(terminal) {
+        return Err("the reference CDS has no complete termination codon");
+    }
+    Ok(())
+}
+
+fn is_standard_stop(codon: &[u8]) -> bool {
+    [b"TAA", b"TAG", b"TGA"]
+        .iter()
+        .any(|stop| codon.eq_ignore_ascii_case(*stop))
+}
+
+/// An internal standard-code stop does not prove Sec/readthrough, but translating
+/// through it without recoding support cannot justify a whole-CDS consequence.
+/// Independent non-stop codon substitutions and initiation-unknown forms remain
+/// supported, even before or after a potentially recoded codon.
+fn verify_supported_translation(
+    variant: &CdsVariant,
+    transcript: &Transcript,
+    sequence: &str,
+) -> Result<(), &'static str> {
+    let refuse = "this effect requires unsupported CDS translation semantics";
+    let (Some(cds_start), Some(cds_end)) = (transcript.cds_start, transcript.cds_end) else {
+        return Err(refuse);
+    };
+    // Bounds, complete codons, and DNA alphabet were checked by the caller.
+    let cds = &sequence.as_bytes()[(cds_start - 1) as usize..cds_end as usize];
+    if !cds[..cds.len() - 3].chunks_exact(3).any(is_standard_stop) {
+        return Ok(());
+    }
+    let (Some(start), Some(end), Some(edit)) = (
+        variant.loc_edit.location.start.inner(),
+        variant.loc_edit.location.end.inner(),
+        variant.loc_edit.edit.inner(),
+    ) else {
+        return Err(refuse);
+    };
+    if !start.utr3
+        && !end.utr3
+        && crate::project::protein::edit_reaches_initiation_codon(edit, start, end, false)
+    {
+        return Ok(());
+    }
+    if matches!(edit, NaEdit::Substitution { .. })
+        && start.base > 0
+        && !start.utr3
+        && !end.utr3
+        && start.base == end.base
+    {
+        let codon = cds
+            .chunks_exact(3)
+            .nth((start.base as usize - 1) / 3)
+            .ok_or(refuse)?;
+        if !is_standard_stop(codon) {
+            return Ok(());
+        }
+    }
+    Err(refuse)
+}
+
+/// Authenticate the original full VCF REF, including anchors normalization trims.
+/// Intronic or gapped spans cannot be authenticated from spliced bases alone.
+fn verify_original_reference(
+    request: &TranscriptRequest<'_>,
+    selected: &CdotTranscript,
+    sequence: &str,
+) -> Result<(), &'static str> {
+    let reference = request.record.reference.as_bytes();
+    let mut offset = 0;
+    while offset < reference.len() {
+        let position = request
+            .record
+            .pos
+            .checked_add(offset as u64)
+            .ok_or("original REF bounds overflow")?;
+        // A gapped REF-only anchor has no safe affine transcript offset.
+        // Reject it before the combined lookup performs unchecked arithmetic.
+        if gapped_exon_overlapping(selected, position, position).is_some() {
+            return Err("original REF crosses a gapped alignment");
+        }
+        let (first_tx, exon) = selected
+            .locate_genome_pos(position)
+            .ok_or("original REF cannot be verified from the selected transcript sequence")?;
+        let length = (exon.genome_end - position).min((reference.len() - offset) as u64);
+        let last = position
+            .checked_add(length - 1)
+            .ok_or("original REF bounds overflow")?;
+        if gapped_exon_overlapping(selected, position, last).is_some() {
+            return Err("original REF crosses a gapped alignment");
+        }
+        // Resolve endpoints once per exon segment; never rescan all exons for
+        // every padded REF base. Lookup cost still scales with segment count.
+        let last_tx = selected
+            .genome_to_tx(last)
+            .ok_or("original REF cannot be verified from the selected transcript sequence")?;
+        let observed = sequence
+            .as_bytes()
+            .get(first_tx.min(last_tx) as usize..=first_tx.max(last_tx) as usize)
+            .filter(|s| s.len() as u64 == length)
+            .ok_or("original REF is outside the transcript sequence")?;
+        for (i, supplied) in reference[offset..offset + length as usize]
+            .iter()
+            .enumerate()
+        {
+            let observed = if selected.strand == Strand::Minus {
+                crate::sequence::complement_base(observed[observed.len() - 1 - i])
+                    .ok_or("original REF is ambiguous")?
+            } else {
+                observed[i].to_ascii_uppercase()
+            };
+            if supplied.to_ascii_uppercase() != observed {
+                return Err("original VCF REF disagrees with the selected transcript sequence");
+            }
+        }
+        offset += length as usize;
+    }
+    Ok(())
 }
 
 /// Convert parsed HGVS to VCF record
@@ -1049,7 +1308,7 @@ mod tests {
             alt,
             &GenomeBuild::GRCh38,
             None,
-            None,
+            ForwardReferences::default(),
         );
         assert_eq!((hgvs_c, hgvs_p), (None, None));
         (hgvs_g, error)
@@ -1128,8 +1387,15 @@ mod tests {
             for chrom in [name.clone(), format!("chr{name}")] {
                 for build in [GenomeBuild::GRCh37, GenomeBuild::GRCh38] {
                     let expected = get_refseq_accession(&chrom, &build).expect("accepted");
-                    let (hgvs_g, _, _, error) =
-                        convert_vcf_to_hgvs(&chrom, 100, "G", "A", &build, None, None);
+                    let (hgvs_g, _, _, error) = convert_vcf_to_hgvs(
+                        &chrom,
+                        100,
+                        "G",
+                        "A",
+                        &build,
+                        None,
+                        ForwardReferences::default(),
+                    );
                     assert_eq!(
                         hgvs_g,
                         Some(format!("{expected}:g.100G>A")),
@@ -1157,7 +1423,7 @@ mod tests {
             "A",
             &GenomeBuild::GRCh38,
             Some("NM_000249.4"),
-            None,
+            ForwardReferences::default(),
         );
 
         assert!(hgvs_g.is_some());
@@ -1235,7 +1501,16 @@ mod tests {
             vec!["A".to_string()],
         )
         .with_genome_build(LibGenomeBuild::GRCh38);
+        let mut transcript = transcript_from_cdot(
+            tx_id,
+            cdot.get_transcript_exact(tx_id).unwrap(),
+            LibGenomeBuild::GRCh38,
+        );
+        transcript.sequence = Some("ATGCCCTAA".to_string());
+        let mut provider = JsonProvider::new();
+        provider.add_transcript(transcript);
         let request = TranscriptRequest {
+            reference: Some(&provider),
             record: &record,
             accession: "NC_000001.11",
             build: &GenomeBuild::GRCh38,
@@ -1251,23 +1526,16 @@ mod tests {
         let cdot = coding_cdot("NM_000077.4", "chr1", Some("NP_000068.1"));
         let (_c, p, err) = transcript_notation_at_1003("NM_000077.4", &cdot);
         assert!(err.is_none(), "unexpected error: {err:?}");
-        assert_eq!(p.as_deref(), Some("NP_000068.1:p.2"));
+        assert_eq!(p.as_deref(), Some("NP_000068.1:p.(Pro2Thr)"));
     }
 
     #[test]
-    fn vcf_convert_p_coding_nm_without_protein_uses_transcript_id_not_inferred_np() {
-        // #808: a coding NM_ transcript with no authoritative protein must
-        // still emit a p. (it is coding), keyed off the transcript id — NOT a
-        // fabricated number-preserving NP_. The old prefix-proxy gate would
-        // have emitted NP_000077.4; the rework must not.
+    fn vcf_convert_p_coding_nm_without_protein_declines() {
         let cdot = coding_cdot("NM_000077.4", "chr1", None);
-        let (_c, p, err) = transcript_notation_at_1003("NM_000077.4", &cdot);
-        assert!(err.is_none(), "unexpected error: {err:?}");
-        assert_eq!(p.as_deref(), Some("NM_000077.4:p.2"));
-        assert!(
-            !p.as_deref().unwrap().starts_with("NP_"),
-            "must not fabricate an NP_: {p:?}"
-        );
+        let (c, p, err) = transcript_notation_at_1003("NM_000077.4", &cdot);
+        assert_eq!(c.as_deref(), Some("NM_000077.4:c.4C>A"));
+        assert!(p.is_none());
+        assert!(err.is_some_and(|e| e.contains("authoritative protein accession")));
     }
 
     #[test]
@@ -1319,15 +1587,233 @@ mod tests {
     }
 
     #[test]
-    fn vcf_convert_p_coding_non_nm_transcript_without_protein_emits_p() {
-        // A coding transcript whose accession is NOT an NM_/XM_ RefSeq mRNA
-        // (e.g. an Ensembl ENST_ or a custom id) but which HAS CDS bounds and no
-        // authoritative `cdot.protein` must still emit a `p.`, keyed off the
-        // transcript id. The old NM_/XM_ prefix gate wrongly dropped this valid
-        // coding `p.` (#808); removing the gate restores it.
+    fn vcf_convert_p_coding_non_nm_transcript_without_protein_declines() {
         let cdot = coding_cdot("ENST00000367770.5", "chr1", None);
-        let (_c, p, err) = transcript_notation_at_1003("ENST00000367770.5", &cdot);
-        assert!(err.is_none(), "unexpected error: {err:?}");
-        assert_eq!(p.as_deref(), Some("ENST00000367770.5:p.2"));
+        let (c, p, err) = transcript_notation_at_1003("ENST00000367770.5", &cdot);
+        assert_eq!(c.as_deref(), Some("ENST00000367770.5:c.4C>A"));
+        assert!(p.is_none());
+        assert!(err.is_some_and(|e| e.contains("authoritative protein accession")));
+    }
+    #[test]
+    fn original_ref_rejects_gapped_geometry_before_interpolation() {
+        for strand in [Strand::Plus, Strand::Minus] {
+            let mut selected = coding_cdot("NM_TEST.1", "chr7", Some("NP_TEST.1"))
+                .get_transcript_exact("NM_TEST.1")
+                .unwrap()
+                .clone();
+            selected.strand = strand;
+            selected.cds_start = Some(0);
+            selected.cds_end = Some(9);
+            selected.exons = if strand == Strand::Plus {
+                vec![
+                    [1, 2, 0, 5],
+                    [2, u64::MAX - 1, 5, 8],
+                    [u64::MAX - 1, u64::MAX, 8, 9],
+                ]
+            } else {
+                vec![
+                    [u64::MAX - 1, u64::MAX, 0, 5],
+                    [2, u64::MAX - 1, 5, 8],
+                    [1, 2, 8, 9],
+                ]
+            };
+            // Transcript extents remain small and contiguous, but the gapped
+            // anchor exon cannot safely use affine coordinate interpolation.
+            let (position, reference, alternate, changed) = if strand == Strand::Plus {
+                (u64::MAX - 2, "AA", "AG", u64::MAX - 1)
+            } else {
+                (1, "TT", "CT", 1)
+            };
+            assert!(gapped_exon_overlapping(&selected, changed, changed).is_none());
+            let transcript = transcript_from_cdot("NM_TEST.1", &selected, LibGenomeBuild::GRCh38);
+            assert_eq!(verify_protein_sequence(&transcript, "ATGAAATAA"), Ok(()));
+            let record = LibVcfRecord::new(
+                "chr7".into(),
+                position,
+                reference.into(),
+                vec![alternate.into()],
+            );
+            let request = TranscriptRequest {
+                record: &record,
+                accession: "NC_000007.14",
+                build: &GenomeBuild::GRCh38,
+                span: (changed, changed),
+                reference: None,
+            };
+            assert_eq!(
+                verify_original_reference(&request, &selected, "ATGAAATAA"),
+                Err("original REF crosses a gapped alignment"),
+                "{strand:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn original_ref_validation_checks_each_exon_segment_and_full_bounds() {
+        let mut selected = coding_cdot("NM_TEST.1", "chr7", Some("NP_TEST.1"))
+            .get_transcript_exact("NM_TEST.1")
+            .unwrap()
+            .clone();
+        for strand in [Strand::Plus, Strand::Minus] {
+            selected.strand = strand;
+            selected.exons = if strand == Strand::Plus {
+                vec![[100, 104, 0, 4], [104, 108, 4, 8]]
+            } else {
+                vec![[104, 108, 0, 4], [100, 104, 4, 8]]
+            };
+            let sequence = if strand == Strand::Plus {
+                "ACGTTGCA"
+            } else {
+                "TGCAACGT"
+            };
+            let record = LibVcfRecord::new("chr7".into(), 102, "GTTG".into(), vec!["GCTG".into()]);
+            let request = TranscriptRequest {
+                record: &record,
+                accession: "NC_000007.14",
+                build: &GenomeBuild::GRCh38,
+                span: (103, 103),
+                reference: None,
+            };
+            assert_eq!(
+                verify_original_reference(&request, &selected, sequence),
+                Ok(())
+            );
+            for reference in ["CATG", "GTCA", "GTTC"] {
+                let mut mismatched = record.clone();
+                mismatched.reference = reference.into();
+                assert_eq!(
+                    verify_original_reference(
+                        &TranscriptRequest {
+                            record: &mismatched,
+                            ..request
+                        },
+                        &selected,
+                        sequence
+                    ),
+                    Err("original VCF REF disagrees with the selected transcript sequence")
+                );
+            }
+            assert!(verify_original_reference(&request, &selected, &sequence[..3]).is_err());
+            let mut intronic = selected.clone();
+            intronic.exons.iter_mut().find(|e| e[0] == 104).unwrap()[0] = 106;
+            assert_eq!(
+                verify_original_reference(&request, &intronic, sequence),
+                Err("original REF cannot be verified from the selected transcript sequence")
+            );
+            let mut gapped = selected.clone();
+            gapped.exon_cigars = vec![Some(vec![CigarOp::Deletion(1)]); 2];
+            assert_eq!(
+                verify_original_reference(&request, &gapped, sequence),
+                Err("original REF crosses a gapped alignment")
+            );
+            let mut second_segment_gapped = selected.clone();
+            second_segment_gapped.exon_cigars = vec![None; selected.exons.len()];
+            let second_exon = selected.exons.iter().position(|e| e[0] == 104).unwrap();
+            second_segment_gapped.exon_cigars[second_exon] = Some(vec![CigarOp::Deletion(1)]);
+            assert_eq!(
+                verify_original_reference(&request, &second_segment_gapped, sequence),
+                Err("original REF crosses a gapped alignment")
+            );
+            // The initial exon lookup refuses this position before arithmetic
+            // could overflow. Service-level overflow has a separate regression.
+            let mut out_of_exon = record.clone();
+            out_of_exon.pos = u64::MAX - 1;
+            assert_eq!(
+                verify_original_reference(
+                    &TranscriptRequest {
+                        record: &out_of_exon,
+                        ..request
+                    },
+                    &selected,
+                    sequence
+                ),
+                Err("original REF cannot be verified from the selected transcript sequence")
+            );
+        }
+    }
+
+    /// The optional iteration override measures this exact bounded helper workload.
+    #[test]
+    fn original_ref_validation_handles_padded_late_exon() {
+        const EXONS: u64 = 128;
+        const EXON_BASES: u64 = 128;
+        let iterations = std::env::var("FERRO_SERVICE_REF_BENCH_ITERS")
+            .map(|s| s.parse::<usize>().unwrap())
+            .unwrap_or(1);
+        for strand in [Strand::Plus, Strand::Minus] {
+            let mut selected = CdotTranscript {
+                cds_start_incomplete: false,
+                gene_name: None,
+                contig: "NC_000007.14".into(),
+                strand,
+                exons: (0..EXONS)
+                    .map(|i| {
+                        [
+                            1000 + i * 256,
+                            1000 + i * 256 + EXON_BASES,
+                            i * EXON_BASES,
+                            (i + 1) * EXON_BASES,
+                        ]
+                    })
+                    .collect(),
+                cds_start: Some(0),
+                cds_end: Some(EXONS * EXON_BASES),
+                gene_id: None,
+                protein: Some("NP_TEST.1".into()),
+                exon_cigars: Vec::new(),
+            };
+            if strand == Strand::Minus {
+                selected.exons.reverse();
+                for (i, e) in selected.exons.iter_mut().enumerate() {
+                    e[2] = i as u64 * EXON_BASES;
+                    e[3] = (i as u64 + 1) * EXON_BASES;
+                }
+            }
+            // Late in transcript order on both strands, with long correct VCF padding.
+            let exon = selected.exons.last().unwrap();
+            let position = exon[0] + 4;
+            let sequence = "A".repeat((EXONS * EXON_BASES) as usize);
+            let reference = if strand == Strand::Plus { "A" } else { "T" }.repeat(120);
+            let mut alternate = reference.clone();
+            alternate.replace_range(60..61, "G");
+            let record = LibVcfRecord::new("chr7".into(), position, reference, vec![alternate]);
+            let request = TranscriptRequest {
+                record: &record,
+                accession: "NC_000007.14",
+                build: &GenomeBuild::GRCh38,
+                span: (position + 60, position + 60),
+                reference: None,
+            };
+            assert_eq!(
+                verify_original_reference(&request, &selected, &sequence),
+                Ok(())
+            );
+            let mut mismatch = record.clone();
+            mismatch.reference.replace_range(119..120, "C");
+            let mismatched = TranscriptRequest {
+                record: &mismatch,
+                ..request
+            };
+            assert_eq!(
+                verify_original_reference(&mismatched, &selected, &sequence),
+                Err("original VCF REF disagrees with the selected transcript sequence")
+            );
+            for rep in 0..2 {
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    assert_eq!(
+                        verify_original_reference(
+                            std::hint::black_box(&request),
+                            std::hint::black_box(&selected),
+                            std::hint::black_box(&sequence)
+                        ),
+                        Ok(())
+                    );
+                }
+                if iterations > 1 {
+                    println!("REF_BENCH\tstrand={strand:?}\texons={EXONS}\tref_len=120\titerations={iterations}\trep={rep}\telapsed_ns={}",start.elapsed().as_nanos());
+                }
+            }
+        }
     }
 }
