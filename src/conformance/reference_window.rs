@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::hgvs::accession_identity::{accession_base, accession_version_sort_key};
 use crate::reference::derived_placement::{DerivedPlacement, DerivedPlacements};
 use crate::reference::provider::{select_placement_for_build, GenomicPlacement, ReferenceProvider};
 use crate::reference::transcript::Transcript;
@@ -194,10 +195,14 @@ impl ReferenceProvider for WindowProvider {
         // Unversioned fallback only (a versioned miss must not cross-version
         // substitute) — same rule as MockProvider::get_transcript (#311).
         if !id.contains('.') {
-            for (key, tx) in &self.transcripts {
-                if key.split('.').next().unwrap_or(key) == id {
-                    return Ok(Arc::clone(tx));
-                }
+            let query_base = accession_base(id);
+            if let Some((_, tx)) = self
+                .transcripts
+                .iter()
+                .filter(|(key, _)| accession_base(key) == query_base)
+                .max_by_key(|(key, _)| accession_version_sort_key(key))
+            {
+                return Ok(Arc::clone(tx));
             }
         }
         Err(FerroError::ReferenceNotFound { id: id.to_string() })
@@ -345,6 +350,65 @@ mod tests {
         )
     }
 
+    #[test]
+    fn issue_2352_par_y_phase3_window_provider_separates_opaque_metadata() {
+        let opaque = "ENST00000000001_PAR_Y.100";
+        let f = WindowFixture {
+            transcripts: vec![tx(opaque, "ATGCCCTAA")],
+            ..Default::default()
+        };
+        let provider = f.to_provider();
+        assert_eq!(provider.get_transcript(opaque).unwrap().id, opaque);
+        assert!(provider.get_transcript("ENST00000000001_PAR_Y.99").is_err());
+        let result = provider.get_transcript("ENST00000000001_PAR_Y");
+        assert!(
+            matches!(result, Err(FerroError::ReferenceNotFound { .. })),
+            "{result:?}"
+        );
+
+        let mut mixed = f;
+        mixed
+            .transcripts
+            .push(tx("ENST00000000001.2_PAR_Y", "ATGAAATAA"));
+        let provider = mixed.to_provider();
+        let y = provider.get_transcript("ENST00000000001_PAR_Y").unwrap();
+        assert_eq!(y.id, "ENST00000000001.2_PAR_Y");
+        assert_eq!(y.sequence.as_deref(), Some("ATGAAATAA"));
+        assert!(provider.get_transcript("ENST00000000001.1_PAR_Y").is_err());
+    }
+
+    #[test]
+    fn review_window_fallback_ranks_numeric_siblings_and_raw_keys() {
+        for _ in 0..32 {
+            let fixture = WindowFixture {
+                transcripts: [
+                    "ENST00000000001.2_PAR_Y",
+                    "ENST00000000001.10_PAR_Y",
+                    "ENST00000000001.010_PAR_Y",
+                    "NM_TEST.2",
+                    "NM_TEST.10",
+                    "NM_TEST.010",
+                ]
+                .into_iter()
+                .map(|id| tx(id, "ATGAAATAA"))
+                .collect(),
+                ..Default::default()
+            };
+            let provider = fixture.to_provider();
+            assert_eq!(
+                provider.get_transcript("ENST00000000001_PAR_Y").unwrap().id,
+                "ENST00000000001.10_PAR_Y"
+            );
+            assert_eq!(provider.get_transcript("NM_TEST").unwrap().id, "NM_TEST.10");
+            assert_eq!(
+                provider.get_transcript("NM_TEST.2").unwrap().id,
+                "NM_TEST.2"
+            );
+            assert!(provider.get_transcript("ENST00000000001.1_PAR_Y").is_err());
+            assert!(provider.get_transcript("NM_TEST.1").is_err());
+        }
+    }
+
     fn fixture() -> WindowFixture {
         WindowFixture {
             description: "test".to_string(),
@@ -411,6 +475,25 @@ mod tests {
         assert!(p
             .genomic_placement(&Accession::new("NG", "999999", Some(9)))
             .is_none());
+    }
+
+    #[test]
+    fn issue_2352_par_y_window_provider_matches_json_fallback_policy() {
+        let f = WindowFixture {
+            transcripts: vec![
+                tx("ENST00000000001.1", "ATGCCCTAA"),
+                tx("ENST00000000001.1_PAR_Y", "ATGAAATAA"),
+            ],
+            ..Default::default()
+        };
+        let provider = f.to_provider();
+        let y = provider.get_transcript("ENST00000000001_PAR_Y").unwrap();
+        assert_eq!(y.id, "ENST00000000001.1_PAR_Y");
+        assert_eq!(y.sequence.as_deref(), Some("ATGAAATAA"));
+        let x = provider.get_transcript("ENST00000000001").unwrap();
+        assert_eq!(x.id, "ENST00000000001.1");
+        assert_eq!(x.sequence.as_deref(), Some("ATGCCCTAA"));
+        assert!(provider.get_transcript("ENST00000000001.2_PAR_Y").is_err());
     }
 
     #[test]

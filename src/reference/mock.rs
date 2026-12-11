@@ -12,6 +12,9 @@
 //! part. The former name `MockProvider` remains as a compatibility alias.
 
 use crate::error::FerroError;
+use crate::hgvs::accession_identity::{
+    accession_base, accession_version_sort_key, AccessionIdentity,
+};
 use crate::hgvs::variant::Accession;
 use crate::reference::provider::{GenomicPlacement, ReferenceProvider};
 use crate::reference::transcript::{Strand, Transcript};
@@ -481,6 +484,27 @@ impl JsonProvider {
         self.proteins.insert(accession.into(), sequence.into());
     }
 
+    /// Resolve protein identity consistently for both slices and stored lengths.
+    fn resolve_protein_sequence(&self, accession: &str) -> Option<&str> {
+        if let Some(sequence) = self.proteins.get(accession) {
+            return Some(sequence.as_str());
+        }
+        if accession.contains('.') {
+            return None;
+        }
+        let query_base = accession_base(accession);
+        let mut candidates = self
+            .proteins
+            .iter()
+            .filter(|(key, _)| accession_base(key) == query_base);
+        let selected = if matches!(query_base, AccessionIdentity::EnsemblParY(_)) {
+            candidates.max_by_key(|(key, _)| accession_version_sort_key(key))
+        } else {
+            candidates.next()
+        };
+        selected.map(|(_, sequence)| sequence.as_str())
+    }
+
     /// Add a genomic sequence for a contig/chromosome
     pub fn add_genomic_sequence(&mut self, contig: impl Into<String>, sequence: impl Into<String>) {
         self.genomic_sequences
@@ -762,6 +786,7 @@ impl ReferenceProvider for JsonProvider {
             if let Some(parent) = accession.genomic_context.as_deref() {
                 if let Some(build) = self.infer_genome_build(parent) {
                     let tx_id = accession.transcript_accession();
+                    let query_base = accession_base(&tx_id);
                     // Apply the same unversioned → versioned base-accession rule
                     // [`Self::get_transcript`] uses (`NM_123` resolves to a
                     // stored `NM_123.1`): an exact-key lookup would miss a
@@ -772,18 +797,26 @@ impl ReferenceProvider for JsonProvider {
                     // miss never resolves a different version.
                     let matches_tx_id = |keyed_id: &str| {
                         keyed_id == tx_id.as_str()
-                            || (!tx_id.contains('.')
-                                && keyed_id.split('.').next().unwrap_or(keyed_id) == tx_id.as_str())
+                            || (!tx_id.contains('.') && accession_base(keyed_id) == query_base)
                     };
-                    if let Some(tx) =
+                    let mut candidates =
                         self.build_transcripts
                             .iter()
-                            .find_map(|((keyed_id, keyed_build), tx)| {
-                                (matches_tx_id(keyed_id) && *keyed_build == build)
-                                    .then(|| Arc::clone(tx))
-                            })
-                    {
-                        return Ok(tx);
+                            .filter(|((keyed_id, keyed_build), _)| {
+                                matches_tx_id(keyed_id) && *keyed_build == build
+                            });
+                    let selected = if matches!(query_base, AccessionIdentity::EnsemblParY(_)) {
+                        candidates.max_by_key(|((keyed_id, _), _)| {
+                            (
+                                keyed_id.as_str() == tx_id.as_str(),
+                                accession_version_sort_key(keyed_id),
+                            )
+                        })
+                    } else {
+                        candidates.next()
+                    };
+                    if let Some((_, tx)) = selected {
+                        return Ok(Arc::clone(tx));
                     }
                     // `tx_id` is build-keyed on a different build but not this
                     // one: a partial setup. Surface it rather than silently
@@ -819,8 +852,8 @@ impl ReferenceProvider for JsonProvider {
             }
         }
 
-        // Try without version: only match a stored key whose base id (the
-        // segment before the version dot) equals the requested id. A bare
+        // Try without version: only match a stored key whose stable base
+        // (retaining a recognized PAR-Y tag) equals the requested id. A bare
         // `starts_with` would also match unrelated keys that merely share
         // a prefix (e.g. `chr1-gene.1` for a `chr1` lookup), causing a
         // genomic accession to be resolved as a transcript — see #311.
@@ -830,10 +863,18 @@ impl ReferenceProvider for JsonProvider {
         // different version. The fallback only bridges `NM_000088` →
         // `NM_000088.3`.
         if !id.contains('.') {
-            for (key, tx) in &self.transcripts {
-                if key.split('.').next().unwrap_or(key) == id {
-                    return Ok(Arc::clone(tx));
-                }
+            let query_base = accession_base(id);
+            let mut candidates = self
+                .transcripts
+                .iter()
+                .filter(|(key, _)| accession_base(key) == query_base);
+            let selected = if matches!(query_base, AccessionIdentity::EnsemblParY(_)) {
+                candidates.max_by_key(|(key, _)| accession_version_sort_key(key))
+            } else {
+                candidates.next()
+            };
+            if let Some((_, tx)) = selected {
+                return Ok(Arc::clone(tx));
             }
         }
 
@@ -875,36 +916,13 @@ impl ReferenceProvider for JsonProvider {
         start: u64,
         end: u64,
     ) -> Result<String, FerroError> {
-        // Handle versioned and unversioned lookups
-        let protein_seq = if let Some(seq) = self.proteins.get(accession) {
-            seq.clone()
-        } else if !accession.contains('.') {
-            // Try without version: match a stored key whose base accession
-            // (the segment before the version dot) equals the requested
-            // accession. Strict base-id equality avoids the prefix-collision
-            // failure mode that `get_transcript` had pre-#311.
-            //
-            // Gated on an unversioned query — a versioned miss must not
-            // cross-version fall back (mirrors `get_transcript` above).
-            let mut found = None;
-            for (key, seq) in &self.proteins {
-                if key.split('.').next().unwrap_or(key) == accession {
-                    found = Some(seq.clone());
-                    break;
-                }
+        let protein_seq = self.resolve_protein_sequence(accession).ok_or_else(|| {
+            FerroError::ProteinReferenceNotAvailable {
+                accession: accession.to_string(),
+                start,
+                end,
             }
-            found.ok_or_else(|| FerroError::ProteinReferenceNotAvailable {
-                accession: accession.to_string(),
-                start,
-                end,
-            })?
-        } else {
-            return Err(FerroError::ProteinReferenceNotAvailable {
-                accession: accession.to_string(),
-                start,
-                end,
-            });
-        };
+        })?;
 
         let start = start as usize;
         let end = end as usize;
@@ -925,24 +943,10 @@ impl ReferenceProvider for JsonProvider {
     }
 
     fn get_protein_length(&self, accession: &str) -> Result<u64, FerroError> {
-        // Mirror the accession resolution in `get_protein_sequence`:
-        // exact (versioned or stored) match first, then an unversioned
-        // base-accession fallback, returning the stored length directly.
-        if let Some(seq) = self.proteins.get(accession) {
-            return Ok(seq.len() as u64);
-        }
-        if !accession.contains('.') {
-            for (key, seq) in &self.proteins {
-                if key.split('.').next().unwrap_or(key) == accession {
-                    return Ok(seq.len() as u64);
-                }
-            }
-        }
-        // An accession this provider cannot resolve maps to length `0`,
-        // matching the trait contract (the default probe leaves `lo = 0`
-        // for an unresolvable protein). Returning an error here would
-        // diverge from that contract.
-        Ok(0)
+        // An unresolved accession retains the trait's zero-length convention.
+        Ok(self
+            .resolve_protein_sequence(accession)
+            .map_or(0, |sequence| sequence.len() as u64))
     }
 
     fn has_protein_data(&self) -> bool {
