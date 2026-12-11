@@ -44,10 +44,7 @@ pub async fn validate_single(
     let parse_result =
         tokio::task::spawn_blocking(move || crate::hgvs::parser::parse_hgvs_lenient(&hgvs_str))
             .await
-            .map_err(|e| {
-                let error = ServiceError::InternalError(format!("Task error: {}", e));
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(error.to_response()))
-            })?;
+            .map_err(super::blocking_task_error)?;
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
