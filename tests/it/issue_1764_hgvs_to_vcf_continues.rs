@@ -22,7 +22,9 @@
 //! not inferred from reading the formatter.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
+
+use crate::common::cli::run_ferro;
 
 use tempfile::NamedTempFile;
 
@@ -38,10 +40,11 @@ const DECLINE_IN_THE_MIDDLE: &str = "NC_000001.11:g.10C>T\n\
                                      NC_000001.11:g.12C>A\n\
                                      NC_000001.11:g.20A>G\n";
 
-/// The exact VCF rows the three convertible descriptions above produce.
-const ROW_10: &str = "chr1\t10\t.\tC\tT\t.\tPASS\t.";
-const ROW_12: &str = "chr1\t12\t.\tC\tA\t.\tPASS\t.";
-const ROW_20: &str = "chr1\t20\t.\tA\tG\t.\tPASS\t.";
+/// The exact VCF rows the three convertible descriptions above produce. No
+/// filters are applied, so FILTER is missing (`.`) rather than `PASS` (#2300).
+const ROW_10: &str = "chr1\t10\t.\tC\tT\t.\t.\t.";
+const ROW_12: &str = "chr1\t12\t.\tC\tA\t.\t.\t.";
+const ROW_20: &str = "chr1\t20\t.\tA\tG\t.\t.\t.";
 
 /// The declined row's diagnostic, as far as the wording is this command's
 /// contract: the `ERROR (line N): <input> - ` shape plus the start of the
@@ -240,20 +243,7 @@ fn json_format_reports_the_decline_as_json_on_stderr() {
 /// does the most damage.
 #[test]
 fn the_stdin_path_continues_past_a_decline_too() {
-    let mut child = ferro()
-        .args(["hgvs-to-vcf", "-f", "vcf"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ferro");
-    child
-        .stdin
-        .take()
-        .expect("stdin piped")
-        .write_all(DECLINE_IN_THE_MIDDLE.as_bytes())
-        .expect("write stdin");
-    let out = child.wait_with_output().expect("wait for ferro");
+    let out = run_ferro(&["hgvs-to-vcf", "-f", "vcf"], Some(DECLINE_IN_THE_MIDDLE));
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);

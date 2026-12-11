@@ -38,6 +38,8 @@
 //! - `rulings`: reads the adjudication ledger's `rulings` section into typed
 //!   records, so the citation-currency scan and the clause index share one
 //!   definition of what a record is.
+//! - `cli`: `run_ferro`, which runs the `ferro` binary with arguments and
+//!   optional stdin and returns its output.
 //! - `spec_fixture`: regenerates the gitignored HGVS spec-normalization
 //!   fixture on demand so tests that read it work on a fresh checkout.
 //! - `spec_enumeration`: same, for the gitignored exhaustive spec test
@@ -54,6 +56,7 @@
 
 pub mod bulk_fixtures;
 pub mod cis_apply_oracle;
+pub mod cli;
 pub mod failure_expectations;
 pub mod fixture_gen;
 pub mod hg38_window;

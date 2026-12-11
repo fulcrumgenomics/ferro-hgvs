@@ -16,9 +16,10 @@ mod to_hgvs;
 pub(crate) mod test_support;
 
 pub use annotate::{
-    determine_consequence, generate_info_header_lines, is_annotation_info_header_line, Consequence,
-    VcfAnnotator, INFO_ANN, INFO_CONSEQUENCE, INFO_GENE, INFO_HGVS_C, INFO_HGVS_P, INFO_TRANSCRIPT,
-    VCF_FILEFORMAT_LINE,
+    annotate_info_column, annotate_info_column_with_version, determine_consequence,
+    generate_info_header_lines, is_annotation_info_header_line, prepare_vcf_annotation_line,
+    validate_vcf_header_width, write_annotated_vcf_header, Consequence, VcfAnnotator, INFO_ANN,
+    INFO_CONSEQUENCE, INFO_GENE, INFO_HGVS_C, INFO_HGVS_P, INFO_TRANSCRIPT, VCF_FILEFORMAT_LINE,
 };
 pub use annotator::{
     AlleleFailure, AnnotationConfig, BatchAnnotationResult, MultiIsoformAnnotation,
@@ -30,7 +31,10 @@ pub use line::{
     parse_vcf_line, parse_vcf_line_extended, parse_vcf_line_extended_with_build,
     parse_vcf_line_with_build,
 };
-pub use parser::{open_vcf, parse_vcf_string, split_multiallelic, VcfHeader, VcfReader};
+pub use parser::{
+    input_vcf_version, open_vcf, parse_vcf_string, read_header_lines, split_multiallelic,
+    VcfHeader, VcfLineParser, VcfReader,
+};
 pub use record::{
     is_reserved_allele, percent_decode_info_value, percent_encode_info_value, InfoValue, VcfRecord,
 };

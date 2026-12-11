@@ -12,14 +12,16 @@
 //!
 //! The test binaries are built with overflow checks on, so a regression shows
 //! up here as exit status 101 (the Rust panic status). Each case is run on both
-//! input paths, because they parse POS differently: stdin through
-//! `parse_vcf_line`, a file through noodles. They also differ in what they
-//! accept: the file reader rejects a POS-0 record ("Missing position in VCF
-//! record", since noodles reads POS 0 as no start), while stdin passes the
-//! record on.
+//! input paths. `annotate-vcf` reads both the same way, keeping each line's
+//! text, so it accepts a POS-0 record on either. `vcf-to-hgvs` differs: its
+//! file reader rejects a POS-0 record ("Missing position in VCF record", since
+//! noodles reads POS 0 as no start), while stdin parses it with
+//! `parse_vcf_line` and passes it on.
 
 use std::io::Write;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
+
+use crate::common::cli::run_ferro;
 
 use ferro_hgvs::reference::transcript::{Exon, ManeStatus, Strand, Transcript};
 use ferro_hgvs::vcf::{vcf_to_genomic_hgvs, VcfRecord, VcfToHgvsConverter};
@@ -38,20 +40,10 @@ const AT_U64_MAX_MINUS_1: &str = "NC_000021.9\t18446744073709551614\t.\tAT\tA\t.
 const EMPTY_REF_AT_ZERO: &str = "NC_000021.9\t0\t.\t\tA\t.\t.\t.\n";
 
 fn run_stdin(command: &str, record: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ferro"))
-        .args([command, "-i", "-", "--gff", GFF])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("spawn ferro {command}: {e}"));
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{HEADER}{record}").as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
+    run_ferro(
+        &[command, "-i", "-", "--gff", GFF],
+        Some(&format!("{HEADER}{record}")),
+    )
 }
 
 fn run_file(command: &str, record: &str) -> Output {
@@ -102,14 +94,8 @@ fn assert_passed_through(out: &Output, record: &str, what: &str) {
         .lines()
         .find(|l| !l.starts_with('#'))
         .unwrap_or_else(|| panic!("{what}: record not passed through:\n{stdout}"));
-    let fields: Vec<&str> = line.split('\t').collect();
-    let expected: Vec<&str> = record.trim_end_matches('\n').split('\t').collect();
-    // CHROM..ALT unchanged. QUAL and FILTER are not compared: the stdin path
-    // drops QUAL, FILTER, INFO, FORMAT and the sample columns (#2300), and both
-    // paths write a `.` FILTER back as `PASS`.
-    assert_eq!(fields[..5], expected[..5], "{what}: {line}");
-    // INFO carries no annotation.
-    assert_eq!(fields[7], ".", "{what}: {line}");
+    // Written back as read (#2300), with no annotation.
+    assert_eq!(line, record.trim_end_matches('\n'), "{what}");
 }
 
 /// Assert the file path rejected the record at parse time, as the file reader
@@ -129,8 +115,8 @@ fn annotate_vcf_does_not_panic_on_pos_u64_max() {
     assert_both_inputs_do_not_panic("annotate-vcf", AT_U64_MAX, "POS u64::MAX");
 }
 
-/// stdin accepts an empty REF and passes the record through unannotated; the
-/// file path's VCF reader rejects it before annotation.
+/// Both input paths accept an empty REF and pass the record through
+/// unannotated.
 #[test]
 fn annotate_vcf_handles_empty_ref_at_pos_zero() {
     assert_passed_through(
@@ -138,8 +124,9 @@ fn annotate_vcf_handles_empty_ref_at_pos_zero() {
         EMPTY_REF_AT_ZERO,
         "annotate-vcf (stdin, empty REF at POS 0)",
     );
-    assert_rejected_by_parser(
+    assert_passed_through(
         &run_file("annotate-vcf", EMPTY_REF_AT_ZERO),
+        EMPTY_REF_AT_ZERO,
         "annotate-vcf (file, empty REF at POS 0)",
     );
 }
