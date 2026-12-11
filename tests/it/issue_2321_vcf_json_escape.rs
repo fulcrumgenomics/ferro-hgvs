@@ -12,28 +12,17 @@
 //! ordinary transcript line is pinned here, and of an ordinary genomic line in
 //! `issue_2294_vcf_build_flag.rs`.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use super::common::{run_ferro_stdin, write_with_suffix};
 
 const MICRO_GFF: &str = "tests/fixtures/annotation/refseq_chr21_micro.gff3";
 
 /// Run `ferro vcf-to-hgvs -i - -f json <extra>` on `stdin`; return stdout.
 fn vcf_to_hgvs_json(stdin: &str, extra: &[&str]) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ferro"))
-        .args(["vcf-to-hgvs", "-i", "-", "-f", "json"])
-        .args(extra)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ferro");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().expect("run ferro");
+    let args: Vec<_> = ["vcf-to-hgvs", "-i", "-", "-f", "json"]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .collect();
+    let out = run_ferro_stdin(&args, stdin);
     assert!(
         out.status.success(),
         "ferro failed: {}",
@@ -53,10 +42,7 @@ fn parse_lines(stdout: &str) -> Vec<serde_json::Value> {
 /// The micro GFF with `edit` applied, written to a temporary `.gff3` file.
 fn edited_gff(edit: impl FnOnce(String) -> String) -> tempfile::NamedTempFile {
     let gff = edit(std::fs::read_to_string(MICRO_GFF).unwrap());
-    let mut tf = tempfile::Builder::new().suffix(".gff3").tempfile().unwrap();
-    tf.write_all(gff.as_bytes()).unwrap();
-    tf.flush().unwrap();
-    tf
+    write_with_suffix(".gff3", &gff)
 }
 
 /// The transcript lines of `stdout`, each parsed as JSON.
@@ -124,7 +110,10 @@ fn each_alt_of_a_multi_alt_record_gets_an_escaped_transcript_line() {
     for (line, tx_alt) in lines.iter().zip(["C", "G"]) {
         assert_eq!(line["transcript"], tx_id);
         assert_eq!(line["gene"], gene);
-        assert_eq!(line["hgvs"], format!("{tx_id}:n.269T>{tx_alt}"));
+        // The ID is not one ferro's parser reads, so it is written verbatim
+        // as a custom reference, which keeps the gene selector (#2341): the
+        // `hgvs` value carries both escaped strings.
+        assert_eq!(line["hgvs"], format!("{tx_id}({gene}):n.269T>{tx_alt}"));
     }
 }
 

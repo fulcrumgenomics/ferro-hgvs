@@ -65,3 +65,35 @@ pub mod spec_enumeration;
 pub mod spec_fixture;
 pub mod synthetic;
 pub mod vcf_gff;
+
+/// Write generated test input to a temporary file with the requested suffix.
+pub fn write_with_suffix(suffix: &str, content: &str) -> tempfile::NamedTempFile {
+    use std::io::Write;
+
+    let mut file = tempfile::Builder::new().suffix(suffix).tempfile().unwrap();
+    file.write_all(content.as_bytes()).unwrap();
+    file.flush().unwrap();
+    file
+}
+
+/// Run the ferro CLI with piped input and capture both output streams.
+/// Nonzero status is returned so callers can test command failures too.
+pub fn run_ferro_stdin<S: AsRef<std::ffi::OsStr>>(args: &[S], input: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferro"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ferro");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().expect("run ferro")
+}

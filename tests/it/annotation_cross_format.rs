@@ -27,12 +27,7 @@ fn assert_transcripts_equivalent(a: &Transcript, b: &Transcript) {
     }
 }
 
-fn write_with_suffix(suffix: &str, content: &str) -> NamedTempFile {
-    let mut tf = tempfile::Builder::new().suffix(suffix).tempfile().unwrap();
-    tf.write_all(content.as_bytes()).unwrap();
-    tf.flush().unwrap();
-    tf
-}
+use super::common::write_with_suffix;
 
 /// A two-exon plus-strand coding transcript, `NM_000001.1`, as GFF3 and GTF.
 /// Exon 1 is g.100-300 and exon 2 g.500-800; the CDS is g.150-300 and
@@ -498,6 +493,81 @@ fn annotate_vcf_intronic_substitutions_are_classified_by_offset_across_formats()
     }
 }
 
+/// Refused references must not leak into INFO/ANN or suppress a valid sibling.
+#[test]
+fn annotate_vcf_refuses_ambiguous_transcript_references_but_keeps_siblings() {
+    use ferro_hgvs::vcf::{percent_decode_info_value, VcfAnnotator, VcfRecord};
+
+    for coding in [true, false] {
+        let kind = if coding { "mRNA" } else { "ncRNA" };
+        let mut gff = String::from("##gff-version 3\n");
+        for (id, gene) in [
+            ("tx1", "GENE1"),
+            ("bad", "AL627309.1"),
+            ("NM_000088.03", "GENE1"),
+        ] {
+            gff.push_str(&format!(
+                "chr1\t.\t{kind}\t100\t500\t.\t+\t.\tID={id};gene={gene}\n\
+                 chr1\t.\texon\t100\t500\t.\t+\t.\tParent={id}\n"
+            ));
+            if coding {
+                gff.push_str(&format!("chr1\t.\tCDS\t150\t450\t.\t+\t0\tParent={id}\n"));
+            }
+        }
+        let file = write_with_suffix(".gff3", &gff);
+        let (db, _) = load_annotations(file.path(), &LoaderConfig::new()).unwrap();
+        let expected = if coding {
+            "tx1(GENE1):c.2A>G"
+        } else {
+            "tx1(GENE1):n.52A>G"
+        };
+        for ann in [false, true] {
+            let mut record = VcfRecord::new("chr1".into(), 151, "A".into(), vec!["G".into()]);
+            let failures = VcfAnnotator::new(&db)
+                .use_ann_field(ann)
+                .annotate_into_with_failures(&mut record)
+                .unwrap();
+            assert_eq!(failures.len(), 2, "{failures:?}");
+            for (id, reason) in [
+                ("bad", "gene selector"),
+                ("NM_000088.03", "reads back as 'NM_000088.3'"),
+            ] {
+                let failure = failures.iter().find(|f| f.transcript == id).unwrap();
+                assert!(failure.error.contains(reason), "{failure:?}");
+            }
+            if ann {
+                let value = record.get_info_str("ANN").unwrap();
+                assert!(!value.contains(','), "{value}");
+                let fields: Vec<_> = value.split('|').map(percent_decode_info_value).collect();
+                assert_eq!(fields[6], "tx1");
+                assert_eq!(fields[8], expected);
+            } else {
+                assert_eq!(
+                    percent_decode_info_value(&record.get_info_str("HGVS_C").unwrap()),
+                    expected
+                );
+                assert_eq!(record.get_info_str("TRANSCRIPT").as_deref(), Some("tx1"));
+            }
+            let vcf = "##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t151\t.\tA\tG\t.\tPASS\t.\n";
+            let out = run_annotate_vcf(file.path(), vcf, true, ann);
+            let row = out.lines().find(|l| !l.starts_with('#')).unwrap();
+            let info = row.split('\t').nth(7).unwrap();
+            let field = if ann { "ANN=" } else { "HGVS_C=" };
+            let value = info.split(';').find_map(|f| f.strip_prefix(field)).unwrap();
+            let hgvs = if ann {
+                value.split('|').nth(8).unwrap()
+            } else {
+                value
+            };
+            assert_eq!(percent_decode_info_value(hgvs), expected);
+            assert!(
+                !info.contains("AL627309.1") && !info.contains("NM_000088.03"),
+                "{info}"
+            );
+        }
+    }
+}
+
 /// Run `ferro annotate-vcf` on `vcf`, reading it from a file or from stdin.
 fn run_annotate_vcf(gff: &std::path::Path, vcf: &str, from_stdin: bool, ann: bool) -> String {
     use std::process::{Command, Stdio};
@@ -727,7 +797,8 @@ fn minus_strand_insertion_converts_beside_its_sibling_alt() {
         let failures = annotator.annotate_into_with_failures(&mut both).unwrap();
         assert!(failures.is_empty(), "{failures:?}");
         let hgvs_c = both.get_info_str("HGVS_C").expect("HGVS_C written");
-        assert_eq!(hgvs_c, "tx1_(GENE1):c.151T>C,tx1_(GENE1):c.150_151insA");
+        // The custom ID is written as loaded (#2341; it used to gain a `_`).
+        assert_eq!(hgvs_c, "tx1(GENE1):c.151T>C,tx1(GENE1):c.150_151insA");
 
         per_format.push(both.info);
     }

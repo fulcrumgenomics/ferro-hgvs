@@ -1,5 +1,7 @@
 //! Shared `Accession` parsing for transcript and protein identifiers.
 
+use crate::hgvs::accession_identity::{ensembl_par_y_base_version, par_y_version_is_padded};
+use crate::hgvs::parser::accession::parse_accession as parse_hgvs_accession;
 use crate::hgvs::variant::Accession;
 
 /// Parse an HGVS-style accession string like "NM_000088.3" or "ENSP00000256509.1".
@@ -10,8 +12,20 @@ use crate::hgvs::variant::Accession;
 /// - Ensembl-style "PREFIXNUMBER.VERSION" or "PREFIXNUMBER" with no underscore
 ///   (e.g. `ENSP00000256509.1` → prefix `ENSP`, number `00000256509`, version `Some(1)`,
 ///   `ensembl_style = true` so `Display` does not synthesize an underscore).
+///   Recognized Ensembl PAR-Y IDs retain their tag and numeric version via the grammar.
 /// - Anything else: pass through as the prefix with empty number.
 pub(crate) fn parse_accession(s: &str) -> Accession {
+    if ensembl_par_y_base_version(s).is_some() {
+        // The separator lets the grammar consume the entire identifier, not an
+        // Ensembl-looking prefix of an opaque ID. Keep the permissive fallback
+        // below for all other identifiers.
+        let probe = format!("{s}:");
+        if let Ok((rest, accession)) = parse_hgvs_accession(&probe) {
+            if rest == ":" && accession.full() == s {
+                return accession;
+            }
+        }
+    }
     if let Some((prefix_num, version)) = s.rsplit_once('.') {
         if let Ok(v) = version.parse::<u32>() {
             if let Some((prefix, number)) = prefix_num.split_once('_') {
@@ -37,6 +51,27 @@ pub(crate) fn parse_accession(s: &str) -> Accession {
     Accession::with_style(s, "", None, true)
 }
 
+/// Explain a recognized raw PAR-Y metadata key that HGVS would rename.
+/// The permissive constructor stays lossless; projection callers must refuse
+/// such loaded keys rather than let its opaque fallback escape as an HGVS ID.
+pub(crate) fn par_y_identity_decline(id: &str) -> Option<String> {
+    if !par_y_version_is_padded(id) {
+        return None;
+    }
+    let probe = format!("{id}:");
+    let (rest, accession) = parse_hgvs_accession(&probe).ok()?;
+    if rest != ":" {
+        return None;
+    }
+    let canonical = accession.full();
+    (canonical != id).then(|| {
+        format!(
+            "cannot project raw PAR-Y reference {id}: HGVS renders it as {canonical}; \
+         distinct loaded reference keys cannot be silently renamed"
+        )
+    })
+}
+
 /// Split an accession at the first ASCII digit, returning `(alpha_prefix,
 /// digits_and_rest)`. Returns `None` if the input does not start with an
 /// alphabetic character followed by at least one digit.
@@ -59,6 +94,63 @@ fn split_alpha_digits(s: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_2352_par_y_constructor_preserves_typed_identity() {
+        for (id, prefix, version) in [
+            ("ENST00000000001.1_PAR_Y", "ENST", Some(1)),
+            ("ENST00000000001_PAR_Y", "ENST", None),
+            ("ENSP00000000001.10_PAR_Y", "ENSP", Some(10)),
+        ] {
+            let accession = parse_accession(id);
+            assert_eq!(accession.prefix.as_ref(), prefix);
+            assert_eq!(accession.number.as_str(), "00000000001_PAR_Y");
+            assert_eq!(accession.version, version);
+            assert!(accession.ensembl_style);
+            assert_eq!(accession.full(), id);
+        }
+    }
+
+    #[test]
+    fn issue_2352_par_y_constructor_preserves_ordinary_and_opaque_fallbacks() {
+        for (id, prefix, number, version, style) in [
+            ("NM_000088.3", "NM", "000088", Some(3), false),
+            ("ENST00000000001.1", "ENST", "00000000001", Some(1), true),
+            ("custom.id.2", "custom.id", "", Some(2), true),
+            ("tx1.1_PAR_Y", "tx1.1", "PAR_Y", None, false),
+            (
+                "ENST00000000001.1_PAR_X",
+                "ENST00000000001.1",
+                "PAR_X",
+                None,
+                false,
+            ),
+            ("LRG_1t1", "LRG", "1t1", None, false),
+        ] {
+            let accession = parse_accession(id);
+            assert_eq!(accession.prefix.as_ref(), prefix);
+            assert_eq!(accession.number.as_str(), number);
+            assert_eq!(accession.version, version);
+            assert_eq!(accession.ensembl_style, style);
+            assert_eq!(accession.full(), id);
+        }
+    }
+
+    #[test]
+    fn issue_2352_par_y_phase3_padded_constructor_fallback_is_lossless() {
+        for (raw, prefix) in [
+            ("ENST00000000001.02_PAR_Y", "ENST00000000001.02"),
+            ("ENSP00000000001.02_PAR_Y", "ENSP00000000001.02"),
+        ] {
+            let accession = parse_accession(raw);
+            assert_eq!(accession.full(), raw);
+            assert_eq!(accession.prefix.as_ref(), prefix);
+            assert_eq!(accession.number.as_str(), "PAR_Y");
+            assert_eq!(accession.version, None);
+            assert!(!accession.ensembl_style);
+            assert!(!accession.is_transcript_reference());
+        }
+    }
 
     #[test]
     fn parse_nm_with_version() {

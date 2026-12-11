@@ -87,7 +87,9 @@ mod interned {
 pub struct Accession {
     /// Accession prefix (e.g., "NC", "NM", "NP", "ENST")
     pub prefix: Arc<str>,
-    /// Accession number
+    /// Accession number, including the `_PAR_Y` discriminator for GENCODE
+    /// Ensembl IDs. The numeric version remains separate and renders before
+    /// that discriminator.
     ///
     /// `SmolStr` inlines strings up to 23 bytes (every real accession number
     /// qualifies), so the number is stored without a heap allocation. It still
@@ -320,15 +322,28 @@ impl Accession {
         Self::is_lrg_prefix(&self.prefix)
     }
 
+    /// Numeric stable-ID portion of a tagged Ensembl number.
+    ///
+    /// Opaque references also use `ensembl_style`, so the prefix and numeric
+    /// portion must identify an actual Ensembl accession before interpreting a tag.
+    fn par_y_number(&self) -> Option<&str> {
+        if !self.ensembl_style || !Self::is_ensembl_prefix(&self.prefix) {
+            return None;
+        }
+        self.number
+            .strip_suffix("_PAR_Y")
+            .filter(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    }
+
     /// Validate Ensembl accession format
     /// Returns true if valid, false if invalid
     pub fn validate_ensembl(&self) -> bool {
         if !self.is_ensembl() {
             return true; // Not an Ensembl ID, skip validation
         }
-        // Ensembl IDs should have 11-15 digit numbers
-        let digit_count = self.number.len();
-        (11..=15).contains(&digit_count) && self.number.chars().all(|c| c.is_ascii_digit())
+        // Ensembl IDs should have 11-15 digits, excluding the PAR-Y discriminator.
+        let number = self.par_y_number().unwrap_or(&self.number);
+        (11..=15).contains(&number.len()) && number.chars().all(|c| c.is_ascii_digit())
     }
 
     /// Infer the *primary* expected variant coordinate type from the accession
@@ -634,8 +649,11 @@ impl Accession {
         out.write_str(&self.number)
     }
 
-    /// [`Self::write_bare`] plus `.version`, when there is one.
+    /// [`Self::write_bare`] with the version, before a GENCODE `_PAR_Y` tag.
     fn write_versioned(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        if let (Some(number), Some(version)) = (self.par_y_number(), self.version) {
+            return write!(out, "{}{number}.{version}_PAR_Y", self.prefix);
+        }
         self.write_bare(out)?;
         match self.version {
             Some(v) => write!(out, ".{v}"),
