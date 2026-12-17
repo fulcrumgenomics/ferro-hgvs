@@ -4,6 +4,7 @@ use crate::data::cdot::CdotTranscript;
 use crate::data::mapping::MappingInfo;
 use crate::data::projection::Projector;
 use crate::error::FerroError;
+use crate::hgvs::accession_identity::{ensembl_par_y_base_version, AccessionIdentity};
 use crate::hgvs::edit::{NaEdit, ProteinEdit};
 use crate::hgvs::interval::{CdsInterval, TxInterval};
 use crate::hgvs::location::{CdsPos, GenomePos, TxPos};
@@ -12,7 +13,9 @@ use crate::hgvs::variant::{
     TxVariant,
 };
 use crate::normalize::{NormalizeConfig, Normalizer, RepartitionMode};
-use crate::project::accession::parse_accession;
+use crate::project::accession::{
+    par_y_identity_decline, parse_accession, PAR_Y_IDENTITY_DECLINE_PREFIX,
+};
 use crate::project::edit::transform_edit_for_strand;
 use crate::project::protein::{
     build_initiator_unknown, build_whole_protein_unknown, cds_has_recognized_start,
@@ -39,6 +42,46 @@ type TranscriptCacheKey = (String, Option<String>);
 /// [`SharedTranscriptCacheProvider`] it hands its normalizer both read and
 /// write, so one fetched transcript is served on both sides (issue #1860).
 type SharedTranscriptCache = Arc<RwLock<HashMap<TranscriptCacheKey, Arc<Transcript>>>>;
+
+/// Cache mechanics only: callers retain identity, build and error policy.
+fn transcript_cache_get_or_fetch(
+    cache: &SharedTranscriptCache,
+    key: TranscriptCacheKey,
+    fetch: impl FnOnce() -> Result<Arc<Transcript>, FerroError>,
+) -> Result<Arc<Transcript>, FerroError> {
+    if let Some(tx) = cache.read().expect("transcript cache poisoned").get(&key) {
+        return Ok(Arc::clone(tx));
+    }
+    let tx = fetch()?;
+    let mut guard = cache.write().expect("transcript cache poisoned");
+    Ok(Arc::clone(guard.entry(key).or_insert(tx)))
+}
+
+/// Leaf metadata needs at preflight; optional aggregate consumption is deferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectionMetadataUse {
+    InputDerivedLeaves,
+    PrimaryCdotOnly,
+    Normal,
+}
+
+enum ArmTerminus {
+    Pter,
+    Qter,
+    Whole,
+}
+
+fn cds_arm_terminus(variant: &CdsVariant) -> Option<ArmTerminus> {
+    use crate::hgvs::location::SpecialPosition;
+    let start = resolve_uncertain_boundary(&variant.loc_edit.location.start, "c.", "start").ok()?;
+    let end = resolve_uncertain_boundary(&variant.loc_edit.location.end, "c.", "end").ok()?;
+    match (start.special?, end.special?) {
+        (SpecialPosition::Pter, SpecialPosition::Pter) => Some(ArmTerminus::Pter),
+        (SpecialPosition::Qter, SpecialPosition::Qter) => Some(ArmTerminus::Qter),
+        (SpecialPosition::Pter, SpecialPosition::Qter) => Some(ArmTerminus::Whole),
+        _ => None,
+    }
+}
 
 /// Derive the parent component of a [`TranscriptCacheKey`] from an accession —
 /// its `genomic_context` (NG/NC parent) rendered to a string, or `None`. Kept
@@ -82,7 +125,17 @@ fn parent_key_for_accession(accession: &Accession) -> Option<String> {
 pub(crate) struct SharedTranscriptCacheProvider<P: ReferenceProvider> {
     inner: Arc<P>,
     cache: SharedTranscriptCache,
-    pinned: Option<(String, Arc<Transcript>)>,
+    pinned: Option<(String, PinnedSource)>,
+}
+
+/// What a pinned view serves for its one transcript id.
+#[derive(Clone)]
+enum PinnedSource {
+    /// The record the coordinates were derived from.
+    Record(Arc<Transcript>),
+    /// The selected build has no usable record: every read of the id refuses
+    /// with this reason rather than falling back to another build's record.
+    Missing(String),
 }
 
 impl<P: ReferenceProvider> SharedTranscriptCacheProvider<P> {
@@ -109,16 +162,45 @@ impl<P: ReferenceProvider> SharedTranscriptCacheProvider<P> {
         Self {
             inner: Arc::clone(&self.inner),
             cache: Arc::clone(&self.cache),
-            pinned: Some((transcript_id.to_string(), transcript)),
+            pinned: Some((transcript_id.to_string(), PinnedSource::Record(transcript))),
         }
     }
 
-    /// The pinned transcript, when `transcript_id` is the pinned id.
-    fn pinned_for(&self, transcript_id: &str) -> Option<Arc<Transcript>> {
+    /// A view of this provider whose every read of `transcript_id` refuses with
+    /// `reason`, and everything else as before.
+    ///
+    /// For normalizing an input whose selected build has no usable record of
+    /// `transcript_id`: the wrapped provider would key the read by bare
+    /// accession and answer from the primary build, so the input would be
+    /// shifted along another build's bases.
+    fn pinned_missing(&self, transcript_id: &str, reason: String) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            cache: Arc::clone(&self.cache),
+            pinned: Some((transcript_id.to_string(), PinnedSource::Missing(reason))),
+        }
+    }
+
+    /// The pinned transcript, or the pinned refusal, when `transcript_id` is the
+    /// pinned id.
+    fn pinned_for(&self, transcript_id: &str) -> Option<Result<Arc<Transcript>, FerroError>> {
         self.pinned
             .as_ref()
             .filter(|(id, _)| id == transcript_id)
-            .map(|(_, tx)| Arc::clone(tx))
+            .map(|(_, source)| match source {
+                PinnedSource::Record(tx) => Ok(Arc::clone(tx)),
+                PinnedSource::Missing(reason) => {
+                    Err(FerroError::ReferenceNotFound { id: reason.clone() })
+                }
+            })
+    }
+
+    /// Whether `transcript_id` is pinned to a missing selected-build record.
+    fn pinned_missing_for(&self, transcript_id: &str) -> bool {
+        matches!(
+            &self.pinned,
+            Some((id, PinnedSource::Missing(_))) if id == transcript_id
+        )
     }
 
     /// The pinned record's bases, when `id` is the pinned id — the sequence
@@ -131,6 +213,7 @@ impl<P: ReferenceProvider> SharedTranscriptCacheProvider<P> {
     /// which would pair the pinned coordinates with foreign bases.
     fn pinned_bases(&self, id: &str) -> Option<Result<Arc<Transcript>, FerroError>> {
         self.pinned_for(id).map(|tx| {
+            let tx = tx?;
             if tx.sequence.is_some() {
                 Ok(tx)
             } else {
@@ -149,25 +232,14 @@ impl<P: ReferenceProvider> SharedTranscriptCacheProvider<P> {
         key: TranscriptCacheKey,
         fetch: impl FnOnce() -> Result<Arc<Transcript>, FerroError>,
     ) -> Result<Arc<Transcript>, FerroError> {
-        if let Some(tx) = self
-            .cache
-            .read()
-            .expect("transcript cache poisoned")
-            .get(&key)
-        {
-            return Ok(Arc::clone(tx));
-        }
-        let tx = fetch()?;
-        let mut guard = self.cache.write().expect("transcript cache poisoned");
-        let entry = guard.entry(key).or_insert_with(|| tx);
-        Ok(Arc::clone(entry))
+        transcript_cache_get_or_fetch(&self.cache, key, fetch)
     }
 }
 
 impl<P: ReferenceProvider> ReferenceProvider for SharedTranscriptCacheProvider<P> {
     fn get_transcript(&self, id: &str) -> Result<Arc<Transcript>, FerroError> {
         if let Some(tx) = self.pinned_for(id) {
-            return Ok(tx);
+            return tx;
         }
         self.get_or_fetch((id.to_string(), None), || self.inner.get_transcript(id))
     }
@@ -180,7 +252,7 @@ impl<P: ReferenceProvider> ReferenceProvider for SharedTranscriptCacheProvider<P
             .accession()
             .and_then(|acc| self.pinned_for(&acc.transcript_accession()))
         {
-            return Ok(tx);
+            return tx;
         }
         // Only cache when the variant names a transcript accession; otherwise
         // there is no stable key to share, so fall through to the inner probe.
@@ -198,7 +270,7 @@ impl<P: ReferenceProvider> ReferenceProvider for SharedTranscriptCacheProvider<P
         accession: &Accession,
     ) -> Result<Arc<Transcript>, FerroError> {
         if let Some(tx) = self.pinned_for(&accession.transcript_accession()) {
-            return Ok(tx);
+            return tx;
         }
         self.get_or_fetch(
             (
@@ -250,11 +322,11 @@ impl<P: ReferenceProvider> ReferenceProvider for SharedTranscriptCacheProvider<P
     }
 
     fn has_transcript(&self, id: &str) -> bool {
-        self.inner.has_transcript(id)
+        !self.pinned_missing_for(id) && self.inner.has_transcript(id)
     }
 
     fn has_transcript_version_exact(&self, id: &str) -> bool {
-        self.inner.has_transcript_version_exact(id)
+        !self.pinned_missing_for(id) && self.inner.has_transcript_version_exact(id)
     }
 
     fn get_genomic_sequence(
@@ -1196,6 +1268,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             .expect("transcript cache poisoned")
             .get(&key)
         {
+            Self::validate_par_y_transcript_identity(&tx.id)?;
             return Ok(Arc::clone(tx));
         }
         let tx = self.provider.get_transcript(transcript_id)?;
@@ -1205,6 +1278,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             .expect("transcript cache poisoned");
         // `tx` is already an `Arc<Transcript>` from the provider; insert directly.
         let entry = guard.entry(key).or_insert_with(|| tx);
+        Self::validate_par_y_transcript_identity(&entry.id)?;
         Ok(Arc::clone(entry))
     }
 
@@ -1246,24 +1320,19 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
     ///
     /// Resolution order, mirroring the genome-pivot path's build selection:
     /// 1. If `input`'s accession already carries a `genomic_context` (an
-    ///    NG/NC-parented c./n./r. input), reuse it — that context already
-    ///    drives the correct build probe, so the cache identity is unchanged
-    ///    (a no-op for the existing NG-parented corpus cases).
+    ///    NG/NC-parented c./n./r. input), reuse that parent. The carrier scopes
+    ///    build-agnostic parents to their selected chromosome before fetching.
     /// 2. Else, if `input`'s own accession is a build-bearing genomic
     ///    accession (a `g.` on `NC_*.10`/`.11`), use the accession itself as
     ///    the context — the new build-scoping for bare `g.` inputs.
-    /// 3. Else (truly build-agnostic — bare `NM_`/`NG_`/`LRG_`), `None`: the
-    ///    primary-build fetch is the only defined answer and no divergence is
-    ///    possible, so behavior is unchanged.
+    /// 3. Else `None`. The carrier can still place a genomic NG/LRG input when
+    ///    its placement supplies a build; parentless transcripts stay primary.
     ///
-    /// The [`Self::assembly_override`] (`--assembly`) is not consulted here, so
-    /// an `NG_`/`LRG_` parent is returned as is and a provider resolves it on its
-    /// own default build. A record from another build than the override selected
-    /// is not interchangeable with the right one — the provider stamps it with
-    /// the build it was resolved on, and synthesizes per-build bases when the
-    /// transcript FASTA lacks the accession — so [`Self::predict_rna_transcript`]
-    /// scopes this context to the override's placement itself
-    /// ([`Self::scope_context_to_build`]) and checks the record it gets back.
+    /// This identifies the input context without selecting a build.
+    /// [`Self::transcript_axis_build`] selects the explicit or placement-derived
+    /// build, and [`Self::transcript_cache_carrier`] scopes an NG/LRG context to
+    /// that placement's chromosome. Sequence consumers then check the returned
+    /// record against the selected build rather than the provider's default.
     fn rna_build_context(&self, input: &HgvsVariant) -> Option<Accession> {
         let accession = input.accession()?;
         if let Some(parent) = accession.genomic_context.as_deref() {
@@ -1279,25 +1348,17 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         None
     }
 
-    /// The genome build an axis read off `input`'s transcript *bases* must be
-    /// derived on: the build `input` encodes, else the [`Self::assembly_override`]
-    /// when `input` is placed on a genomic reference (a `g.` input, or a
-    /// `c.`/`n.`/`r.` input with an `NG_`/`NC_`/`LRG_` parent), else none.
-    ///
-    /// The override is consulted only for a placed input because all it ever
-    /// selects is a placement (#715). A bare `NM_` input is projected without one,
-    /// from the primary build, so no build is in play for a record to contradict.
+    /// The build whose transcript bases an axis consumes: an explicit input
+    /// build, else the assembly override or default placement for a placed input.
+    /// Bare transcripts retain primary-build lookup, ignoring the override.
     fn transcript_axis_build(&self, input: &HgvsVariant) -> Option<&'static str> {
         self.infer_input_build(input).or_else(|| {
-            let placed = input
-                .accession()
-                .is_some_and(|acc| acc.genomic_context.is_some())
-                || input.coordinate_axis() == Some(crate::hgvs::variant::CoordinateAxis::Genomic);
-            if placed {
-                self.assembly_override
-            } else {
-                None
-            }
+            let accession = input.accession()?;
+            let parent = accession.genomic_context.as_deref().or_else(|| {
+                (input.coordinate_axis() == Some(crate::hgvs::variant::CoordinateAxis::Genomic))
+                    .then_some(accession)
+            })?;
+            self.build_hint_for_genomic_parent(input, parent)
         })
     }
 
@@ -1323,10 +1384,10 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         }
     }
 
-    /// Fetch the transcript for a `predict_rna` call, build-scoped by `input`
-    /// (#843). Builds a minimal `cache_variant` that stamps the build-bearing
-    /// genomic accession from [`Self::rna_build_context`] as `genomic_context`
-    /// on `transcript_id`, then resolves through the parent-aware
+    /// Build a transcript/translation cache carrier for the selected `build`.
+    /// It stamps the build-bearing genomic accession from
+    /// [`Self::rna_build_context`] as `genomic_context` on `transcript_id`
+    /// for resolution through the parent-aware
     /// [`Self::cached_get_transcript_for_variant`] so the transcript/ref caches
     /// partition by build — exactly the mechanism the single genome-pivot path
     /// uses (`cache_variant` at the `predict_rna` site). When no build-bearing
@@ -1346,12 +1407,12 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
     /// rather than predicting against the wrong bases. A build-agnostic
     /// transcript (`GenomeBuild::Unknown`, e.g. FASTA-served bases that are
     /// build-independent) is accepted — there is no divergence to get wrong.
-    fn predict_rna_transcript(
+    fn transcript_cache_carrier(
         &self,
         input: &HgvsVariant,
         transcript_id: &str,
-    ) -> Result<Arc<Transcript>, FerroError> {
-        let build = self.transcript_axis_build(input);
+        build: Option<&'static str>,
+    ) -> HgvsVariant {
         let mut accession = parse_accession(transcript_id);
         // A `g.` input whose own accession names no build (`NG_:g.`, or a contig
         // the accession does not place) gets no context above; it is placed on
@@ -1370,7 +1431,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         // A minimal Cds carrier: `cached_get_transcript_for_variant` only reads
         // `accession()` (for the parent key and the build-aware provider probe),
         // so the location/edit are immaterial.
-        let cache_variant = HgvsVariant::Cds(CdsVariant {
+        HgvsVariant::Cds(CdsVariant {
             accession,
             gene_symbol: None,
             loc_edit: LocEdit::new(
@@ -1380,7 +1441,16 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
                     alternative: crate::hgvs::edit::Base::G,
                 },
             ),
-        });
+        })
+    }
+
+    fn predict_rna_transcript(
+        &self,
+        input: &HgvsVariant,
+        transcript_id: &str,
+    ) -> Result<Arc<Transcript>, FerroError> {
+        let build = self.transcript_axis_build(input);
+        let cache_variant = self.transcript_cache_carrier(input, transcript_id, build);
         let tx = self.cached_get_transcript_for_variant(&cache_variant, transcript_id)?;
         Self::require_transcript_on_build(build, &tx, transcript_id, "predict r.")?;
         Ok(tx)
@@ -1493,6 +1563,23 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         self.infer_input_build(variant).or(self.assembly_override)
     }
 
+    /// Select the build consumed by a genomic pivot and its metadata lookups.
+    /// Explicit input/assembly signals win; a build-agnostic parent inherits its
+    /// default placement's build. Bare transcript lookups do not use this fallback.
+    fn build_hint_for_genomic_parent(
+        &self,
+        variant: &HgvsVariant,
+        parent: &Accession,
+    ) -> Option<&'static str> {
+        self.build_hint_for_variant(variant)
+            .or_else(|| {
+                self.provider
+                    .genomic_placement(parent)
+                    .and_then(|p| self.provider.infer_genome_build(&p.nc))
+            })
+            .or_else(|| self.provider.infer_genome_build(parent))
+    }
+
     /// Emit a warning when an explicit `--assembly` override contradicts the
     /// build the input accession already encodes (#715). The input wins; this
     /// only flags the ignored override. Called once per public projection entry.
@@ -1521,13 +1608,27 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         transcript_id: &str,
         build_hint: Option<&'static str>,
     ) -> Result<&CdotTranscript, FerroError> {
+        self.cdot_tx_with_build_hint_and_key(transcript_id, build_hint)
+            .map(|(_, tx)| tx)
+    }
+
+    /// Resolve the same build-specific record while retaining its raw identity key.
+    fn cdot_tx_with_build_hint_and_key(
+        &self,
+        transcript_id: &str,
+        build_hint: Option<&'static str>,
+    ) -> Result<(&str, &CdotTranscript), FerroError> {
         match build_hint {
             Some(b) => self
                 .projector
                 .mapper()
                 .cdot()
-                .get_transcript_on_build(transcript_id, b),
-            None => self.projector.mapper().cdot().get_transcript(transcript_id),
+                .get_transcript_on_build_with_key(transcript_id, b),
+            None => self
+                .projector
+                .mapper()
+                .cdot()
+                .get_transcript_with_key(transcript_id),
         }
         .ok_or_else(|| FerroError::ReferenceNotFound {
             id: transcript_id.to_string(),
@@ -1722,30 +1823,29 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         variant: &HgvsVariant,
         transcript_id: &str,
     ) -> Result<Arc<Transcript>, FerroError> {
-        let parent_key = Self::parent_key_for(variant);
-        let key = (transcript_id.to_string(), parent_key);
-        if let Some(tx) = self
-            .transcript_cache
-            .read()
-            .expect("transcript cache poisoned")
-            .get(&key)
-        {
-            return Ok(Arc::clone(tx));
-        }
-        let tx = match self.provider.get_transcript_for_variant(variant) {
-            Ok(tx) => tx,
-            Err(FerroError::ReferenceNotFound { .. }) => {
-                self.provider.get_transcript(transcript_id)?
+        let tx =
+            self.cached_get_transcript_for_variant_unchecked_identity(variant, transcript_id)?;
+        Self::validate_par_y_transcript_identity(&tx.id)?;
+        Ok(tx)
+    }
+
+    /// Fetch without identity validation so an optional consumer can reject a
+    /// wrong-build record before deciding whether its identity is consumed.
+    fn cached_get_transcript_for_variant_unchecked_identity(
+        &self,
+        variant: &HgvsVariant,
+        transcript_id: &str,
+    ) -> Result<Arc<Transcript>, FerroError> {
+        let key = (transcript_id.to_string(), Self::parent_key_for(variant));
+        transcript_cache_get_or_fetch(&self.transcript_cache, key, || {
+            match self.provider.get_transcript_for_variant(variant) {
+                Ok(tx) => Ok(tx),
+                Err(FerroError::ReferenceNotFound { .. }) => {
+                    self.provider.get_transcript(transcript_id)
+                }
+                Err(error) => Err(error),
             }
-            Err(e) => return Err(e),
-        };
-        let mut guard = self
-            .transcript_cache
-            .write()
-            .expect("transcript cache poisoned");
-        // `tx` is already an `Arc<Transcript>` from the provider; insert directly.
-        let entry = guard.entry(key).or_insert_with(|| tx);
-        Ok(Arc::clone(entry))
+        })
     }
 
     /// Build (or retrieve) the cached `RefProteinBundle` for a transcript.
@@ -1894,9 +1994,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         // on every call. Use `normalize_core_checked` (not `normalize`) to keep
         // the warnings it emits so they can ride out on the projection (#1018 C2)
         // while still honoring the same strict-mode rejections `normalize` applies.
-        let (normalized, warnings) = self
-            .normalizer
-            .normalize_core_checked(variant, RepartitionMode::Full)?;
+        let (normalized, warnings) = self.normalize_input(variant)?;
         // 2. Reconcile the requested target against any selector resolution that
         // normalization performed (#783). A legacy LOVD gene-model selector
         // `NG_(GENE_v001):c.` keeps the genomic ref as its accession, so a
@@ -1983,8 +2081,10 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
     /// sole coverage. See [`select_enumerated_transcript_ids`] for the policy.
     ///
     /// Returns an empty `Vec` when the variant overlaps no known transcripts.
-    /// Individual transcript errors are logged at trace level and silently
-    /// skipped so that a single bad transcript does not abort the whole call.
+    /// Individual transcript errors are logged at trace level and skipped, except
+    /// when every retained candidate refuses an unsafe raw PAR-Y identity: that
+    /// case returns the first identity-specific `UnsupportedProjection`. Mixed
+    /// failures of different kinds remain suppressed, even without a success.
     pub fn project_all(&self, hgvs_string: &str) -> Result<Vec<VariantProjection>, FerroError> {
         let variant = crate::parse_hgvs(hgvs_string)?;
         self.project_variant_all(&variant)
@@ -2052,9 +2152,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         //    caller's input, so it is attached uniformly even on the parent path
         //    (whose per-transcript re-projection re-normalizes a different, coding
         //    form) rather than being replaced by that re-normalize's warnings.
-        let (normalized, warnings) = self
-            .normalizer
-            .normalize_core_checked(&variant, RepartitionMode::Full)?;
+        let (normalized, warnings) = self.normalize_input(&variant)?;
         let results = self.project_normalized_all_inner(&normalized)?;
         // 2. The plain (non-parent) path returns the genome-frame results directly.
         let Some(parent) = parent else {
@@ -2669,6 +2767,56 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
     /// derivation* produced the variant, and a re-anchored genomic pivot and a
     /// reframed `n.` axis can both print as forms whose prefix does not say
     /// which projector step wrote them.
+    /// Normalize a caller's input against its selected build's transcript.
+    ///
+    /// A `c.`/`n.`/`r.` input that selects a build (an explicit `NC_` parent, or
+    /// a placed `NG_`/`LRG_` parent) is normalized on that build's record of its
+    /// transcript, taken up front, before any metadata, CDS, bounds or base read.
+    /// The shared normalizer would key the read by bare accession and shift the
+    /// edit along the primary build's bases, which can differ. When the selected
+    /// build has no usable record, every read of the transcript refuses rather
+    /// than falling back to another build. Other inputs use the shared normalizer.
+    fn normalize_input(
+        &self,
+        variant: &HgvsVariant,
+    ) -> Result<(HgvsVariant, Vec<crate::normalize::NormalizationWarning>), FerroError> {
+        let Some((transcript_id, build)) = self.input_source_build(variant) else {
+            return self
+                .normalizer
+                .normalize_core_checked(variant, RepartitionMode::Full);
+        };
+        let carrier = self.transcript_cache_carrier(variant, &transcript_id, Some(build));
+        let view = match self
+            .cached_get_transcript_for_variant(&carrier, &transcript_id)
+            .and_then(|tx| {
+                Self::require_transcript_on_build(Some(build), &tx, &transcript_id, "normalize")
+                    .map(|()| tx)
+            }) {
+            Ok(tx) => self.normalizer.provider().pinned_to(&transcript_id, tx),
+            Err(error) => self.normalizer.provider().pinned_missing(
+                &transcript_id,
+                format!("{transcript_id} on build {build} (normalization source: {error})"),
+            ),
+        };
+        Normalizer::with_config(view, self.normalizer.config().clone())
+            .normalize_core_checked(variant, RepartitionMode::Full)
+    }
+
+    /// The transcript and build a `c.`/`n.`/`r.` input's normalization reads,
+    /// when the input selects a build; `None` keeps primary-build lookup.
+    fn input_source_build(&self, variant: &HgvsVariant) -> Option<(String, &'static str)> {
+        if !matches!(
+            variant,
+            HgvsVariant::Cds(_) | HgvsVariant::Tx(_) | HgvsVariant::Rna(_)
+        ) {
+            return None;
+        }
+        let accession = variant.accession()?;
+        accession.genomic_context.as_ref()?;
+        let build = self.transcript_axis_build(variant)?;
+        Some((accession.transcript_accession(), build))
+    }
+
     fn normalize_or_fallback(&self, frame: &str, v: HgvsVariant) -> HgvsVariant {
         normalize_or_fallback_with(&self.normalizer, frame, v)
     }
@@ -2752,38 +2900,15 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         variant: &HgvsVariant,
     ) -> Option<Result<HgvsVariant, FerroError>> {
         use crate::hgvs::interval::GenomeInterval;
-        use crate::hgvs::location::{GenomePos, SpecialPosition};
+        use crate::hgvs::location::GenomePos;
         use crate::hgvs::variant::{GenomeVariant, LocEdit};
 
         let HgvsVariant::Cds(v) = variant else {
             return None;
         };
-        // Both endpoints must be telomere markers. A numeric or `?` endpoint, or
-        // a mixed marker/numeric range (e.g. `c.pter_-51`), needs the transcript
-        // mapping and is left to the normal path.
-        let start = resolve_uncertain_boundary(&v.loc_edit.location.start, "c.", "start").ok()?;
-        let end = resolve_uncertain_boundary(&v.loc_edit.location.end, "c.", "end").ok()?;
-        let (Some(start_marker), Some(end_marker)) = (start.special, end.special) else {
-            return None;
-        };
-
-        // Classify the whole-arm terminus BEFORE resolving the parent length, so
-        // an unsupported marker pair (`cen`, a reversed `qter_pter`, a mixed
-        // `pter_cen`, …) declines here and falls through to the normal rejection
-        // path — rather than surfacing an incidental parent-length-lookup error,
-        // which is only meaningful for a supported terminus. `pter` → 5'-most
-        // (g.1), `qter` → 3'-most (g.<length>), `pter_qter` → the whole reference.
-        enum ArmTerminus {
-            Pter,
-            Qter,
-            Whole,
-        }
-        let terminus = match (start_marker, end_marker) {
-            (SpecialPosition::Pter, SpecialPosition::Pter) => ArmTerminus::Pter,
-            (SpecialPosition::Qter, SpecialPosition::Qter) => ArmTerminus::Qter,
-            (SpecialPosition::Pter, SpecialPosition::Qter) => ArmTerminus::Whole,
-            _ => return None,
-        };
+        // Classify before resolving the parent length; unsupported marker pairs
+        // must retain their normal rejection rather than a length-lookup error.
+        let terminus = cds_arm_terminus(v)?;
 
         // Resolve the parent genomic reference: an explicit `genomic_context`
         // parent, or the structural `LRG_<n>` parent of a bare LRG transcript
@@ -3652,15 +3777,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         // version. Deriving the build from the variant first (rather than from the
         // chosen placement) lets the placement *selection* below honor it, instead
         // of being circularly fixed to GRCh38.
-        let build_hint = self
-            .build_hint_for_variant(variant)
-            .or_else(|| {
-                self.provider
-                    .genomic_placement(&parent)
-                    .and_then(|p| self.provider.infer_genome_build(&p.nc))
-            })
-            .or_else(|| self.provider.infer_genome_build(&parent));
-        let cdot_mapper = self.projector.mapper();
+        let build_hint = self.build_hint_for_genomic_parent(variant, &parent);
         // Silent version-substitution gate (#785), c.→g. direction. Extracted to
         // `enforce_exact_transcript_version` (#868); called here before the
         // `get_transcript` pivot, with the same guard predicate as its argument.
@@ -3669,15 +3786,9 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             accession.version.is_some() && is_transcript_accession(&transcript_id),
             build_hint,
         )?;
-        let cdot_tx = match build_hint {
-            Some(b) => cdot_mapper
-                .cdot()
-                .get_transcript_on_build(&transcript_id, b),
-            None => cdot_mapper.cdot().get_transcript(&transcript_id),
-        }
-        .ok_or_else(|| FerroError::ReferenceNotFound {
-            id: transcript_id.to_string(),
-        })?;
+        let (cdot_key, cdot_tx) =
+            self.cdot_tx_with_build_hint_and_key(&transcript_id, build_hint)?;
+        Self::validate_par_y_transcript_identity(cdot_key)?;
         let strand = cdot_tx.strand;
         if strand == RefStrand::Unknown {
             return Err(FerroError::UnsupportedProjection {
@@ -4035,7 +4146,8 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
     /// sole coverage. See [`select_enumerated_transcript_ids`] for the policy.
     ///
     /// Callers that pre-normalize once and then fan-out across transcripts
-    /// should use this method.
+    /// should use this method. See [`project_all`] for error-handling semantics,
+    /// including the error when every retained candidate refuses a raw PAR-Y identity.
     pub fn project_normalized_all(
         &self,
         variant: &HgvsVariant,
@@ -4092,24 +4204,40 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
 
         // 4. Project against each kept overlapping transcript (priority order preserved).
         let mut results = Vec::with_capacity(keep.len());
+        let mut only_identity_declines = !keep.is_empty();
+        let mut first_identity_decline = None;
         for tx_proj in &projection_result.projections {
             if !keep.contains(tx_proj.transcript_id.as_str()) {
                 continue;
             }
             match self.project_variant_inner(variant, &tx_proj.transcript_id) {
-                Ok(vp) => results.push(vp),
+                Ok(vp) => {
+                    only_identity_declines = false;
+                    results.push(vp);
+                }
                 Err(e) => {
-                    // Skip transcripts that fail — log at trace level only.
                     log::trace!(
                         "project_normalized_all: skipping {} for {}: {}",
                         tx_proj.transcript_id,
                         variant,
                         e
                     );
+                    if matches!(&e, FerroError::UnsupportedProjection { reason }
+                        if reason.starts_with(PAR_Y_IDENTITY_DECLINE_PREFIX))
+                    {
+                        first_identity_decline.get_or_insert(e);
+                    } else {
+                        only_identity_declines = false;
+                    }
                 }
             }
         }
 
+        // Do not confuse a fully refused identity set with an empty locus.
+        // Mixed successes and unrelated failure suppression retain their policy.
+        if let Some(decline) = first_identity_decline.filter(|_| only_identity_declines) {
+            return Err(decline);
+        }
         Ok(results)
     }
 
@@ -4124,6 +4252,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         variant: &HgvsVariant,
         transcript_id: &str,
     ) -> Result<VariantProjection, FerroError> {
+        Self::validate_par_y_transcript_identity(transcript_id)?;
         // An RNA-only effect is representable on its own axis and nowhere else,
         // so it is answered here rather than by the per-axis conversions (#1264).
         // Letting it fall through would surface the axis guards' `Err` as a
@@ -4131,12 +4260,14 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         if let Some(projection) = self.project_rna_only_effect(variant, transcript_id) {
             return Ok(projection);
         }
+        let protein_decline = self.projection_identity_preflight(variant, transcript_id)?;
+        let protein_allowed = protein_decline.is_none();
         // Dispatch on variant kind.
         let mut projection = match variant {
             HgvsVariant::Allele(allele) => {
-                self.project_allele_inner(allele, variant, transcript_id)?
+                self.project_allele_inner(allele, variant, transcript_id, protein_allowed)?
             }
-            _ => self.project_single_inner(variant, transcript_id)?,
+            _ => self.project_single_inner(variant, transcript_id, protein_allowed)?,
         };
         // Re-decide the codon-frame exception against the transcript this
         // projection names, rather than inheriting whatever the authoring axis
@@ -4154,6 +4285,186 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         {
             projection.genomic = None;
             projection.axis_decline_reasons.genomic = Some(reason);
+        }
+        if let Some(reason) = protein_decline {
+            projection.axis_decline_reasons.protein = Some(reason);
+        }
+        Self::finalize_par_y_identity(projection)
+    }
+
+    fn input_only_rna_effect(variant: &HgvsVariant, transcript_id: &str) -> bool {
+        matches!(variant, HgvsVariant::Rna(rna)
+            if matches!(rna.loc_edit.edit.inner(), Some(NaEdit::Splice { .. } | NaEdit::NoProduct))
+                && rna.accession.transcript_accession_smol().as_str() == transcript_id)
+    }
+
+    /// Classify leaf requirements for preflight across nonempty aggregates.
+    /// Optional cis metadata consumption is checked separately after fetching.
+    /// Empty, mixed-axis and unsupported shapes retain normal metadata policy.
+    fn projection_metadata_use(
+        variant: &HgvsVariant,
+        transcript_id: &str,
+    ) -> ProjectionMetadataUse {
+        match variant {
+            HgvsVariant::Allele(allele)
+                if !allele.variants.is_empty() && variant.coordinate_axis().is_some() =>
+            {
+                let mut use_kind = ProjectionMetadataUse::InputDerivedLeaves;
+                for member in &allele.variants {
+                    match Self::projection_metadata_use(member, transcript_id) {
+                        ProjectionMetadataUse::Normal => return ProjectionMetadataUse::Normal,
+                        ProjectionMetadataUse::PrimaryCdotOnly => {
+                            use_kind = ProjectionMetadataUse::PrimaryCdotOnly
+                        }
+                        ProjectionMetadataUse::InputDerivedLeaves => {}
+                    }
+                }
+                use_kind
+            }
+            _ if Self::input_only_rna_effect(variant, transcript_id) => {
+                ProjectionMetadataUse::InputDerivedLeaves
+            }
+            HgvsVariant::Cds(cds)
+                if cds_arm_terminus(cds).is_some()
+                    && cds.accession.transcript_accession_smol().as_str() == transcript_id
+                    && (cds.accession.genomic_context.is_some()
+                        || Self::lrg_genomic_parent(&cds.accession).is_some()) =>
+            {
+                ProjectionMetadataUse::PrimaryCdotOnly
+            }
+            _ => ProjectionMetadataUse::Normal,
+        }
+    }
+
+    /// Validate resolved reference keys before optional axes can discard fetch
+    /// errors. Unavailable records remain optional; a resolved unsafe key does not.
+    fn projection_identity_preflight(
+        &self,
+        variant: &HgvsVariant,
+        transcript_id: &str,
+    ) -> Result<Option<String>, FerroError> {
+        let metadata_use = Self::projection_metadata_use(variant, transcript_id);
+        if metadata_use == ProjectionMetadataUse::InputDerivedLeaves {
+            return Ok(None);
+        }
+        let bare_transcript = variant.coordinate_axis()
+            != Some(crate::hgvs::variant::CoordinateAxis::Genomic)
+            && variant
+                .accession()
+                .is_some_and(|a| a.genomic_context.is_none());
+        let terminus = metadata_use == ProjectionMetadataUse::PrimaryCdotOnly;
+        // The whole-arm handler reads primary cdot metadata even with a parent.
+        let build = if bare_transcript || terminus {
+            None
+        } else if let Some(parent) = variant
+            .accession()
+            .and_then(|accession| accession.genomic_context.as_deref())
+        {
+            self.build_hint_for_genomic_parent(variant, parent)
+        } else {
+            self.build_hint_for_variant(variant)
+        };
+        let cdot = self.projector.mapper().cdot();
+        if variant.coordinate_axis() == Some(crate::hgvs::variant::CoordinateAxis::Genomic) {
+            let span = match build {
+                Some(b) => cdot.transcript_genome_span_on_build(transcript_id, b),
+                None => cdot.transcript_genome_span(transcript_id),
+            };
+            if span.is_none() {
+                // The genome path must still report its existing exact-span
+                // ReferenceNotFound, not validate unused fallback metadata.
+                return Ok(None);
+            }
+        }
+        let metadata = match build {
+            Some(b) => cdot.get_transcript_on_build_with_key(transcript_id, b),
+            None => cdot.get_transcript_with_key(transcript_id),
+        };
+        if let Some((key, _)) = metadata {
+            Self::validate_par_y_transcript_identity(key)?;
+            if terminus {
+                // No provider record or protein is consumed by this shortcut.
+                return Ok(None);
+            }
+        }
+
+        let carrier = if terminus {
+            variant.clone()
+        } else {
+            self.transcript_cache_carrier(variant, transcript_id, build)
+        };
+        let key = (transcript_id.to_string(), Self::parent_key_for(&carrier));
+        let provider_tx = transcript_cache_get_or_fetch(&self.transcript_cache, key, || match self
+            .provider
+            .get_transcript_for_variant(&carrier)
+        {
+            Ok(tx) => Ok(tx),
+            Err(FerroError::ReferenceNotFound { .. }) => {
+                self.provider.get_transcript(transcript_id)
+            }
+            Err(error) => Err(error),
+        })
+        .ok();
+        if let Some(tx) = provider_tx.as_ref() {
+            // A wrong-build optional record cannot supply an axis. When cdot
+            // is absent, however, the provider itself supplies coding metadata.
+            if metadata.is_none()
+                || Self::require_transcript_on_build(build, tx, transcript_id, "reference identity")
+                    .is_ok()
+            {
+                Self::validate_par_y_transcript_identity(&tx.id)?;
+            }
+        }
+        if lrg_protein_accession(transcript_id).is_some() {
+            return Ok(None);
+        }
+        // A present cdot record is authoritative even when its protein is None.
+        let protein = match metadata {
+            Some((_, tx)) => tx.protein.as_deref(),
+            None => provider_tx.as_ref().and_then(|tx| tx.protein_id.as_deref()),
+        };
+        Ok(protein.and_then(par_y_identity_decline))
+    }
+
+    /// Refuse a metadata transcript key whose HGVS spelling names another key.
+    fn validate_par_y_transcript_identity(id: &str) -> Result<(), FerroError> {
+        match par_y_identity_decline(id) {
+            Some(reason) => Err(FerroError::UnsupportedProjection { reason }),
+            None => Ok(()),
+        }
+    }
+
+    /// Find unsafe metadata spelling in any member, not just an allele's first.
+    fn par_y_axis_identity_decline(variant: &HgvsVariant) -> Option<String> {
+        match variant {
+            HgvsVariant::Allele(allele) => allele
+                .variants
+                .iter()
+                .find_map(Self::par_y_axis_identity_decline),
+            _ => variant.accession().and_then(|accession| {
+                par_y_identity_decline(&accession.transcript_accession_smol())
+            }),
+        }
+    }
+
+    /// Validate assembled metadata-derived single/allele projections. Transcript
+    /// identity loss refuses the projection; unsafe protein metadata declines
+    /// only its axis. The guarded, input-derived RNA-only shortcut returns earlier.
+    fn finalize_par_y_identity(
+        mut projection: VariantProjection,
+    ) -> Result<VariantProjection, FerroError> {
+        for axis in [&projection.coding, &projection.noncoding, &projection.rna] {
+            if let Some(reason) = axis.as_ref().and_then(Self::par_y_axis_identity_decline) {
+                return Err(FerroError::UnsupportedProjection { reason });
+            }
+        }
+        if let Some(reason) = projection
+            .protein
+            .as_ref()
+            .and_then(Self::par_y_axis_identity_decline)
+        {
+            projection.protein = None;
+            projection.axis_decline_reasons.protein = Some(reason);
         }
         Ok(projection)
     }
@@ -4391,9 +4702,6 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             return None;
         };
         let edit = rna.loc_edit.edit.inner()?;
-        if !matches!(edit, NaEdit::Splice { .. } | NaEdit::NoProduct) {
-            return None;
-        }
         // Only claim the input when it is on the transcript being projected
         // against. This short-circuit runs *ahead* of the dispatch that checks
         // `transcript_id` for every other transcript-coordinate input, so
@@ -4405,7 +4713,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         // Declining to claim it (rather than erroring here) hands the input back
         // to the normal path, which raises the established `transcript_id
         // mismatch` error — one wording for one contract, in one place.
-        if rna.accession.transcript_accession() != transcript_id {
+        if !Self::input_only_rna_effect(variant, transcript_id) {
             return None;
         }
         let reason = format!(
@@ -4449,6 +4757,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         allele: &AlleleVariant,
         original: &HgvsVariant,
         transcript_id: &str,
+        protein_allowed: bool,
     ) -> Result<VariantProjection, FerroError> {
         // Empty allele: pass through with no coding/protein, but validate the
         // transcript ID — every other path through `project_variant_inner` errors
@@ -4638,6 +4947,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
                 cis_init_unknown,
                 &build_all_or_nothing,
                 &build_cis_frameshift_unknown,
+                protein_allowed,
             )?
         };
 
@@ -4711,6 +5021,13 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             axis_decline_reasons: AxisDeclineReasons {
                 noncoding: noncoding_decline,
                 genomic: genomic_decline,
+                protein: if protein.is_none() {
+                    inner_projections
+                        .iter()
+                        .find_map(|projection| projection.axis_decline_reasons.protein.clone())
+                } else {
+                    None
+                },
                 ..Default::default()
             },
             genomic,
@@ -4763,6 +5080,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         cis_init_unknown: Option<HgvsVariant>,
         build_all_or_nothing: &dyn Fn() -> Option<HgvsVariant>,
         build_cis_frameshift_unknown: &dyn Fn() -> Option<HgvsVariant>,
+        protein_allowed: bool,
     ) -> Result<(bool, Option<HgvsVariant>), FerroError> {
         // Fetch the transcript + reference translation used for classification
         // and the combined build. If unavailable, fall back to the per-member OR
@@ -4776,50 +5094,6 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         // `(id, None)` transcript-cache entry and read the primary build (#843).
         // Stamping the input's build context reuses the build-scoped key each
         // member's genome pivot already created.
-        let cache_variant = {
-            let mut accession = parse_accession(transcript_id);
-            if let Some(context) = self.rna_build_context(original) {
-                accession = accession.with_genomic_context(context);
-            }
-            HgvsVariant::Cds(CdsVariant {
-                accession,
-                gene_symbol: None,
-                loc_edit: LocEdit::new(
-                    CdsInterval::point(CdsPos::new(1)),
-                    NaEdit::Substitution {
-                        reference: crate::hgvs::edit::Base::A,
-                        alternative: crate::hgvs::edit::Base::G,
-                    },
-                ),
-            })
-        };
-        let fetched = self
-            .cached_get_transcript_for_variant(&cache_variant, transcript_id)
-            .and_then(|tx| {
-                self.cached_ref_translation(&cache_variant, transcript_id, &tx)
-                    .map(|bundle| (tx, bundle))
-            });
-        let (tx, bundle) = match fetched {
-            Ok(pair) => pair,
-            Err(_) => {
-                let fs = inner_projections.iter().any(|p| p.is_frameshift);
-                let protein = if let Some(init) = cis_init_unknown {
-                    Some(init)
-                } else if fs {
-                    build_cis_frameshift_unknown()
-                } else {
-                    build_all_or_nothing()
-                };
-                return Ok((fs, protein));
-            }
-        };
-
-        // The whole-protein unknown for this allele. When no member carries a
-        // protein there is no member accession to stamp on the `p.?`, so name
-        // the transcript's protein the way the single-variant path does (LRG
-        // protein, else the cdot/reference protein id, else the transcript
-        // id). The version gate mirrors that path too: a silently
-        // version-substituted transcript predicts no protein.
         let build_hint = self.transcript_axis_build(original).or_else(|| {
             // Only placed inputs may inherit the members' genome-pivot build.
             // Bare transcripts keep primary-build metadata, even with --assembly.
@@ -4837,7 +5111,47 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
                 None
             }
         });
-        let cdot_tx = self.cdot_tx_with_build_hint(transcript_id, build_hint).ok();
+        let cache_variant = self.transcript_cache_carrier(original, transcript_id, build_hint);
+        let fetched = self
+            .cached_get_transcript_for_variant(&cache_variant, transcript_id)
+            .and_then(|tx| {
+                Self::require_transcript_on_build(build_hint, &tx, transcript_id, "translate cis")?;
+                self.cached_ref_translation(&cache_variant, transcript_id, &tx)
+                    .map(|bundle| (tx, bundle))
+            });
+        let (tx, bundle) = match fetched {
+            Ok(pair) => pair,
+            Err(_) => {
+                let fs = inner_projections.iter().any(|p| p.is_frameshift);
+                if !protein_allowed {
+                    return Ok((fs, None));
+                }
+                let protein = if let Some(init) = cis_init_unknown {
+                    Some(init)
+                } else if fs {
+                    build_cis_frameshift_unknown()
+                } else {
+                    build_all_or_nothing()
+                };
+                return Ok((fs, protein));
+            }
+        };
+
+        // The whole-protein unknown for this allele. When no member carries a
+        // protein there is no member accession to stamp on the `p.?`, so name
+        // the transcript's protein the way the single-variant path does (LRG
+        // protein, else the cdot/reference protein id, else the transcript
+        // id). The version gate mirrors that path too: a silently
+        // version-substituted transcript predicts no protein.
+        let cdot_tx = match self.cdot_tx_with_build_hint_and_key(transcript_id, build_hint) {
+            Ok((key, metadata)) => {
+                // Input-derived leaves may defer preflight metadata checks, but
+                // a successful optional cis fetch makes this raw key authoritative.
+                Self::validate_par_y_transcript_identity(key)?;
+                Some(metadata)
+            }
+            Err(_) => None,
+        };
         let frameshift_unknown = || -> Option<HgvsVariant> {
             // Match the selected single-member view and cdot-first precedence.
             let is_coding = cdot_tx.map_or(tx.cds_start.is_some() && tx.cds_end.is_some(), |t| {
@@ -4856,14 +5170,12 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
                 {
                     accession
                 } else {
-                    // An NG parent can leave `tx` keyed on the provider's primary
-                    // build. Resolve the selected placement before borrowing its
-                    // protein id; unknown or wrong-build records cannot supply it.
+                    // Protein metadata requires a positively identified build;
+                    // Unknown-build bases are allowed above, but cannot name it.
                     let provider_tx = if let Some(build) = build_hint {
-                        let scoped = self.predict_rna_transcript(original, transcript_id).ok()?;
-                        (scoped.genome_build.to_string() == build).then_some(scoped)?
+                        (tx.genome_build.to_string() == build).then_some(&tx)?
                     } else {
-                        Arc::clone(&tx)
+                        &tx
                     };
                     provider_tx
                         .protein_id
@@ -4903,6 +5215,11 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             None => inner_projections.iter().any(|p| p.is_frameshift),
         };
 
+        // Identity refusal is not missing metadata: none of the combined
+        // builders may resurrect a protein under the transcript-ID fallback.
+        if !protein_allowed {
+            return Ok((base_flag, None));
+        }
         // Initiation-codon member wins the protein (#771); the flag stays base.
         if let Some(init) = cis_init_unknown {
             return Ok((base_flag, Some(init)));
@@ -5182,6 +5499,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
     ///
     /// `cds_start`/`cds_end` are 1-based CDS positions; `cache_variant` keys
     /// the per-(transcript, parent) sequence and ref-translation caches.
+    /// `build_hint` is the selected build; a known mismatch withholds only protein.
     #[allow(clippy::too_many_arguments)]
     fn predict_protein_consequence(
         &self,
@@ -5194,7 +5512,12 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         cds_start: &CdsPos,
         cds_end: &CdsPos,
         cache_variant: &HgvsVariant,
+        build_hint: Option<&'static str>,
+        protein_allowed: bool,
     ) -> Result<Option<HgvsVariant>, FerroError> {
+        if !protein_allowed {
+            return Ok(None);
+        }
         // An edit whose span reaches the translation initiation codon (CDS
         // 1–3) has an unpredictable protein consequence, reported as
         // `p.(Met1?)` on a canonical-`ATG`-initiation transcript, or as `p.?`
@@ -5290,8 +5613,18 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         // only act on a CDS we could read whose start is not `ATG`. Read just
         // the start codon (not the whole 1–10 kbp CDS) since that is all the
         // guard inspects.
-        let tx_for_cds_check =
-            self.cached_get_transcript_for_variant(cache_variant, transcript_id)?;
+        let tx_for_cds_check = self
+            .cached_get_transcript_for_variant_unchecked_identity(cache_variant, transcript_id)?;
+        if let Err(error) = Self::require_transcript_on_build(
+            build_hint,
+            &tx_for_cds_check,
+            transcript_id,
+            "predict p.",
+        ) {
+            log::trace!("predicted p. withheld: {error}");
+            return Ok(None);
+        }
+        Self::validate_par_y_transcript_identity(&tx_for_cds_check.id)?;
         // Read the start codon once; it drives two independent decisions below,
         // with deliberately *different* defaults when the CDS is unreadable
         // (missing sequence / degenerate coords): the strict ATG form-choice
@@ -5712,6 +6045,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         cds: &CdsVariant,
         normalized: &HgvsVariant,
         transcript_id: &str,
+        protein_allowed: bool,
     ) -> Result<VariantProjection, FerroError> {
         // Mirror the genome path's transcript_id-mismatch guard.
         let input_tx = cds.accession.transcript_accession();
@@ -5796,6 +6130,8 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             &cds_start,
             &cds_end,
             normalized,
+            None,
+            protein_allowed,
         )?;
 
         // c↔n axis: derive the n. (transcript-relative) form from the resolved
@@ -5919,6 +6255,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         &self,
         normalized: &HgvsVariant,
         transcript_id: &str,
+        protein_allowed: bool,
     ) -> Result<VariantProjection, FerroError> {
         use crate::reference::Strand as RefStrand;
 
@@ -6228,6 +6565,8 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             &cds_start,
             &cds_end,
             normalized,
+            None,
+            protein_allowed,
         )?;
 
         // Build the c. (coding) form from the resolved CDS positions and the
@@ -6500,6 +6839,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         &self,
         normalized: &HgvsVariant,
         transcript_id: &str,
+        protein_allowed: bool,
     ) -> Result<VariantProjection, FerroError> {
         // #887: resolve a whole-arm terminus (pter/qter) to the parent genome
         // frame via the same handler the raw project_to_genomic pivot uses
@@ -6564,7 +6904,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         // predicted straight from the CDS (#498).
         if let HgvsVariant::Cds(c) = normalized {
             if c.accession.genomic_context.is_none() {
-                return self.project_coding_direct(c, normalized, transcript_id);
+                return self.project_coding_direct(c, normalized, transcript_id, protein_allowed);
             }
         }
         // Direct n./r.→CDS→p. path: a bare non-coding (`n.`) or RNA (`r.`)
@@ -6574,10 +6914,10 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         // coding path uses (#506).
         match normalized {
             HgvsVariant::Tx(t) if t.accession.genomic_context.is_none() => {
-                return self.project_noncoding_direct(normalized, transcript_id);
+                return self.project_noncoding_direct(normalized, transcript_id, protein_allowed);
             }
             HgvsVariant::Rna(r) if r.accession.genomic_context.is_none() => {
-                return self.project_noncoding_direct(normalized, transcript_id);
+                return self.project_noncoding_direct(normalized, transcript_id, protein_allowed);
             }
             _ => {}
         }
@@ -6657,12 +6997,10 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         // solely from the projected NC_ accession loses that signal when the
         // pivot anchored onto a contig whose version the heuristic does not
         // recognize (it would fall back to cdot's primary view and reject or
-        // misproject the NC-frame pivot). Fall back to inferring from the
-        // projected accession only when the input is build-agnostic (issue
-        // #389: NC_*.10 → GRCh37, NC_*.11 → GRCh38).
-        let build_hint = self
-            .build_hint_for_variant(normalized)
-            .or_else(|| self.provider.infer_genome_build(&genome_variant.accession));
+        // misproject the NC-frame pivot). A build-agnostic NG/LRG-stamped pivot
+        // must retain the placement-derived build used to compute its coordinates,
+        // rather than falling back to the primary metadata view.
+        let build_hint = self.build_hint_for_genomic_parent(normalized, &genome_variant.accession);
         let cdot_tx = match build_hint {
             Some(b) => self
                 .projector
@@ -6879,14 +7217,10 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             }
         };
         let cache_variant = carrier(genome_variant.accession.clone());
-        // The `n.` and `r.` axes read the transcript's *bases*, so their fetch
-        // must resolve on the build this projection ran on (`build_hint`). The
-        // pivot carries the input's own parent accession, and for a
-        // build-agnostic `NG_`/`LRG_` parent a provider resolves that on its
-        // default build whatever `--assembly` chose, so key the fetch on the
-        // parent's chromosome for `build_hint` instead. Any other context is
-        // kept, so this carrier is `cache_variant` unless a build is known for a
-        // pivot on an `NG_`/`LRG_` parent, which only `--assembly` supplies.
+        // Every sequence-derived axis, including protein, must fetch on the
+        // build selected for this pivot. An NG/LRG parent does not itself encode
+        // that build, so scope it to the selected placement's chromosome for
+        // both transcript and translation cache keys.
         let axis_context =
             self.scope_context_to_build(genome_variant.accession.clone(), build_hint);
         let axis_carrier = if axis_context == genome_variant.accession {
@@ -6912,7 +7246,9 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             &c_edit,
             &cds_start,
             &cds_end,
-            &cache_variant,
+            &axis_carrier,
+            build_hint,
+            protein_allowed,
         )?;
 
         let frameshift = frameshift_flag_from_consequence(&protein, &coding, || {
@@ -7325,12 +7661,15 @@ fn resolve_uncertain_boundary<T: Copy>(
 
 /// Split a transcript accession into its version-stripped base and version:
 /// `"NM_000532.5" → ("NM_000532", Some(5))`, `"NM_000532" → ("NM_000532", None)`.
-fn split_accession_version(id: &str) -> (&str, Option<u32>) {
+fn split_accession_version(id: &str) -> (AccessionIdentity<'_>, Option<u32>) {
+    if let Some(parts) = ensembl_par_y_base_version(id) {
+        return parts;
+    }
     match id.rsplit_once('.') {
         Some((base, ver)) if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) => {
-            (base, ver.parse::<u32>().ok())
+            (AccessionIdentity::Legacy(base), ver.parse::<u32>().ok())
         }
-        _ => (id, None),
+        _ => (AccessionIdentity::Legacy(id), None),
     }
 }
 
@@ -7413,7 +7752,7 @@ pub(crate) fn select_enumerated_transcript_ids<'a>(
         .collect();
     let ids = ids.as_slice();
     // 1. Highest version seen per base accession.
-    let mut max_ver: HashMap<&str, u32> = HashMap::new();
+    let mut max_ver: HashMap<AccessionIdentity<'_>, u32> = HashMap::new();
     for id in ids {
         let (base, ver) = split_accession_version(id);
         if let Some(v) = ver {
@@ -7429,11 +7768,11 @@ pub(crate) fn select_enumerated_transcript_ids<'a>(
         .filter(|id| {
             let (base, ver) = split_accession_version(id);
             match ver {
-                Some(v) => max_ver.get(base) == Some(&v),
+                Some(v) => max_ver.get(&base) == Some(&v),
                 // A bare (unversioned) accession is superseded by any versioned
                 // form of the same base; keep it only when no versioned id for
                 // that base was seen.
-                None => !max_ver.contains_key(base),
+                None => !max_ver.contains_key(&base),
             }
         })
         .collect();
@@ -7451,6 +7790,38 @@ pub(crate) fn select_enumerated_transcript_ids<'a>(
 #[cfg(test)]
 mod enumeration_policy_tests {
     use super::{select_enumerated_transcript_ids, ReferenceSource};
+
+    #[test]
+    fn issue_2352_par_y_enumeration_keeps_highest_numeric_version_per_twin() {
+        let ids = [
+            "ENST00000000001.2_PAR_Y",
+            "ENST00000000001.1",
+            "ENST00000000001_PAR_Y",
+            "ENST00000000001.10_PAR_Y",
+            "ENST00000000001.100",
+            "ENST00000000001",
+            "NM_000088.3",
+        ];
+        assert_eq!(
+            select_enumerated_transcript_ids(&ids, ReferenceSource::Ensembl),
+            vec!["ENST00000000001.10_PAR_Y", "ENST00000000001.100"]
+        );
+    }
+
+    #[test]
+    fn issue_2352_par_y_phase3_enumeration_separates_recognized_and_opaque_identities() {
+        let ids = [
+            "ENST00000000001.2_PAR_Y",
+            "ENST00000000001_PAR_Y.99",
+            "ENST00000000001.1_PAR_Y",
+            "ENST00000000001_PAR_Y.100",
+            "ENST00000000001_PAR_Y",
+        ];
+        assert_eq!(
+            select_enumerated_transcript_ids(&ids, ReferenceSource::Ensembl),
+            vec!["ENST00000000001.2_PAR_Y", "ENST00000000001_PAR_Y.100"]
+        );
+    }
 
     #[test]
     fn collapses_superseded_versions() {
@@ -7555,6 +7926,1153 @@ mod tests {
     use crate::reference::transcript::{Exon, ManeStatus, Strand as TxStrand, Transcript};
     use crate::reference::Strand as ProvStrand;
     use std::sync::OnceLock;
+
+    mod issue_2352_review_regressions {
+        use super::*;
+        use crate::reference::provider::GenomicPlacement;
+        use crate::reference::transcript::GenomeBuild;
+
+        const BARE: &str = "ENST00000000001_PAR_Y";
+        const TX: &str = "ENST00000000001.2_PAR_Y";
+        const RAW_TX: &str = "ENST00000000001.02_PAR_Y";
+        const PROTEIN: &str = "ENSP00000000001.2_PAR_Y";
+        const RAW_PROTEIN: &str = "ENSP00000000001.02_PAR_Y";
+        const PARENT: &str = "NG_000999.1";
+
+        fn transcript(protein: Option<&str>) -> Transcript {
+            let mut tx = Transcript::new(
+                TX.to_string(),
+                None,
+                TxStrand::Plus,
+                Some("ATGCGCTAA".to_string()),
+                Some(1),
+                Some(9),
+                vec![Exon::with_genomic(1, 1, 9, 1000, 1008)],
+                Some("NC_000001.10".to_string()),
+                Some(1000),
+                Some(1008),
+                GenomeBuild::GRCh37,
+                ManeStatus::None,
+                None,
+                None,
+            );
+            tx.protein_id = protein.map(str::to_string);
+            tx
+        }
+
+        fn ng_projector(unsafe_primary: bool) -> VariantProjector<MockProvider> {
+            let mut records = serde_json::Map::new();
+            for (build, contig, start, id) in [
+                (
+                    "GRCh38",
+                    "NC_000001.11",
+                    1999,
+                    if unsafe_primary { RAW_TX } else { TX },
+                ),
+                (
+                    "GRCh37",
+                    "NC_000001.10",
+                    999,
+                    if unsafe_primary { TX } else { RAW_TX },
+                ),
+            ] {
+                records.insert(
+                    id.to_string(),
+                    serde_json::json!({
+                        "start_codon": 0, "stop_codon": 9, "protein": PROTEIN,
+                        "genome_builds": {
+                            (build): {
+                                "contig": contig, "strand": "+",
+                                "exons": [[start, start + 9, 1, 1, 9, "M9"]]
+                            }
+                        }
+                    }),
+                );
+            }
+            let json = serde_json::json!({"transcripts": records}).to_string();
+            let cdot = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+            for (build, expected) in [
+                ("GRCh38", if unsafe_primary { RAW_TX } else { TX }),
+                ("GRCh37", if unsafe_primary { TX } else { RAW_TX }),
+            ] {
+                let (key, _) = cdot.get_transcript_on_build_with_key(BARE, build).unwrap();
+                assert_eq!(key, expected, "fixture must distinguish {build}'s raw key");
+            }
+            let mut provider = MockProvider::new();
+            provider.add_transcript(transcript(Some(PROTEIN)));
+            provider.add_genomic_placement(
+                PARENT,
+                GenomicPlacement {
+                    nc: parse_accession("NC_000001.10"),
+                    parent_start: 1,
+                    nc_start: 1000,
+                    nc_end: 1008,
+                    strand: TxStrand::Plus,
+                    gaps: Vec::new(),
+                },
+            );
+            provider.add_genomic_sequence(PARENT, "ATGCGCTAA");
+            provider.add_genomic_sequence("NC_000001.10", format!("{}ATGCGCTAA", "N".repeat(999)));
+            VariantProjector::new(Projector::new(cdot), provider)
+        }
+
+        fn assert_transcript_decline(error: FerroError) {
+            let FerroError::UnsupportedProjection { reason } = error else {
+                panic!("expected transcript identity refusal, got {error:?}");
+            };
+            assert!(
+                reason.starts_with(PAR_Y_IDENTITY_DECLINE_PREFIX),
+                "{reason}"
+            );
+            assert!(reason.contains(RAW_TX), "{reason}");
+            assert!(reason.contains(TX), "{reason}");
+        }
+
+        #[rstest::rstest]
+        fn ng_preflight_validates_the_placement_selected_build(
+            #[values(false, true)] unsafe_primary: bool,
+        ) {
+            let vp = ng_projector(unsafe_primary);
+            let input = crate::parse_hgvs(&format!("{PARENT}({BARE}):c.4C>A")).unwrap();
+            // Only GRCh37 is placed. No assembly override or accession build can
+            // explain the alternate-build choice: it must come from the placement.
+            assert_eq!(vp.assembly_override, None);
+            assert_eq!(vp.infer_input_build(&input), None);
+            let preflight = vp.projection_identity_preflight(&input, BARE);
+            if unsafe_primary {
+                assert_eq!(preflight.unwrap(), None);
+            } else {
+                assert_transcript_decline(preflight.unwrap_err());
+            }
+        }
+
+        #[rstest::rstest]
+        fn review_round2_genomic_only_validates_selected_raw_cdot_identity(
+            #[values(false, true)] unsafe_primary: bool,
+            #[values(false, true)] normalize: bool,
+            #[values("c.4C>A", "n.4C>A", "r.4c>a")] edit: &str,
+            #[values(PARENT, "NC_000001.10")] parent: &str,
+        ) {
+            let vp = ng_projector(unsafe_primary);
+            let input = crate::parse_hgvs(&format!("{parent}({BARE}):{edit}")).unwrap();
+            let result = if normalize {
+                vp.project_to_genomic_normalized(&input)
+            } else {
+                vp.project_to_genomic(&input)
+            };
+            if unsafe_primary {
+                let position = if parent == PARENT { 4 } else { 1003 };
+                assert_eq!(
+                    result.unwrap().to_string(),
+                    format!("{parent}:g.{position}C>A")
+                );
+            } else {
+                assert_transcript_decline(result.unwrap_err());
+            }
+        }
+
+        #[rstest::rstest]
+        fn ng_public_projection_uses_the_placement_selected_build(
+            #[values(false, true)] unsafe_primary: bool,
+        ) {
+            let vp = ng_projector(unsafe_primary);
+            let input = crate::parse_hgvs(&format!("{PARENT}({BARE}):c.4C>A")).unwrap();
+            if unsafe_primary {
+                let result = vp.project_normalized(&input, BARE).unwrap();
+                assert_eq!(result.transcript_id, BARE);
+                for (axis, expected) in [
+                    (&result.genomic, format!("{PARENT}:g.4C>A")),
+                    (&result.coding, format!("{PARENT}({BARE}):c.4C>A")),
+                    (&result.noncoding, format!("{PARENT}({BARE}):n.4C>A")),
+                    (&result.rna, format!("{PARENT}({BARE}):r.(4c>a)")),
+                    (&result.protein, format!("{PROTEIN}:p.(Arg2Ser)")),
+                ] {
+                    assert_eq!(axis.as_ref().map(ToString::to_string), Some(expected));
+                }
+                assert!(!result.is_frameshift);
+                assert!(!result.is_intronic);
+                assert!(!result.is_utr);
+                assert!(!result.affects_init);
+            } else {
+                assert_transcript_decline(vp.project_normalized(&input, BARE).unwrap_err());
+            }
+        }
+
+        #[rstest::rstest]
+        fn ng_preflight_keeps_bare_and_explicit_assembly_build_contracts(
+            #[values(false, true)] unsafe_primary: bool,
+            #[values(false, true)] bare: bool,
+        ) {
+            let assembly = if bare { "GRCh37" } else { "GRCh38" };
+            let vp = ng_projector(unsafe_primary).with_assembly(Some(assembly));
+            let text = if bare {
+                format!("{BARE}:c.4C>A")
+            } else {
+                format!("{PARENT}({BARE}):c.4C>A")
+            };
+            let input = crate::parse_hgvs(&text).unwrap();
+            let result = vp.projection_identity_preflight(&input, BARE);
+            if unsafe_primary {
+                assert_transcript_decline(result.unwrap_err());
+            } else {
+                assert_eq!(result.unwrap(), None);
+            }
+        }
+
+        mod source_build {
+            use super::*;
+
+            const SEQ37: &str = "ATGCGCAAAGGGTAA";
+            const SEQ38: &str = "ATGCCTAAAGGGTAA";
+            const NC37: &str = "NC_000001.10";
+            const NC38: &str = "NC_000001.11";
+            const P37: &str = "ENSP00000000001.37_PAR_Y";
+            const P38: &str = "ENSP00000000001.38_PAR_Y";
+            // Net-zero indels produce Ala-Asn on 37 but Leu-Asn on 38. Keeping
+            // them in different codons avoids the one-codon re-normalization arm.
+            const CIS: &str = "[4del;9_10insC]";
+
+            #[derive(Clone, Copy)]
+            struct SourceFixture<'a> {
+                sequence37: &'a str,
+                sequence38: &'a str,
+                provider37_key: &'a str,
+                provider38_key: &'a str,
+                provider37_build: Option<GenomeBuild>,
+                protein37: Option<&'a str>,
+                protein38: Option<&'a str>,
+            }
+
+            impl Default for SourceFixture<'_> {
+                fn default() -> Self {
+                    Self {
+                        sequence37: SEQ37,
+                        sequence38: SEQ38,
+                        provider37_key: TX,
+                        provider38_key: TX,
+                        provider37_build: Some(GenomeBuild::GRCh37),
+                        protein37: Some(P37),
+                        protein38: Some(P38),
+                    }
+                }
+            }
+
+            fn provider_record(
+                id: &str,
+                sequence: &str,
+                build: GenomeBuild,
+                contig: &str,
+                start: u64,
+                protein: &str,
+            ) -> Transcript {
+                let len = sequence.len() as u64;
+                let mut tx = Transcript::new(
+                    id.to_string(),
+                    None,
+                    TxStrand::Plus,
+                    Some(sequence.to_string()),
+                    Some(1),
+                    Some(len),
+                    vec![Exon::with_genomic(1, 1, len, start, start + len - 1)],
+                    Some(contig.to_string()),
+                    Some(start),
+                    Some(start + len - 1),
+                    build,
+                    ManeStatus::None,
+                    None,
+                    None,
+                );
+                tx.protein_id = Some(protein.to_string());
+                tx
+            }
+
+            fn projector(fixture: SourceFixture<'_>) -> VariantProjector<MockProvider> {
+                assert_eq!(fixture.sequence37.len(), fixture.sequence38.len());
+                assert_ne!(fixture.sequence37, fixture.sequence38);
+                let len = fixture.sequence37.len() as u64;
+                let json = |build: &str, contig: &str, start: u64, protein: Option<&str>| {
+                    serde_json::json!({"transcripts": {(TX): {
+                        "start_codon": 0, "stop_codon": len, "protein": protein,
+                        "genome_builds": {(build): {
+                            "contig": contig, "strand": "+",
+                            "exons": [[start - 1, start - 1 + len, 1, 1, len, format!("M{len}")]]
+                        }}
+                    }}})
+                    .to_string()
+                };
+                let primary = json("GRCh38", NC38, 2000, fixture.protein38);
+                let alternate = json("GRCh37", NC37, 1000, fixture.protein37);
+                let mut cdot =
+                    CdotMapper::from_reader_with_build(primary.as_bytes(), "GRCh38").unwrap();
+                assert_eq!(
+                    cdot.load_secondary_build_from_reader(alternate.as_bytes(), "GRCh37")
+                        .unwrap(),
+                    1
+                );
+                for (build, protein, start) in [
+                    ("GRCh37", fixture.protein37, 1000),
+                    ("GRCh38", fixture.protein38, 2000),
+                ] {
+                    let (key, metadata) = cdot.get_transcript_on_build_with_key(TX, build).unwrap();
+                    assert_eq!(key, TX);
+                    assert_eq!(metadata.protein.as_deref(), protein);
+                    assert_eq!(metadata.exons, vec![[start, start + len, 0, len]]);
+                }
+                let primary = provider_record(
+                    fixture.provider38_key,
+                    fixture.sequence38,
+                    GenomeBuild::GRCh38,
+                    NC38,
+                    2000,
+                    P38,
+                );
+                let mut provider = MockProvider::new();
+                provider.add_transcript(primary.clone());
+                provider.add_transcript_on_build("GRCh38", primary);
+                if let Some(build) = fixture.provider37_build {
+                    provider.add_transcript_on_build(
+                        "GRCh37",
+                        provider_record(
+                            fixture.provider37_key,
+                            fixture.sequence37,
+                            build,
+                            NC37,
+                            1000,
+                            P37,
+                        ),
+                    );
+                }
+                let global = provider.get_transcript(BARE).unwrap();
+                assert_eq!(global.id, fixture.provider38_key);
+                assert_eq!(global.sequence.as_deref(), Some(fixture.sequence38));
+                assert_eq!(global.genome_build, GenomeBuild::GRCh38);
+                let selected = provider.get_transcript_for_accession(
+                    &parse_accession(BARE).with_genomic_context(parse_accession(NC37)),
+                );
+                if let Some(build) = fixture.provider37_build {
+                    let selected = selected.unwrap();
+                    assert_eq!(selected.id, fixture.provider37_key);
+                    assert_eq!(selected.sequence.as_deref(), Some(fixture.sequence37));
+                    assert_eq!(selected.genome_build, build);
+                } else {
+                    assert!(matches!(
+                        selected,
+                        Err(FerroError::ReferenceNotFound { .. })
+                    ));
+                }
+                provider.add_genomic_placement(
+                    PARENT,
+                    GenomicPlacement {
+                        nc: parse_accession(NC37),
+                        parent_start: 1,
+                        nc_start: 1000,
+                        nc_end: 999 + len,
+                        strand: TxStrand::Plus,
+                        gaps: Vec::new(),
+                    },
+                );
+                provider.add_genomic_sequence(PARENT, fixture.sequence37);
+                for (contig, start, sequence) in [
+                    (NC37, 1000, fixture.sequence37),
+                    (NC38, 2000, fixture.sequence38),
+                ] {
+                    provider.add_genomic_sequence(
+                        contig,
+                        format!("{}{}", "N".repeat(start - 1), sequence,),
+                    );
+                }
+                VariantProjector::new(Projector::new(cdot), provider)
+            }
+
+            fn input(parent: Option<&str>, target: &str, edits: &str) -> HgvsVariant {
+                let accession = parent.map_or_else(
+                    || target.to_string(),
+                    |parent| format!("{parent}({target})"),
+                );
+                crate::parse_hgvs(&format!("{accession}:c.{edits}")).unwrap()
+            }
+
+            fn assert_flags(result: &VariantProjection, frameshift: bool) {
+                assert_eq!(result.is_frameshift, frameshift);
+                assert!(!result.is_intronic);
+                assert!(!result.is_utr);
+                assert!(!result.affects_init);
+            }
+
+            fn assert_single(result: &VariantProjection, target: &str) {
+                assert_eq!(result.transcript_id, target);
+                for (axis, expected) in [
+                    (&result.genomic, format!("{PARENT}:g.4C>A")),
+                    (&result.coding, format!("{PARENT}({target}):c.4C>A")),
+                    (&result.noncoding, format!("{PARENT}({target}):n.4C>A")),
+                    (&result.rna, format!("{PARENT}({target}):r.(4c>a)")),
+                    (&result.protein, format!("{P37}:p.(Arg2Ser)")),
+                ] {
+                    assert_eq!(axis.as_ref().map(ToString::to_string), Some(expected));
+                }
+                assert_flags(result, false);
+                assert!(result.axis_decline_reasons.protein.is_none());
+            }
+
+            #[rstest::rstest]
+            fn ng_single_protein_reads_selected_bases(
+                #[values(GenomeBuild::GRCh37, GenomeBuild::Unknown)] provider_build: GenomeBuild,
+            ) {
+                let vp = projector(SourceFixture {
+                    provider37_build: Some(provider_build),
+                    ..Default::default()
+                });
+                let result = vp
+                    .project_normalized(&input(Some(PARENT), TX, "4C>A"), TX)
+                    .unwrap();
+                assert_single(&result, TX);
+            }
+
+            #[rstest::rstest]
+            fn ng_cis_combined_protein_reads_selected_translation_bundle(
+                #[values(GenomeBuild::GRCh37, GenomeBuild::Unknown)] provider_build: GenomeBuild,
+            ) {
+                let vp = projector(SourceFixture {
+                    provider37_build: Some(provider_build),
+                    ..Default::default()
+                });
+                let result = vp
+                    .project_normalized(&input(Some(PARENT), TX, CIS), TX)
+                    .unwrap();
+                for (axis, expected) in [
+                    (&result.genomic, format!("{PARENT}:g.{CIS}")),
+                    (&result.coding, format!("{PARENT}({TX}):c.{CIS}")),
+                    (&result.noncoding, format!("{PARENT}({TX}):n.{CIS}")),
+                    (&result.rna, format!("{PARENT}({TX}):r.[(4del;9_10insc)]")),
+                    (&result.protein, format!("{P37}:p.(Arg2_Lys3delinsAlaAsn)")),
+                ] {
+                    assert_eq!(axis.as_ref().map(ToString::to_string), Some(expected));
+                }
+                assert_flags(&result, false);
+            }
+
+            #[rstest::rstest]
+            #[case::canonical(Some(P37))]
+            #[case::absent(None)]
+            #[case::padded(Some(RAW_PROTEIN))]
+            fn ng_protein_metadata_uses_selected_build_and_preserves_none_authority(
+                #[case] selected_protein: Option<&str>,
+                #[values(false, true)] cis: bool,
+            ) {
+                let vp = projector(SourceFixture {
+                    protein37: selected_protein,
+                    protein38: Some(RAW_PROTEIN),
+                    ..Default::default()
+                });
+                let edits = if cis { CIS } else { "4C>A" };
+                let result = vp
+                    .project_normalized(&input(Some(PARENT), TX, edits), TX)
+                    .unwrap();
+                assert!(result.genomic.is_some());
+                assert!(result.coding.is_some());
+                assert!(result.noncoding.is_some());
+                assert!(result.rna.is_some());
+                assert_flags(&result, false);
+                if selected_protein == Some(RAW_PROTEIN) {
+                    assert!(result.protein.is_none());
+                    assert_eq!(
+                        result.axis_decline_reasons.protein,
+                        par_y_identity_decline(RAW_PROTEIN)
+                    );
+                } else {
+                    let protein = selected_protein.unwrap_or(TX);
+                    let consequence = if cis {
+                        "Arg2_Lys3delinsAlaAsn"
+                    } else {
+                        "Arg2Ser"
+                    };
+                    assert_eq!(
+                        result.protein.as_ref().unwrap().to_string(),
+                        format!("{protein}:p.({consequence})")
+                    );
+                    assert!(result.axis_decline_reasons.protein.is_none());
+                }
+            }
+
+            #[test]
+            fn ng_cis_does_not_consume_unrelated_unsafe_primary_cdot() {
+                let vp = ng_projector(true);
+                for (edit, protein) in [("4C>A", "Arg2Ser"), ("5G>A", "Arg2His")] {
+                    let leaf = vp
+                        .project_normalized(&input(Some(PARENT), BARE, edit), BARE)
+                        .unwrap();
+                    assert_eq!(
+                        leaf.protein.unwrap().to_string(),
+                        format!("{PROTEIN}:p.({protein})")
+                    );
+                }
+                let result = vp
+                    .project_normalized(&input(Some(PARENT), BARE, "[4C>A;5G>A]"), BARE)
+                    .unwrap();
+                assert_eq!(
+                    result.protein.unwrap().to_string(),
+                    format!("{PROTEIN}:p.(Arg2Asn)")
+                );
+                assert!(result.coding.is_some());
+                assert!(result.genomic.is_some());
+                assert!(!result.is_frameshift);
+                assert!(!result.is_intronic);
+                assert!(!result.is_utr);
+                assert!(!result.affects_init);
+            }
+
+            #[rstest::rstest]
+            fn ng_provider_preflight_checks_selected_not_unused_identity(
+                #[values(false, true)] unsafe_selected: bool,
+            ) {
+                let vp = projector(SourceFixture {
+                    provider37_key: if unsafe_selected { RAW_TX } else { TX },
+                    provider38_key: if unsafe_selected { TX } else { RAW_TX },
+                    ..Default::default()
+                });
+                let result =
+                    vp.projection_identity_preflight(&input(Some(PARENT), BARE, "4C>A"), BARE);
+                if unsafe_selected {
+                    assert_transcript_decline(result.unwrap_err());
+                } else {
+                    assert_eq!(result.unwrap(), None);
+                }
+            }
+
+            #[rstest::rstest]
+            fn ng_provider_public_identity_refusal_cannot_be_swallowed_by_optional_axes(
+                #[values(false, true)] unsafe_selected: bool,
+                #[values(false, true)] warm: bool,
+            ) {
+                let vp = projector(SourceFixture {
+                    provider37_key: if unsafe_selected { RAW_TX } else { TX },
+                    provider38_key: if unsafe_selected { TX } else { RAW_TX },
+                    ..Default::default()
+                });
+                if warm {
+                    let primed = vp.project_normalized(&input(Some(NC37), BARE, "4C>A"), BARE);
+                    if unsafe_selected {
+                        assert_transcript_decline(primed.unwrap_err());
+                    } else {
+                        assert_eq!(
+                            primed.unwrap().protein.unwrap().to_string(),
+                            format!("{P37}:p.(Arg2Ser)")
+                        );
+                    }
+                }
+                let result = vp.project_normalized(&input(Some(PARENT), BARE, "4C>A"), BARE);
+                if unsafe_selected {
+                    assert_transcript_decline(result.unwrap_err());
+                } else {
+                    assert_single(&result.unwrap(), BARE);
+                }
+            }
+
+            #[rstest::rstest]
+            fn ng_sequence_consumers_keep_scoped_transcript_and_translation_caches(
+                #[values(false, true)] alternate_first: bool,
+            ) {
+                let vp = projector(SourceFixture::default());
+                let bare = vp.project_normalized(&input(None, TX, "4C>A"), TX).unwrap();
+                assert_eq!(
+                    bare.protein.unwrap().to_string(),
+                    format!("{P38}:p.(Pro2Thr)")
+                );
+                let parents = if alternate_first {
+                    [PARENT, NC38, NC37, PARENT]
+                } else {
+                    [NC38, PARENT, NC37, PARENT]
+                };
+                for parent in parents {
+                    let primary = parent == NC38;
+                    let protein = if primary { P38 } else { P37 };
+                    let single = vp
+                        .project_normalized(&input(Some(parent), TX, "4C>A"), TX)
+                        .unwrap();
+                    let consequence = if primary { "Pro2Thr" } else { "Arg2Ser" };
+                    assert_eq!(
+                        single.protein.unwrap().to_string(),
+                        format!("{protein}:p.({consequence})")
+                    );
+                    let cis = vp
+                        .project_normalized(&input(Some(parent), TX, CIS), TX)
+                        .unwrap();
+                    let consequence = if primary {
+                        "Pro2_Lys3delinsLeuAsn"
+                    } else {
+                        "Arg2_Lys3delinsAlaAsn"
+                    };
+                    assert_eq!(
+                        cis.protein.as_ref().unwrap().to_string(),
+                        format!("{protein}:p.({consequence})")
+                    );
+                    assert_flags(&cis, false);
+                }
+                for (parent, sequence) in [(NC37, SEQ37), (NC38, SEQ38)] {
+                    let key = (TX.to_string(), Some(parent.to_string()));
+                    let txs = vp.transcript_cache.read().unwrap();
+                    assert_eq!(txs.get(&key).unwrap().sequence.as_deref(), Some(sequence));
+                    let bundles = vp.ref_protein_cache.read().unwrap();
+                    assert_eq!(bundles.get(&key).unwrap().ref_cds, sequence);
+                }
+            }
+
+            #[rstest::rstest]
+            fn review_round2_genome_pivot_checks_provider_build_before_optional_identity(
+                #[values(GenomeBuild::GRCh37, GenomeBuild::GRCh38, GenomeBuild::Unknown)]
+                provider_build: GenomeBuild,
+                #[values(false, true)] padded_provider: bool,
+                #[values(false, true)] warm: bool,
+                #[values(false, true)] normalize: bool,
+                #[values(PARENT, NC37)] parent: &str,
+            ) {
+                let provider_key = if padded_provider { RAW_TX } else { TX };
+                let vp = projector(SourceFixture {
+                    provider37_key: provider_key,
+                    provider37_build: Some(provider_build),
+                    ..Default::default()
+                });
+                let request = input(Some(parent), BARE, "4C>A");
+                let carrier = parse_accession(BARE).with_genomic_context(parse_accession(NC37));
+                let selected = vp.provider.get_transcript_for_accession(&carrier).unwrap();
+                assert_eq!(selected.id, provider_key);
+                assert_eq!(selected.genome_build, provider_build);
+                assert_eq!(selected.sequence.as_deref(), Some(SEQ37));
+                assert!(vp.provider.has_transcript_version_exact(BARE));
+
+                // Collect both calls before asserting so the warm case reaches
+                // the cached record even when the first call exposes the bug.
+                let mut results = Vec::new();
+                let attempts = if warm { 2 } else { 1 };
+                for _ in 0..attempts {
+                    results.push(if normalize {
+                        vp.project_variant(&request, BARE)
+                    } else {
+                        vp.project_normalized(&request, BARE)
+                    });
+                }
+                for result in results {
+                    if padded_provider && provider_build != GenomeBuild::GRCh38 {
+                        assert_transcript_decline(result.unwrap_err());
+                        continue;
+                    }
+                    let result = result.unwrap();
+                    assert_eq!(result.transcript_id, BARE);
+                    let position = if parent == PARENT { 4 } else { 1003 };
+                    assert_eq!(
+                        result.genomic.as_ref().unwrap().to_string(),
+                        format!("{parent}:g.{position}C>A")
+                    );
+                    assert_eq!(
+                        result.coding.as_ref().unwrap().to_string(),
+                        format!("{parent}({BARE}):c.4C>A")
+                    );
+                    if provider_build == GenomeBuild::GRCh38 {
+                        assert!(result.protein.is_none());
+                        assert!(result.noncoding.is_none());
+                        assert!(result.rna.is_none());
+                    } else {
+                        assert_eq!(
+                            result.protein.as_ref().unwrap().to_string(),
+                            format!("{P37}:p.(Arg2Ser)")
+                        );
+                        assert_eq!(
+                            result.noncoding.as_ref().unwrap().to_string(),
+                            format!("{parent}({BARE}):n.4C>A")
+                        );
+                        assert_eq!(
+                            result.rna.as_ref().unwrap().to_string(),
+                            format!("{parent}({BARE}):r.(4c>a)")
+                        );
+                    }
+                }
+            }
+
+            #[rstest::rstest]
+            fn review_round2_normalizing_deletion_cannot_escape_wrong_build_shuffle(
+                #[values(false, true)] selected_available: bool,
+                #[values(false, true)] normalize: bool,
+                #[values(false, true)] warm: bool,
+                #[values(PARENT, NC37)] parent: &str,
+            ) {
+                let vp = projector(SourceFixture {
+                    provider38_key: RAW_TX,
+                    provider37_build: selected_available.then_some(GenomeBuild::GRCh37),
+                    ..Default::default()
+                });
+                let request = input(Some(parent), BARE, "4del");
+                assert_eq!(request.to_string(), format!("{parent}({BARE}):c.4del"));
+                assert_eq!(crate::python_helpers::get_indel_length(&request), Some(-1));
+                assert_eq!(&SEQ37.as_bytes()[3..5], b"CG");
+                assert_eq!(&SEQ38.as_bytes()[3..6], b"CCT");
+                assert_eq!(
+                    vp.provider.get_genomic_sequence(NC37, 1002, 1004).unwrap(),
+                    "CG"
+                );
+                assert_eq!(
+                    vp.provider.get_genomic_sequence(NC38, 2002, 2004).unwrap(),
+                    "CC"
+                );
+                let primary = vp.provider.get_transcript(BARE).unwrap();
+                assert_eq!(primary.id, RAW_TX);
+                assert_eq!(primary.genome_build, GenomeBuild::GRCh38);
+                assert_eq!(primary.sequence.as_deref(), Some(SEQ38));
+                assert!(vp.provider.has_transcript_version_exact(BARE));
+                let carrier = parse_accession(BARE).with_genomic_context(parse_accession(NC37));
+                let selected = vp.provider.get_transcript_for_accession(&carrier);
+                if selected_available {
+                    let selected = selected.unwrap();
+                    assert_eq!(selected.id, TX);
+                    assert_eq!(selected.genome_build, GenomeBuild::GRCh37);
+                    assert_eq!(selected.sequence.as_deref(), Some(SEQ37));
+                } else {
+                    assert!(matches!(
+                        selected,
+                        Err(FerroError::ReferenceNotFound { .. })
+                    ));
+                }
+
+                // Only the primary's CC permits shifting 4del to 5del. On the
+                // selected CG sequence those deletions produce different alleles.
+                let requested_alt = format!("{}{}", &SEQ37[..3], &SEQ37[4..]);
+                let shifted_alt = format!("{}{}", &SEQ37[..4], &SEQ37[5..]);
+                assert_eq!(requested_alt, "ATGGCAAAGGGTAA");
+                assert_eq!(shifted_alt, "ATGCCAAAGGGTAA");
+                assert_ne!(requested_alt, shifted_alt);
+
+                let mut results = Vec::new();
+                let attempts = if warm { 2 } else { 1 };
+                for _ in 0..attempts {
+                    results.push(if normalize {
+                        vp.project_variant(&request, BARE)
+                    } else {
+                        vp.project_normalized(&request, BARE)
+                    });
+                }
+                for result in results {
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(error) if normalize && !selected_available => {
+                            // A missing usable normalization source may decline;
+                            // do not prescribe refusal over a sound exact result.
+                            match error {
+                                error @ FerroError::UnsupportedProjection { .. } => {
+                                    assert_transcript_decline(error);
+                                }
+                                FerroError::ReferenceNotFound { id } => {
+                                    assert!(id.contains(BARE), "{id}");
+                                    assert!(id.contains("GRCh37"), "{id}");
+                                }
+                                other => {
+                                    panic!("expected a source/identity decline, got {other:?}")
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => panic!("usable exact projection must survive: {error:?}"),
+                    };
+                    let position = if parent == PARENT { 4 } else { 1003 };
+                    assert_eq!(
+                        result.genomic.as_ref().unwrap().to_string(),
+                        format!("{parent}:g.{position}del"),
+                        "normalization must not replace the selected C deletion with a G deletion"
+                    );
+                    assert_eq!(
+                        result.coding.as_ref().unwrap().to_string(),
+                        format!("{parent}({BARE}):c.4del")
+                    );
+                    if !selected_available {
+                        assert!(result.protein.is_none());
+                        assert!(result.noncoding.is_none());
+                        assert!(result.rna.is_none());
+                    }
+                }
+            }
+
+            /// A view pinned to a missing selected-build record refuses every
+            /// read of that transcript and leaves every other id to the provider.
+            #[test]
+            fn missing_selected_source_refuses_every_transcript_read() {
+                let vp = projector(SourceFixture {
+                    provider37_build: None,
+                    ..Default::default()
+                });
+                let view = vp
+                    .normalizer
+                    .provider()
+                    .pinned_missing(BARE, format!("{BARE} on build GRCh37"));
+                let carrier = parse_accession(BARE).with_genomic_context(parse_accession(NC37));
+                for error in [
+                    view.get_transcript(BARE).unwrap_err(),
+                    view.get_transcript_for_accession(&carrier).unwrap_err(),
+                    view.get_transcript_for_variant(&input(Some(NC37), BARE, "4del"))
+                        .unwrap_err(),
+                    view.get_sequence(BARE, 0, 3).unwrap_err(),
+                    view.get_sequence_length(BARE).unwrap_err(),
+                ] {
+                    assert!(
+                        matches!(&error, FerroError::ReferenceNotFound { id } if id.contains("GRCh37")),
+                        "{error:?}"
+                    );
+                }
+                assert!(!view.has_transcript(BARE));
+                assert!(!view.has_transcript_version_exact(BARE));
+                assert!(vp.normalizer.provider().has_transcript(BARE));
+                assert_eq!(view.get_transcript(TX).unwrap().id, TX);
+            }
+
+            #[rstest::rstest]
+            fn ng_known_wrong_or_missing_selected_provider_does_not_supply_single_protein(
+                #[values(None, Some(GenomeBuild::GRCh38))] selected_build: Option<GenomeBuild>,
+            ) {
+                let vp = projector(SourceFixture {
+                    provider37_build: selected_build,
+                    ..Default::default()
+                });
+                let result = vp
+                    .project_normalized(&input(Some(PARENT), TX, "4C>A"), TX)
+                    .unwrap();
+                assert_eq!(
+                    result.genomic.as_ref().unwrap().to_string(),
+                    format!("{PARENT}:g.4C>A")
+                );
+                assert_eq!(
+                    result.coding.as_ref().unwrap().to_string(),
+                    format!("{PARENT}({TX}):c.4C>A")
+                );
+                assert!(result.noncoding.is_none());
+                assert!(result.rna.is_none());
+                assert!(result.protein.is_none());
+                assert_flags(&result, false);
+            }
+
+            #[rstest::rstest]
+            fn ng_known_wrong_or_missing_selected_provider_does_not_supply_cis_bundle(
+                #[values(None, Some(GenomeBuild::GRCh38))] selected_build: Option<GenomeBuild>,
+            ) {
+                let vp = projector(SourceFixture {
+                    provider37_build: selected_build,
+                    ..Default::default()
+                });
+                let result = vp
+                    .project_normalized(&input(Some(PARENT), TX, CIS), TX)
+                    .unwrap();
+                assert!(result.genomic.is_some());
+                assert!(result.coding.is_some());
+                assert!(result.noncoding.is_none());
+                assert!(result.rna.is_none());
+                assert!(result.protein.is_none());
+                // No usable bundle: preserve the existing fetch-failure OR of
+                // member flags rather than classifying a net against wrong bases.
+                assert_flags(&result, true);
+            }
+
+            #[rstest::rstest]
+            fn ng_bare_and_explicit_parent_build_precedence_remain_distinct(
+                #[values(None, Some("GRCh37"), Some("GRCh38"))] assembly: Option<&'static str>,
+            ) {
+                let vp = projector(SourceFixture::default()).with_assembly(assembly);
+                for (parent, protein, consequence) in [
+                    (None, P38, "Pro2Thr"),
+                    (Some(NC37), P37, "Arg2Ser"),
+                    (Some(NC38), P38, "Pro2Thr"),
+                ] {
+                    let result = vp
+                        .project_normalized(&input(parent, TX, "4C>A"), TX)
+                        .unwrap();
+                    assert_eq!(
+                        result.protein.as_ref().unwrap().to_string(),
+                        format!("{protein}:p.({consequence})")
+                    );
+                    assert_flags(&result, false);
+                }
+            }
+
+            fn rna_sequences() -> (String, String) {
+                // Both delete A at c.5; only the 37 run ends at c.7 (38: c.9).
+                (
+                    format!("ATGGAAACT{}TAA", "T".repeat(18)),
+                    format!("ATGGAAAAAC{}TAA", "T".repeat(17)),
+                )
+            }
+
+            fn rna_input(phase: AllelePhase, axis: &str, first: &str) -> HgvsVariant {
+                let members = [first, "20T>C"].map(|edit| {
+                    crate::parse_hgvs(&format!("{PARENT}({TX}):{axis}.{edit}")).unwrap()
+                });
+                HgvsVariant::Allele(AlleleVariant::new(members.to_vec(), phase))
+            }
+
+            #[rstest::rstest]
+            fn ng_aggregate_rna_reads_selected_sequence_for_every_phase(
+                #[values(AllelePhase::Cis, AllelePhase::Trans, AllelePhase::Unknown)]
+                phase: AllelePhase,
+                #[values(false, true)] warm: bool,
+            ) {
+                let (sequence37, sequence38) = rna_sequences();
+                let vp = projector(SourceFixture {
+                    sequence37: &sequence37,
+                    sequence38: &sequence38,
+                    ..Default::default()
+                });
+                if warm {
+                    let bare = vp.project_normalized(&input(None, TX, "5del"), TX).unwrap();
+                    assert_eq!(bare.rna.unwrap().to_string(), format!("{TX}:r.(9del)"));
+                }
+                let leaf = vp
+                    .project_normalized(&input(Some(PARENT), TX, "5del"), TX)
+                    .unwrap();
+                assert_eq!(
+                    leaf.rna.unwrap().to_string(),
+                    format!("{PARENT}({TX}):r.(7del)")
+                );
+                let result = vp
+                    .project_normalized(&rna_input(phase, "c", "5del"), TX)
+                    .unwrap();
+                let expected = HgvsVariant::Allele(AlleleVariant::new_uncertain(
+                    vec![
+                        crate::parse_hgvs(&format!("{PARENT}({TX}):r.7del")).unwrap(),
+                        crate::parse_hgvs(&format!("{PARENT}({TX}):r.20u>c")).unwrap(),
+                    ],
+                    phase,
+                ));
+                assert_eq!(
+                    result.rna.as_ref().unwrap().to_string(),
+                    expected.to_string()
+                );
+                assert!(result.coding.is_some());
+                assert!(result.genomic.is_some());
+                assert!(result.noncoding.is_some());
+                assert_flags(&result, true);
+            }
+
+            #[rstest::rstest]
+            fn ng_aggregate_rna_does_not_read_known_wrong_build_fallback(
+                #[values(AllelePhase::Cis, AllelePhase::Trans, AllelePhase::Unknown)]
+                phase: AllelePhase,
+                #[values(None, Some(GenomeBuild::GRCh38))] selected_build: Option<GenomeBuild>,
+            ) {
+                let (sequence37, sequence38) = rna_sequences();
+                let vp = projector(SourceFixture {
+                    sequence37: &sequence37,
+                    sequence38: &sequence38,
+                    provider37_build: selected_build,
+                    ..Default::default()
+                });
+                let result = vp
+                    .project_normalized(&rna_input(phase, "c", "5del"), TX)
+                    .unwrap();
+                assert!(result.coding.is_some());
+                assert!(result.genomic.is_some());
+                assert!(result.rna.is_none());
+                assert_flags(&result, true);
+            }
+
+            #[rstest::rstest]
+            fn ng_whole_arm_retains_intentional_primary_metadata(
+                #[values(false, true)] unsafe_primary: bool,
+            ) {
+                let vp = ng_projector(unsafe_primary);
+                let result = vp.project_normalized(&input(Some(PARENT), BARE, "pterdel"), BARE);
+                if unsafe_primary {
+                    assert_transcript_decline(result.unwrap_err());
+                } else {
+                    let result = result.unwrap();
+                    assert_eq!(
+                        result.genomic.as_ref().unwrap().to_string(),
+                        format!("{PARENT}:g.1del")
+                    );
+                    assert_eq!(
+                        result.coding.as_ref().unwrap().to_string(),
+                        format!("{PARENT}({BARE}):c.pterdel")
+                    );
+                    assert!(result.noncoding.is_none());
+                    assert!(result.rna.is_none());
+                    assert!(result.protein.is_none());
+                    assert_flags(&result, false);
+                }
+            }
+        }
+
+        fn cis_projector(
+            cdot_source: bool,
+            protein: Option<&str>,
+        ) -> VariantProjector<MockProvider> {
+            let mut provider = MockProvider::new();
+            // Give the other source a different, safe key so the test cannot
+            // accidentally pass by resolving the wrong metadata source.
+            let tx = transcript(if cdot_source && protein.is_some() {
+                Some("NP_CONTROL.1")
+            } else {
+                protein
+            });
+            let cdot = if cdot_source {
+                CdotMapper::from_transcripts(std::iter::once(&transcript(protein)))
+            } else {
+                CdotMapper::new()
+            };
+            if cdot_source {
+                let (key, metadata) = cdot.get_transcript_with_key(TX).unwrap();
+                assert_eq!(key, TX);
+                assert_eq!(metadata.protein.as_deref(), protein);
+            } else {
+                assert!(cdot.get_transcript_with_key(TX).is_none());
+                assert_eq!(tx.protein_id.as_deref(), protein);
+            }
+            provider.add_transcript(tx);
+            VariantProjector::new(Projector::new(cdot), provider)
+        }
+
+        fn assert_rna_effect_aggregate(result: &VariantProjection) {
+            assert_eq!(result.transcript_id, TX);
+            assert!(result.genomic.is_none());
+            assert!(result.coding.is_none());
+            assert!(result.noncoding.is_none());
+            assert!(result.rna.is_none());
+            assert!(!result.is_frameshift);
+            assert!(!result.is_intronic);
+            assert!(!result.is_utr);
+            assert!(!result.affects_init);
+        }
+
+        #[rstest::rstest]
+        #[case::absent(None)]
+        #[case::ordinary(Some("NP_SAFE.1"))]
+        #[case::canonical_par_y(Some(PROTEIN))]
+        #[case::padded_par_y(Some(RAW_PROTEIN))]
+        fn cis_public_projection_preserves_protein_identity_for_both_sources(
+            #[case] protein: Option<&str>,
+            #[values(false, true)] cdot_source: bool,
+            #[values(false, true)] normalize: bool,
+        ) {
+            let vp = cis_projector(cdot_source, protein);
+            let input = crate::parse_hgvs(&format!("{TX}:r.[spl;0]")).unwrap();
+            let HgvsVariant::Allele(allele) = &input else {
+                panic!("expected cis allele")
+            };
+            assert_eq!(allele.phase, AllelePhase::Cis);
+            assert_eq!(allele.variants.len(), 2);
+            let result = if normalize {
+                vp.project_variant(&input, TX)
+            } else {
+                vp.project_normalized(&input, TX)
+            }
+            .unwrap();
+            assert_rna_effect_aggregate(&result);
+            if protein == Some(RAW_PROTEIN) {
+                assert!(result.protein.is_none());
+                assert_eq!(
+                    result.axis_decline_reasons.protein,
+                    Some(format!(
+                        concat!(
+                            "cannot project raw PAR-Y reference {}: HGVS renders it as {}; ",
+                            "distinct loaded reference keys cannot be silently renamed"
+                        ),
+                        RAW_PROTEIN, PROTEIN
+                    ))
+                );
+            } else {
+                assert_eq!(
+                    result.protein.as_ref().map(ToString::to_string),
+                    Some(format!("{}:p.?", protein.unwrap_or(TX)))
+                );
+                assert!(result.axis_decline_reasons.protein.is_none());
+            }
+        }
+    }
+
+    mod issue_2352_par_y_phase8 {
+        use super::*;
+
+        #[test]
+        fn metadata_shortcuts_do_not_apply_vacuously_or_to_unsupported_members() {
+            let target = "ENST00000000001.2_PAR_Y";
+            let empty = HgvsVariant::Allele(AlleleVariant::cis(Vec::new()));
+            assert_eq!(
+                VariantProjector::<MockProvider>::projection_metadata_use(&empty, target),
+                ProjectionMetadataUse::Normal
+            );
+            for suffix in ["r.?", "r.=", "r.[spl;13a>c]", "c.pterdel"] {
+                let input = crate::parse_hgvs(&format!("{target}:{suffix}")).unwrap();
+                assert_eq!(
+                    VariantProjector::<MockProvider>::projection_metadata_use(&input, target),
+                    ProjectionMetadataUse::Normal,
+                    "{input}"
+                );
+            }
+            let effect = crate::parse_hgvs(&format!("{target}:r.spl")).unwrap();
+            assert_eq!(
+                VariantProjector::<MockProvider>::projection_metadata_use(
+                    &effect,
+                    "ENST00000000001_PAR_Y"
+                ),
+                ProjectionMetadataUse::Normal
+            );
+        }
+    }
+
+    mod issue_2352_par_y_phase5 {
+        use super::*;
+
+        const BARE: &str = "ENST00000000001_PAR_Y";
+        const RAW: &str = "ENST00000000001.02_PAR_Y";
+        const CANONICAL: &str = "ENST00000000001.2_PAR_Y";
+
+        fn padded_record() -> Transcript {
+            Transcript::new(
+                RAW.to_string(),
+                None,
+                TxStrand::Plus,
+                Some("ATGCCCTAA".to_string()),
+                Some(1),
+                Some(9),
+                vec![Exon::new(1, 1, 9)],
+                None,
+                None,
+                None,
+                crate::reference::transcript::GenomeBuild::GRCh38,
+                ManeStatus::None,
+                None,
+                None,
+            )
+        }
+
+        #[rstest::rstest]
+        fn cached_returned_record_identity_is_checked(
+            #[values(false, true)] variant_aware: bool,
+            #[values(false, true)] seeded_hit: bool,
+        ) {
+            let mut provider = MockProvider::new();
+            if !seeded_hit {
+                provider.add_transcript(padded_record());
+            }
+            let vp = VariantProjector::new(Projector::new(CdotMapper::new()), provider);
+            let input = crate::parse_hgvs(&format!("{BARE}:n.4C>A")).unwrap();
+            if seeded_hit {
+                // Empty provider proves this reaches the hit check, not a
+                // provider lookup or a padded requested-selector guard.
+                vp.transcript_cache
+                    .write()
+                    .unwrap()
+                    .insert((BARE.to_string(), None), Arc::new(padded_record()));
+            } else {
+                assert!(vp.transcript_cache.read().unwrap().is_empty());
+            }
+            let error = if variant_aware {
+                vp.cached_get_transcript_for_variant(&input, BARE)
+            } else {
+                vp.cached_get_transcript(BARE)
+            }
+            .unwrap_err();
+            match error {
+                FerroError::UnsupportedProjection { reason } => {
+                    assert!(reason.contains(RAW), "{reason}");
+                    assert!(reason.contains(CANONICAL), "{reason}");
+                }
+                other => panic!("expected returned-record identity refusal, got {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn lrg_protein_accession_swaps_t_to_p() {
@@ -14706,7 +16224,49 @@ mod tests {
         /// execute.
         #[test]
         fn caches_partition_by_genome_build_for_nc_inputs() {
-            let vp = make_multi_build_projector("GRCh38");
+            use crate::reference::transcript::{Exon, GenomeBuild as RefGenomeBuild};
+
+            let mut vp = make_multi_build_projector("GRCh38");
+            // Both builds must translate; a known wrong-build fallback creates no bundle.
+            for (build, reference_build, sequence) in [
+                ("GRCh37", RefGenomeBuild::GRCh37, "ATGCCCTAATC"),
+                ("GRCh38", RefGenomeBuild::GRCh38, "ATGCGCTAATC"),
+            ] {
+                let metadata = vp
+                    .projector
+                    .mapper()
+                    .cdot()
+                    .get_transcript_on_build("NM_MB_TEST.1", build)
+                    .unwrap();
+                assert_eq!(metadata.exons.len(), 1);
+                let exon = metadata.exons[0];
+                let chromosome = metadata.contig.to_string();
+                let mut transcript = (*vp.provider.get_transcript("NM_MB_TEST.1").unwrap()).clone();
+                transcript.sequence = Some(sequence.to_string());
+                transcript.genome_build = reference_build;
+                transcript.chromosome = Some(chromosome.clone());
+                transcript.genomic_start = Some(exon[0]);
+                transcript.genomic_end = Some(exon[1] - 1);
+                transcript.exons = vec![Exon::with_genomic(
+                    1,
+                    exon[2] + 1,
+                    exon[3],
+                    exon[0],
+                    exon[1] - 1,
+                )];
+                vp.provider.add_transcript_on_build(build, transcript);
+                // This fixture's custom name is not a RefSeq compound selector.
+                let mut accession = Accession::new("NM", "MB_TEST", Some(1));
+                let parent = nc_chr1(if build == "GRCh37" { 10 } else { 11 });
+                assert_eq!(parent.full(), chromosome);
+                accession.genomic_context = Some(Box::new(parent));
+                let selected = vp
+                    .provider
+                    .get_transcript_for_accession(&accession)
+                    .unwrap();
+                assert_eq!(selected.genome_build, reference_build);
+                assert_eq!(selected.sequence.as_deref(), Some(sequence));
+            }
 
             // c.5del on GRCh37 (g.10005del on NC_000001.10).
             let g37 = GenomeVariant {
@@ -14720,8 +16280,10 @@ mod tests {
                     },
                 ),
             };
-            vp.project_normalized(&HgvsVariant::Genome(g37), "NM_MB_TEST.1")
+            let result37 = vp
+                .project_normalized(&HgvsVariant::Genome(g37), "NM_MB_TEST.1")
                 .expect("GRCh37 deletion projection must succeed");
+            assert!(result37.protein.is_some(), "{result37:?}");
 
             // c.5del on GRCh38 (g.20005del on NC_000001.11).
             let g38 = GenomeVariant {
@@ -14735,8 +16297,10 @@ mod tests {
                     },
                 ),
             };
-            vp.project_normalized(&HgvsVariant::Genome(g38), "NM_MB_TEST.1")
+            let result38 = vp
+                .project_normalized(&HgvsVariant::Genome(g38), "NM_MB_TEST.1")
                 .expect("GRCh38 deletion projection must succeed");
+            assert!(result38.protein.is_some(), "{result38:?}");
 
             let tx_keys: std::collections::HashSet<_> = vp
                 .transcript_cache
@@ -14777,6 +16341,29 @@ mod tests {
                  got keys: {:?}",
                 rp_keys
             );
+            for (chromosome, build, sequence, cds) in [
+                (
+                    "NC_000001.10",
+                    RefGenomeBuild::GRCh37,
+                    "ATGCCCTAATC",
+                    "ATGCCCTAAT",
+                ),
+                (
+                    "NC_000001.11",
+                    RefGenomeBuild::GRCh38,
+                    "ATGCGCTAATC",
+                    "ATGCGCTAAT",
+                ),
+            ] {
+                let key = ("NM_MB_TEST.1".to_string(), Some(chromosome.to_string()));
+                assert!(rp_keys.contains(&key), "{rp_keys:?}");
+                let transcripts = vp.transcript_cache.read().unwrap();
+                let transcript = transcripts.get(&key).unwrap();
+                assert_eq!(transcript.genome_build, build);
+                assert_eq!(transcript.sequence.as_deref(), Some(sequence));
+                let translations = vp.ref_protein_cache.read().unwrap();
+                assert_eq!(translations.get(&key).unwrap().ref_cds.as_str(), cds);
+            }
         }
 
         /// Same as above but for NC_000001.11 (GRCh38, the primary build).

@@ -151,19 +151,19 @@ const EXPECTED: &[(&str, &str, u64, &str)] = &[
         1500,
         "NC_000023.11(ENST00000000001.1):c.51+400A>G",
     ),
-    // Not an accession ferro's parser reads, so written verbatim; as an
-    // unclassified reference it keeps its selector.
+    // The recognized PAR-Y transcript follows the existing Ensembl selector
+    // policy and retains its chrY context for an intronic position.
     (
         "NC_000024.10",
         "ENST00000000001.1_PAR_Y",
         1050,
-        "ENST00000000001.1_PAR_Y(g2):c.1A>G",
+        "ENST00000000001.1_PAR_Y:c.1A>G",
     ),
     (
         "NC_000024.10",
         "ENST00000000001.1_PAR_Y",
         1500,
-        "ENST00000000001.1_PAR_Y(g2):c.51+400A>G",
+        "NC_000024.10(ENST00000000001.1_PAR_Y):c.51+400A>G",
     ),
 ];
 
@@ -265,19 +265,14 @@ fn the_converter_writes_each_transcript_id_as_loaded() {
 }
 
 /// Every description the converter writes reads back with the loaded ID as
-/// its reference, or does not read back at all. It never reads back as a
-/// different accession.
+/// its reference, including the tagged PAR-Y transcript.
 #[test]
-fn every_description_reads_back_as_the_loaded_id_or_not_at_all() {
+fn every_description_reads_back_as_the_loaded_id() {
     for &(contig, id, _, expected) in EXPECTED {
         let context = expected.starts_with("NC_").then_some(contig);
-        match reparsed_accession(expected, context) {
-            Ok(accession) => assert_eq!(accession, id, "{expected}"),
-            Err(e) => assert_eq!(
-                id, "ENST00000000001.1_PAR_Y",
-                "{expected} does not read back: {e}"
-            ),
-        }
+        let accession = reparsed_accession(expected, context)
+            .unwrap_or_else(|e| panic!("{expected} does not read back: {e}"));
+        assert_eq!(accession, id, "{expected}");
     }
 }
 
