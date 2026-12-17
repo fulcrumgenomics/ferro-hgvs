@@ -1434,7 +1434,7 @@ fn build_registry() -> HashMap<&'static str, CodeInfo> {
                 A count RANGE (ins(10_20)) is deliberately NOT this code — ferro's AST uses \
                 one node for it and for an uncertain position range, which is sanctioned.",
             category: CodeCategory::Format,
-            // `CodeInfo::format_detailed` zips these two lists into
+            // `CodeInfo::format_terminal` zips these two lists into
             // Incorrect/Correct PAIRS, so entry `i` of each must describe the
             // same locus — otherwise `ferro explain W3029` prints a "correct"
             // spelling on a different accession from the "incorrect" one it is
@@ -1637,16 +1637,23 @@ fn build_registry() -> HashMap<&'static str, CodeInfo> {
             explanation: "A coding (c.) or non-coding (n.) DNA reference sequence does not \
                 contain introns, so it cannot describe an intronic position (an offset `+M`/`-M` \
                 from a splice site). The bare forms `NM_004006.2:c.357+1G>A` and \
-                `NR_038420.1:n.100+10del` are spec-invalid (background/refseq.md): an intronic \
-                description must supply a genomic reference, e.g. `NG_012337.1(NM_004006.2):c.357+1G>A`, \
-                `NC_…(NM_…):c.357+1`, or `LRG_199t1:c.357+1`. Strict mode rejects (mapped to \
+                `NR_038420.1:n.100+10del` are spec-invalid (background/refseq.md), and so is the \
+                LRG genomic record used with c./n. (`LRG_199:c.357+1G>A`): an intronic \
+                description must supply a genomic reference, e.g. `NG_012232.1(NM_004006.2):c.357+1G>A`, \
+                `NC_…(NM_…):c.357+1`, or the LRG transcript `LRG_199t1:c.357+1`, which is defined \
+                on its own LRG record and so is not in scope (#2340). Strict mode rejects (mapped to \
                 EINTRONIC); lenient mode emits W4007 and returns the existing value unchanged; \
                 silent accepts. Has no safe auto-correction — ferro cannot synthesize the \
                 genomic reference.",
             category: CodeCategory::Position,
-            bad_examples: &["NM_004006.2:c.357+1G>A", "NR_038420.1:n.100+10del"],
+            bad_examples: &[
+                "NM_004006.2:c.357+1G>A",
+                "NR_038420.1:n.100+10del",
+                "LRG_199:c.357+1G>A",
+            ],
             good_examples: &[
-                "NG_012337.1(NM_004006.2):c.357+1G>A",
+                "NG_012232.1(NM_004006.2):c.357+1G>A",
+                "NC_000001.11(NR_038420.1):n.100+10del",
                 "LRG_199t1:c.357+1G>A",
             ],
             mode_behavior: Some(ModeBehavior::warn_accept()),
@@ -2337,6 +2344,21 @@ mod tests {
         assert!(output.contains("W1001"));
         assert!(output.contains("LowercaseAminoAcid"));
         assert!(output.contains("ferro parse --ignore"));
+    }
+
+    #[test]
+    fn w4007_terminal_output_includes_every_bad_example() {
+        let code = get_code_info("W4007").unwrap();
+        assert_eq!(code.bad_examples.len(), code.good_examples.len());
+        let output = code.format_terminal(false);
+        let (_, examples) = output
+            .split_once("Examples:\n")
+            .expect("W4007 example section");
+        let incorrect: Vec<_> = examples
+            .lines()
+            .filter_map(|line| line.split_once(" Incorrect: ").map(|(_, value)| value))
+            .collect();
+        assert_eq!(incorrect, code.bad_examples);
     }
 
     #[test]
