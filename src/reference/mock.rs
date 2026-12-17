@@ -1023,6 +1023,16 @@ impl ReferenceProvider for JsonProvider {
     fn has_transcript_version_exact(&self, id: &str) -> bool {
         !self.non_version_exact.contains(id)
     }
+
+    /// A transcript loaded with its own sequence, under exactly `id`, and not
+    /// marked as served from another version.
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        !self.non_version_exact.contains(id)
+            && self
+                .transcripts
+                .get(id)
+                .is_some_and(|tx| tx.id == id && tx.sequence.is_some())
+    }
 }
 
 #[cfg(test)]

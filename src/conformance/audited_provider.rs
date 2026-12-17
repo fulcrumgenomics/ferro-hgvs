@@ -261,6 +261,10 @@ impl<P: ReferenceProvider> ReferenceProvider for AuditedProvider<P> {
         self.inner.has_transcript_version_exact(id)
     }
 
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        self.inner.has_deposited_transcript_sequence(id)
+    }
+
     fn has_genomic_data(&self) -> bool {
         self.inner.has_genomic_data()
     }

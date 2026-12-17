@@ -689,6 +689,21 @@ pub trait ReferenceProvider {
         true
     }
 
+    /// Whether `id`'s bases are a deposited sequence for that exact versioned
+    /// accession (a transcript FASTA record), not bases rebuilt from the genome
+    /// through an alignment or borrowed from another version.
+    ///
+    /// Bases rebuilt from the genome follow the genome wherever the deposited
+    /// transcript differs from it at a site the alignment does not record (a
+    /// substitution, which cdot does not carry), so they are not evidence for
+    /// the transcript's own codons. Callers that must translate the
+    /// transcript's own bases (the web service's protein prediction) require
+    /// this. The default is `false`: a provider that cannot say where its
+    /// bases came from is not trusted for that.
+    fn has_deposited_transcript_sequence(&self, _id: &str) -> bool {
+        false
+    }
+
     /// Get genomic sequence for a contig/chromosome
     ///
     /// This is used for normalizing intronic variants which require access
@@ -870,6 +885,10 @@ impl<T: ReferenceProvider + ?Sized> ReferenceProvider for std::sync::Arc<T> {
         (**self).has_transcript_version_exact(id)
     }
 
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        (**self).has_deposited_transcript_sequence(id)
+    }
+
     fn get_genomic_sequence(
         &self,
         contig: &str,
@@ -977,6 +996,10 @@ impl<T: ReferenceProvider + ?Sized> ReferenceProvider for Box<T> {
 
     fn has_transcript_version_exact(&self, id: &str) -> bool {
         (**self).has_transcript_version_exact(id)
+    }
+
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        (**self).has_deposited_transcript_sequence(id)
     }
 
     fn get_genomic_sequence(
