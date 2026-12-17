@@ -577,6 +577,18 @@ impl ReferenceProvider for PyProvider {
         }
     }
 
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, crate::error::FerroError> {
+        match self {
+            PyProvider::Mock(p) => p.get_genomic_sequence_exact(accession, start, end),
+            PyProvider::MultiFasta(p) => p.get_genomic_sequence_exact(accession, start, end),
+        }
+    }
+
     fn has_genomic_data(&self) -> bool {
         match self {
             PyProvider::Mock(p) => p.has_genomic_data(),
@@ -610,6 +622,13 @@ impl ReferenceProvider for PyProvider {
         match self {
             PyProvider::Mock(p) => p.has_transcript_version_exact(id),
             PyProvider::MultiFasta(p) => p.has_transcript_version_exact(id),
+        }
+    }
+
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        match self {
+            PyProvider::Mock(p) => p.has_deposited_transcript_sequence(id),
+            PyProvider::MultiFasta(p) => p.has_deposited_transcript_sequence(id),
         }
     }
 
@@ -7795,6 +7814,38 @@ fn ferro_hgvs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_provider_forwards_exact_genomic_reads() {
+        let mut json = JsonProvider::new();
+        json.add_genomic_sequence("NC_000001.10", "CCGA");
+        let dir = tempfile::tempdir().unwrap();
+        let header = ">NC_000001.10\n";
+        std::fs::write(dir.path().join("genome.fa"), format!("{header}CCGA\n")).unwrap();
+        std::fs::write(
+            dir.path().join("genome.fa.fai"),
+            format!("NC_000001.10\t4\t{}\t4\t5\n", header.len()),
+        )
+        .unwrap();
+        let providers = [
+            PyProvider::Mock(Arc::new(json)),
+            PyProvider::MultiFasta(Arc::new(
+                MultiFastaProvider::from_directory(dir.path()).unwrap(),
+            )),
+        ];
+        for provider in providers {
+            assert_eq!(
+                provider
+                    .get_genomic_sequence_exact("NC_000001.10", 1, 3)
+                    .unwrap(),
+                "CG"
+            );
+            assert!(matches!(
+                provider.get_genomic_sequence_exact("NC_000001.11", 0, 1),
+                Err(crate::error::FerroError::GenomicReferenceNotAvailable { .. })
+            ));
+        }
+    }
 
     /// The numeric coordinate entry points' boundary validators.
     ///

@@ -935,8 +935,9 @@ impl<'a> VcfToHgvsConverter<'a> {
 /// 1.6.1) allows only `A`, `C`, `G`, `T` and `N` in REF and in a base-string
 /// ALT, case-insensitively. `Base::from_char` is wider (it also takes `U` and
 /// the IUPAC ambiguity codes), so it is not used here: a `U` in a deleted
-/// REF would otherwise vanish into a bare `del`.
-fn all_vcf_bases(allele: &str) -> bool {
+/// REF would otherwise vanish into a bare `del`. Empty strings pass; callers
+/// that require a nonempty allele must check that separately.
+pub(crate) fn all_vcf_bases(allele: &str) -> bool {
     allele
         .bytes()
         .all(|b| matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N'))

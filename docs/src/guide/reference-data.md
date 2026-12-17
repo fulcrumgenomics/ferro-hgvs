@@ -106,11 +106,24 @@ There is nothing to turn on:
 - **It is loaded automatically** by `normalize` and `project` whenever a `sequence_store.pac` sits
   beside the reference. The one-time build cost is paid only by `prepare`, never by an ordinary run.
 - **It fails safe.** If the sidecar is absent, was built for a different reference, or is unreadable,
-  ferro silently falls back to reading the FASTA text — the result is the same either way. Editing a
-  reference FASTA in place changes its size, modification time, or contents, which the sidecar's
-  fingerprint detects (it samples the source bytes, so a same-size, same-timestamp edit is caught too);
-  the stale store is then ignored and rebuilt on your next `ferro prepare` — no `--force` needed. The
-  store is a speed-up, never a source of different answers.
+  ferro silently falls back to reading the FASTA text — the result is the same either way. The
+  sidecar's fingerprint includes a SHA-256 of every source FASTA and `.fai`, so an edited reference,
+  or a store copied in from a different reference, is detected; the stale store is then ignored and
+  rebuilt on your next `ferro prepare` — no `--force` needed. The store is a speed-up, never a source
+  of different answers.
+- **Moving the reference keeps the store.** Paths are not part of the fingerprint, so a renamed,
+  moved or copied reference directory still uses its sidecar. To avoid rehashing the reference on
+  every run, on Unix the digests are cached in `sequence_store.pac.digests` under each file's
+  device, inode, size, modification time and change time (ctime). The path is not part of that key:
+  a rename within the same filesystem keeps the file's state and reuses its digest, while a copy, a
+  move to another filesystem or an edit gives a new state, which is hashed once. A digest is saved
+  only once the file has been unchanged for a few seconds, and only if the cache file can be written.
+  Where nothing is saved (other platforms, which have no inode numbers to key on, a read-only
+  directory, or a cache that does not persist, as in some container images), every run that loads
+  the store hashes the whole reference. The cache relies on the filesystem updating a file's ctime
+  on every write; on filesystems that do not (FAT/exFAT, some network mounts), an in-place edit that
+  keeps the size and restores the modification time can go unnoticed — run `ferro prepare --force`
+  after editing a reference there, which ignores the cached digests and rehashes every file.
 
 To point at a store in a non-default location — or to force one to be built on first use — set
 `FERRO_SEQUENCE_STORE` to its path:

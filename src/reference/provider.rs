@@ -689,6 +689,21 @@ pub trait ReferenceProvider {
         true
     }
 
+    /// Whether `id`'s bases are a deposited sequence for that exact versioned
+    /// accession (a transcript FASTA record), not bases rebuilt from the genome
+    /// through an alignment or borrowed from another version.
+    ///
+    /// Bases rebuilt from the genome follow the genome wherever the deposited
+    /// transcript differs from it at a site the alignment does not record (a
+    /// substitution, which cdot does not carry), so they are not evidence for
+    /// the transcript's own codons. Callers that must check a claim about the
+    /// transcript's own bases (the web service's validation of an authored
+    /// transcript REF) require this. The default is `false`: a provider that cannot say where its
+    /// bases came from is not trusted for that.
+    fn has_deposited_transcript_sequence(&self, _id: &str) -> bool {
+        false
+    }
+
     /// Get genomic sequence for a contig/chromosome
     ///
     /// This is used for normalizing intronic variants which require access
@@ -713,6 +728,48 @@ pub trait ReferenceProvider {
     ) -> Result<String, FerroError> {
         Err(FerroError::GenomicReferenceNotAvailable {
             contig: contig.to_string(),
+            start,
+            end,
+        })
+    }
+
+    /// Read a complete genomic range from the exact requested sequence.
+    ///
+    /// `accession` identifies a genomic record, including its version when one
+    /// is supplied. Coordinates are 0-based, half-open `[start, end)`. A
+    /// supported lookup returns exactly `end - start` bases or an error; it must
+    /// not clamp an out-of-bounds range. Empty ranges within the named record,
+    /// including at its end, return an empty string.
+    ///
+    /// Implementations must not strip versions, substitute another assembly,
+    /// or use a primary-build chromosome alias for a versioned accession. A
+    /// synonym is permitted only when the provider can prove it denotes that
+    /// same sequence/version, not merely the same chromosome. Literal indexed
+    /// identifiers are sufficient; accepting aliases is not required. A bare
+    /// identifier such as `chr1` requests that literal record, not a particular
+    /// assembly. Callers needing assembly identity must pass its accession.
+    ///
+    /// Bounds must be checked against that same exact record's length, never
+    /// an alias-resolved length from [`Self::get_sequence_length`].
+    ///
+    /// For reads served from FASTA text, the built-in providers validate the whole
+    /// selected record on first exact access, including an empty probe. Successful
+    /// validation and deterministic integrity failures are cached; operational I/O
+    /// failures remain retryable. Backing files and index entries must remain stable
+    /// for the provider lifetime; cached validation is not a concurrent-mutation guard.
+    ///
+    /// This is an opt-in capability, independent of transcript exactness and
+    /// [`Self::has_genomic_data`]. The default safely declines even if the older,
+    /// potentially alias-resolving sequence methods would succeed. No fallback
+    /// to those methods may be used after an exact lookup fails.
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        Err(FerroError::GenomicReferenceNotAvailable {
+            contig: accession.to_string(),
             start,
             end,
         })
@@ -831,6 +888,86 @@ pub trait ReferenceProvider {
     }
 }
 
+/// Validate the strict half-open range required by exact genomic reads.
+pub(crate) fn validate_exact_genomic_range(
+    accession: &str,
+    start: u64,
+    end: u64,
+    length: u64,
+) -> Result<(), FerroError> {
+    if start > end || end > length {
+        return Err(FerroError::InvalidCoordinates {
+            msg: format!(
+                "Exact genomic range {accession}:{start}-{end} is outside length {length}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate indexed byte arithmetic and mapped/file bounds before an exact read.
+/// The caller has already validated a nonempty genomic range.
+pub(crate) fn validate_exact_fasta_layout(
+    start: u64,
+    end: u64,
+    offset: u64,
+    line_bases: u64,
+    line_bytes: u64,
+    file_length: u64,
+) -> Result<(), FerroError> {
+    exact_fasta_byte_span(start, end, offset, line_bases, line_bytes, file_length).map(|_| ())
+}
+
+/// Checked byte window through the last requested base, excluding its terminator.
+/// The caller has already checked a nonempty sequence range against its record.
+pub(crate) fn exact_fasta_byte_span(
+    start: u64,
+    end: u64,
+    offset: u64,
+    line_bases: u64,
+    line_bytes: u64,
+    file_length: u64,
+) -> Result<(u64, usize), FerroError> {
+    let invalid = || FerroError::Io {
+        msg: "Invalid FASTA index for exact genomic read".to_string(),
+    };
+    if line_bases == 0 || line_bytes < line_bases || start >= end {
+        return Err(invalid());
+    }
+    let position = |base: u64| {
+        (base / line_bases)
+            .checked_mul(line_bytes)
+            .and_then(|relative| offset.checked_add(relative))
+            .and_then(|position| position.checked_add(base % line_bases))
+            .filter(|&position| position < file_length)
+            .ok_or_else(invalid)
+    };
+    let first = position(start)?;
+    let last = position(end - 1)?;
+    let bytes = last
+        .checked_sub(first)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(invalid)?;
+    let bytes = usize::try_from(bytes).map_err(|_| invalid())?;
+    Ok((first, bytes))
+}
+
+/// Refuse truncated reads even when a backing reader tolerates short files.
+pub(crate) fn check_exact_genomic_read(
+    sequence: String,
+    expected: u64,
+) -> Result<String, FerroError> {
+    if sequence.len() as u64 != expected {
+        return Err(FerroError::Io {
+            msg: format!(
+                "Exact reference read returned {} bases, expected {expected}",
+                sequence.len()
+            ),
+        });
+    }
+    Ok(sequence)
+}
+
 /// Blanket implementation for `Arc<T>` where `T: ReferenceProvider + ?Sized`.
 ///
 /// Allows shared-ownership providers (used by `normalize_ferro_parallel`) to
@@ -870,6 +1007,10 @@ impl<T: ReferenceProvider + ?Sized> ReferenceProvider for std::sync::Arc<T> {
         (**self).has_transcript_version_exact(id)
     }
 
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        (**self).has_deposited_transcript_sequence(id)
+    }
+
     fn get_genomic_sequence(
         &self,
         contig: &str,
@@ -877,6 +1018,15 @@ impl<T: ReferenceProvider + ?Sized> ReferenceProvider for std::sync::Arc<T> {
         end: u64,
     ) -> Result<String, FerroError> {
         (**self).get_genomic_sequence(contig, start, end)
+    }
+
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        (**self).get_genomic_sequence_exact(accession, start, end)
     }
 
     fn has_genomic_data(&self) -> bool {
@@ -979,6 +1129,10 @@ impl<T: ReferenceProvider + ?Sized> ReferenceProvider for Box<T> {
         (**self).has_transcript_version_exact(id)
     }
 
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        (**self).has_deposited_transcript_sequence(id)
+    }
+
     fn get_genomic_sequence(
         &self,
         contig: &str,
@@ -986,6 +1140,15 @@ impl<T: ReferenceProvider + ?Sized> ReferenceProvider for Box<T> {
         end: u64,
     ) -> Result<String, FerroError> {
         (**self).get_genomic_sequence(contig, start, end)
+    }
+
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        (**self).get_genomic_sequence_exact(accession, start, end)
     }
 
     fn has_genomic_data(&self) -> bool {
