@@ -1635,10 +1635,11 @@ fn run_vcf_to_hgvs(
     }
 }
 
-/// `s` as a JSON string literal, quotes included. The `vcf-to-hgvs` JSON lines
-/// keep their hand-written layout so ordinary output is unchanged, but every
-/// string value goes through here: a `"` or `\` from the VCF or the annotation
-/// file used to produce a line that was not JSON (#2321).
+/// `s` as a JSON string literal, quotes included. The `--format json` lines
+/// of every subcommand keep their hand-written layout so ordinary output is
+/// unchanged, but every string value goes through here: a `"`, `\` or control
+/// character from the input or the annotation file used to produce a line that
+/// was not JSON (#2321, #2323).
 fn json_string(s: &str) -> String {
     serde_json::Value::from(s).to_string()
 }
@@ -1792,12 +1793,12 @@ fn run_hgvs_to_vcf(
             OutputFormat::Vcf => writeln!(handle, "{}", vcf).map_err(io_err),
             OutputFormat::Json => writeln!(
                 handle,
-                r#"{{"hgvs": "{}", "chrom": "{}", "pos": {}, "ref": "{}", "alt": "{}"}}"#,
-                v,
-                vcf.chrom,
+                r#"{{"hgvs": {}, "chrom": {}, "pos": {}, "ref": {}, "alt": {}}}"#,
+                json_string(v),
+                json_string(&vcf.chrom),
                 vcf.pos,
-                vcf.reference,
-                vcf.alternate.first().unwrap_or(&String::new())
+                json_string(&vcf.reference),
+                json_string(vcf.alternate.first().map_or("", String::as_str))
             )
             .map_err(io_err),
             OutputFormat::Text => writeln!(
@@ -2181,9 +2182,9 @@ fn run_normalize(
                     .iter()
                     .map(|w| {
                         format!(
-                            r#"{{"code":"{}","message":"{}"}}"#,
-                            w.error_type.code(),
-                            w.message.replace('"', "\\\"")
+                            r#"{{"code":{},"message":{}}}"#,
+                            json_string(w.error_type.code()),
+                            json_string(&w.message)
                         )
                     })
                     .collect();
@@ -2197,17 +2198,17 @@ fn run_normalize(
                     .iter()
                     .map(|w| {
                         format!(
-                            r#"{{"code":"{}","message":"{}"}}"#,
-                            w.code(),
-                            w.to_string().replace('"', "\\\"")
+                            r#"{{"code":{},"message":{}}}"#,
+                            json_string(w.code()),
+                            json_string(&w.to_string())
                         )
                     })
                     .collect();
                 writeln!(
                     out,
-                    r#"{{"input": "{}", "output": "{}", "status": "ok", "corrections": [{}], "warnings": [{}]}}"#,
-                    v,
-                    normalized,
+                    r#"{{"input": {}, "output": {}, "status": "ok", "corrections": [{}], "warnings": [{}]}}"#,
+                    json_string(v),
+                    json_string(&normalized.to_string()),
                     corrections.join(","),
                     warnings.join(",")
                 )
@@ -2608,17 +2609,17 @@ fn run_parse(
                     .iter()
                     .map(|w| {
                         format!(
-                            r#"{{"code":"{}","message":"{}"}}"#,
-                            w.error_type.code(),
-                            w.message.replace('"', "\\\"")
+                            r#"{{"code":{},"message":{}}}"#,
+                            json_string(w.error_type.code()),
+                            json_string(&w.message)
                         )
                     })
                     .collect();
                 writeln!(
                     out,
-                    r#"{{"input": "{}", "parsed": "{}", "status": "ok", "corrections": [{}]}}"#,
-                    v,
-                    parsed,
+                    r#"{{"input": {}, "parsed": {}, "status": "ok", "corrections": [{}]}}"#,
+                    json_string(v),
+                    json_string(&parsed.to_string()),
                     corrections.join(",")
                 )
                 .map_err(|e| FerroError::Io { msg: e.to_string() })?;
@@ -2881,8 +2882,10 @@ fn run_liftover(
                     "json" => {
                         writeln!(
                             handle,
-                            r#"{{"source": "{}:{}", "target": "{}:{}", "chain_id": {}}}"#,
-                            contig, pos, result.target_contig, result.target_pos, result.chain_id
+                            r#"{{"source": {}, "target": {}, "chain_id": {}}}"#,
+                            json_string(&format!("{}:{}", contig, pos)),
+                            json_string(&format!("{}:{}", result.target_contig, result.target_pos)),
+                            result.chain_id
                         )?;
                     }
                     _ => {
@@ -2897,8 +2900,9 @@ fn run_liftover(
                     "json" => {
                         writeln!(
                             handle,
-                            r#"{{"source": "{}:{}", "error": "{}"}}"#,
-                            contig, pos, e
+                            r#"{{"source": {}, "error": {}}}"#,
+                            json_string(&format!("{}:{}", contig, pos)),
+                            json_string(&e.to_string())
                         )?;
                     }
                     _ => {
@@ -2972,8 +2976,9 @@ fn run_describe(
                 "json" => {
                     writeln!(
                         handle,
-                        r#"{{"reference": "{}", "observed": "{}", "hgvs": [], "message": "No variants detected"}}"#,
-                        ref_seq, obs_seq
+                        r#"{{"reference": {}, "observed": {}, "hgvs": [], "message": "No variants detected"}}"#,
+                        json_string(ref_seq),
+                        json_string(obs_seq)
                     )?;
                 }
                 _ => {
@@ -2983,11 +2988,8 @@ fn run_describe(
         } else {
             match format {
                 "json" => {
-                    let hgvs_array: Vec<String> = result
-                        .hgvs_strings
-                        .iter()
-                        .map(|s| format!("\"{}\"", s))
-                        .collect();
+                    let hgvs_array: Vec<String> =
+                        result.hgvs_strings.iter().map(|s| json_string(s)).collect();
                     writeln!(
                         handle,
                         r#"{{"reference_length": {}, "observed_length": {}, "variants": {}, "hgvs": [{}]}}"#,
@@ -3195,14 +3197,14 @@ fn run_effect(
                 let consequences: Vec<String> = effect
                     .consequences
                     .iter()
-                    .map(|c| format!("\"{}\"", c.so_term()))
+                    .map(|c| json_string(c.so_term()))
                     .collect();
                 writeln!(
                     handle,
-                    r#"{{"variant": "{}", "consequences": [{}], "impact": "{}", "is_high_impact": {}}}"#,
-                    v,
+                    r#"{{"variant": {}, "consequences": [{}], "impact": {}, "is_high_impact": {}}}"#,
+                    json_string(v),
                     consequences.join(", "),
-                    effect.impact,
+                    json_string(&effect.impact.to_string()),
                     effect.is_high_impact()
                 )?;
             }
@@ -3316,19 +3318,19 @@ fn run_backtranslate(
                     .iter()
                     .map(|c| {
                         format!(
-                            r#"{{"ref_codon": "{}", "alt_codon": "{}", "position": {}}}"#,
-                            c.ref_codon,
-                            c.alt_codon,
+                            r#"{{"ref_codon": {}, "alt_codon": {}, "position": {}}}"#,
+                            json_string(&c.ref_codon.to_string()),
+                            json_string(&c.alt_codon.to_string()),
                             c.changed_positions.first().unwrap_or(&0)
                         )
                     })
                     .collect();
                 writeln!(
                     handle,
-                    r#"{{"variant": "{}", "ref_aa": "{}", "alt_aa": "{}", "codon_changes": [{}]}}"#,
-                    label,
-                    ref_aa,
-                    alt_aa,
+                    r#"{{"variant": {}, "ref_aa": {}, "alt_aa": {}, "codon_changes": [{}]}}"#,
+                    json_string(label),
+                    json_string(&ref_aa.to_string()),
+                    json_string(&alt_aa.to_string()),
                     codon_changes.join(", ")
                 )?;
             }
@@ -3675,8 +3677,13 @@ fn run_generate(
         "json" => {
             writeln!(
                 handle,
-                r#"{{"hgvs": "{}", "accession": "{}", "coord": "{}", "type": "{}", "position": {}, "valid": {}}}"#,
-                hgvs, accession, coord, variant_type, pos, is_valid
+                r#"{{"hgvs": {}, "accession": {}, "coord": {}, "type": {}, "position": {}, "valid": {}}}"#,
+                json_string(&hgvs),
+                json_string(accession),
+                json_string(coord),
+                json_string(variant_type),
+                pos,
+                is_valid
             )?;
         }
         _ => {
