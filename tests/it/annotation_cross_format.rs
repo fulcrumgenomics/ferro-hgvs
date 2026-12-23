@@ -1507,3 +1507,58 @@ fn position_overflow_passes_through_identically_across_formats() {
         }
     }
 }
+
+/// Genomic contig identity and exact-version refusal are independent of the
+/// annotation format supplying the converter's transcript context.
+#[test]
+fn unknown_refseq_contigs_keep_exact_identity_across_formats() {
+    use ferro_hgvs::vcf::HgvsToVcfConverter;
+    use ferro_hgvs::{parse_hgvs, FerroError, MultiFastaProvider};
+
+    let (gff, gtf) = two_exon_coding_transcript_files();
+    let (db_gff, _) = load_annotations(gff.path(), &LoaderConfig::new()).unwrap();
+    let (db_gtf, _) = load_annotations(gtf.path(), &LoaderConfig::new()).unwrap();
+    for (accession, sibling) in [
+        ("NC_007112.7", "NC_007112.8"),
+        ("NT_167244.2", "NT_167244.3"),
+        ("NW_003315947.1", "NW_003315947.2"),
+    ] {
+        let exact = super::issue_2342_exact_genomic_reference::indexed_reference(&[
+            (accession, "GGAATTCC"),
+            (sibling, "AACCGGTT"),
+        ]);
+        let only_sibling =
+            super::issue_2342_exact_genomic_reference::indexed_reference(&[(sibling, "AACCGGTT")]);
+        let exact_provider = MultiFastaProvider::from_directory(exact.path()).unwrap();
+        let sibling_provider = MultiFastaProvider::from_directory(only_sibling.path()).unwrap();
+        let variant = parse_hgvs(&format!("{accession}:g.3_4del")).unwrap();
+        for db in [&db_gff, &db_gtf] {
+            let transcript = db.get("NM_000001.1").expect("transcript loaded");
+            let record = HgvsToVcfConverter::new(transcript, &exact_provider)
+                .convert(&variant)
+                .unwrap()
+                .record;
+            assert_eq!(record.chrom, accession);
+            assert_eq!(record.pos, 2);
+            assert_eq!(record.reference, "GAA");
+            assert_eq!(record.alternate, vec!["G".to_string()]);
+            let start = record.pos as usize - 1;
+            let source = "GGAATTCC";
+            assert_eq!(
+                format!(
+                    "{}{}{}",
+                    &source[..start],
+                    record.alternate[0],
+                    &source[start + record.reference.len()..]
+                ),
+                "GGTTCC",
+                "deleting positions 3-4 must remove the two A bases"
+            );
+            let refused = HgvsToVcfConverter::new(transcript, &sibling_provider).convert(&variant);
+            assert!(
+                matches!(&refused, Err(FerroError::GenomicReferenceNotAvailable { contig, .. }) if contig == accession),
+                "{accession}: {refused:?}"
+            );
+        }
+    }
+}
