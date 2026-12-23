@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/fulcrumgenomics/ferro-hgvs/compare/v1.1.0...v1.2.0) - 2026-12-23
+
+### Representation changes
+
+- *(normalize)* make the ruled partitioner the shipped default ([#2225](https://github.com/fulcrumgenomics/ferro-hgvs/pull/2225))
+- *(vcf)* write transcript IDs as loaded in c./n. output ([#2347](https://github.com/fulcrumgenomics/ferro-hgvs/pull/2347))
+- *(vcf)* write intronic c./n. annotations on the genomic reference ([#2345](https://github.com/fulcrumgenomics/ferro-hgvs/pull/2345))
+- *(vcf)* classify intronic CONSEQUENCE from typed offsets on VEP's splice-region ladder ([#2338](https://github.com/fulcrumgenomics/ferro-hgvs/pull/2338))
+
+### Fixed
+
+- *(vcf)* keep every VCF column on annotate-vcf input ([#2339](https://github.com/fulcrumgenomics/ferro-hgvs/pull/2339))
+
 ## [1.0.0](https://github.com/fulcrumgenomics/ferro-hgvs/compare/v0.17.2...v1.0.0) - 2026-08-25
 
 ### Added
