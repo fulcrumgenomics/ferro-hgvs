@@ -10,8 +10,7 @@ use crate::hgvs::edit::NaEdit;
 use crate::hgvs::variant::{CdsVariant, GenomeVariant, HgvsVariant};
 use crate::project::accession::parse_accession;
 use crate::reference::transcript::GenomeBuild as LibGenomeBuild;
-use crate::reference::{Strand, Transcript};
-use crate::service::handlers::tx_position::resolve_tx_start;
+use crate::reference::Transcript;
 use crate::service::{
     server::AppState,
     types::{
@@ -57,9 +56,11 @@ pub async fn vcf_to_hgvs(
     };
 
     // Convert VCF to HGVS. The work grows with the allele lengths and the
-    // transcript's exon count, so it runs off the async executor, as parsing
-    // does in `hgvs_to_vcf`.
+    // transcript's exon count, and a build-aware lookup may materialize a
+    // deferred reference from disk, so it runs off the async executor, as
+    // parsing does in `hgvs_to_vcf`.
     let cdot = state.cdot.clone();
+    let reference = state.reference.clone();
     let (hgvs_g, hgvs_c, hgvs_p, error) = tokio::task::spawn_blocking(move || {
         convert_vcf_to_hgvs(
             &request.chrom,
@@ -68,7 +69,10 @@ pub async fn vcf_to_hgvs(
             &request.alt,
             &request.build,
             request.transcript.as_deref(),
-            cdot.as_ref(),
+            VcfSources {
+                cdot: cdot.as_ref(),
+                reference: reference.as_ref(),
+            },
         )
     })
     .await
@@ -104,34 +108,84 @@ pub async fn hgvs_to_vcf(
         ));
     }
 
-    // Parse the input HGVS
     let hgvs_str = request.hgvs.clone();
-    let parse_result =
-        tokio::task::spawn_blocking(move || crate::hgvs::parser::parse_hgvs_lenient(&hgvs_str))
-            .await
-            .map_err(super::blocking_task_error)?;
+    let build = request.build;
+    // Parsing, transcript lookup, projection and reference reads all run off the
+    // async executor. Provider errors are never returned verbatim to clients.
+    let (vcf, error) = tokio::task::spawn_blocking(move || match parse_hgvs_for_vcf(&hgvs_str) {
+        Ok(variant) => convert_hgvs_to_vcf(
+            &variant,
+            &build,
+            state.cdot.as_ref(),
+            state.reference.as_ref(),
+        ),
+        Err(e) => (None, Some(format!("Failed to parse input: {}", e))),
+    })
+    .await
+    .map_err(super::blocking_task_error)?;
 
-    let elapsed_ms = start.elapsed().as_millis() as u64;
+    Ok(Json(HgvsToVcfResponse {
+        input: request.hgvs,
+        vcf,
+        error,
+        processing_time_ms: start.elapsed().as_millis() as u64,
+    }))
+}
 
-    match parse_result {
-        Ok(result) => {
-            let (vcf, error) =
-                convert_hgvs_to_vcf(&result.result, &request.build, state.cdot.as_ref());
+/// Preserve point-NoRef edit intent while retaining all other lenient repairs.
+fn parse_hgvs_for_vcf(input: &str) -> Result<crate::hgvs::variant::HgvsVariant, crate::FerroError> {
+    use crate::error_handling::{ErrorConfig, ErrorOverride, ErrorType};
+    use crate::hgvs::{edit::NaEdit, variant::HgvsVariant};
 
-            Ok(Json(HgvsToVcfResponse {
-                input: request.hgvs,
-                vcf,
-                error,
-                processing_time_ms: elapsed_ms,
-            }))
+    let config = || {
+        ErrorConfig::lenient()
+            .with_override(ErrorType::DelExplicitSeq, ErrorOverride::Accept)
+            .with_override(ErrorType::DupExplicitSeq, ErrorOverride::Accept)
+    };
+    let parsed = crate::hgvs::parser::parse_hgvs_with_config(input, config())?;
+    if parsed
+        .warnings
+        .iter()
+        .any(|warning| warning.error_type == ErrorType::OldSubstitutionSyntax)
+    {
+        // W3003 rewrites even point >X to delinsX. Retain the typed NoRef
+        // candidate so exact substitution checks cannot be bypassed by that repair.
+        if let Ok(candidate) = crate::hgvs::parser::parse_hgvs_with_config(
+            input,
+            config().with_override(ErrorType::OldSubstitutionSyntax, ErrorOverride::Accept),
+        ) {
+            let (edit, point) = match &candidate.result {
+                HgvsVariant::Genome(v) => (
+                    &v.loc_edit.edit,
+                    !v.loc_edit.location.has_complex_boundaries()
+                        && v.loc_edit.location.start == v.loc_edit.location.end,
+                ),
+                HgvsVariant::Cds(v) => (
+                    &v.loc_edit.edit,
+                    !v.loc_edit.location.has_complex_boundaries()
+                        && v.loc_edit.location.start == v.loc_edit.location.end,
+                ),
+                HgvsVariant::Tx(v) => (
+                    &v.loc_edit.edit,
+                    !v.loc_edit.location.has_complex_boundaries()
+                        && v.loc_edit.location.start == v.loc_edit.location.end,
+                ),
+                _ => return Ok(parsed.result),
+            };
+            if point && matches!(edit.inner(), Some(NaEdit::SubstitutionNoRef { .. })) {
+                return Ok(candidate.result);
+            }
         }
-        Err(e) => Ok(Json(HgvsToVcfResponse {
-            input: request.hgvs,
-            vcf: None,
-            error: Some(format!("Failed to parse input: {}", e)),
-            processing_time_ms: elapsed_ms,
-        })),
     }
+    Ok(parsed.result)
+}
+
+/// The optional data a VCF-to-HGVS conversion reads: cdot for transcript
+/// notation and the reference for checking an insertion's right flank.
+#[derive(Clone, Copy, Default)]
+struct VcfSources<'a> {
+    cdot: Option<&'a Arc<CdotMapper>>,
+    reference: Option<&'a Arc<dyn crate::reference::ReferenceProvider + Send + Sync>>,
 }
 
 /// Convert VCF fields to HGVS notation
@@ -144,6 +198,9 @@ pub async fn hgvs_to_vcf(
 /// A record the library refuses (a reserved or symbolic ALT such as `*` or
 /// `<DEL>`, more than one ALT, a non-nucleotide base, a position that would
 /// overflow) comes back with no g. and the reason in the error.
+///
+/// An insertion after the last base of a contig the configured reference
+/// holds has no right flank, so its g. is the replaced REF span instead.
 fn convert_vcf_to_hgvs(
     chrom: &str,
     pos: u64,
@@ -151,17 +208,19 @@ fn convert_vcf_to_hgvs(
     alt: &str,
     build: &GenomeBuild,
     transcript: Option<&str>,
-    cdot: Option<&Arc<CdotMapper>>,
+    sources: VcfSources<'_>,
 ) -> (
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
 ) {
-    // The service names the genomic reference from its own contig table, as it
-    // always has. The library's alias table does not accept every name this one
-    // does (`M`, `chrMT`), so it is not consulted for the accession.
-    let accession = match get_refseq_accession(chrom, build) {
+    let VcfSources { cdot, reference } = sources;
+    // The service names the genomic reference from its own contig vocabulary
+    // (which accepts `M` and `chrMT`, unlike the library's alias table alone),
+    // plus the build's own accessions and the typed labels reverse conversion
+    // emits.
+    let accession = match resolve_service_contig(chrom, build) {
         Some(acc) => acc,
         None => {
             return (
@@ -187,6 +246,18 @@ fn convert_vcf_to_hgvs(
         );
     }
 
+    // A non-empty REF names reference bases, so it must be literal before the
+    // builder matches any padding against it (a chromosome-start deletion is
+    // padded with the base after it).
+    if !ref_allele.is_empty() && !crate::vcf::all_vcf_bases(ref_allele) {
+        return (
+            None,
+            None,
+            None,
+            Some("REF must contain only literal nucleotide bases (A, C, G, T, N)".to_string()),
+        );
+    }
+
     // The edit and interval are the ones `vcf_to_genomic_hgvs` builds.
     let loc_edit = match genomic_loc_edit(chrom, pos, ref_allele, alt) {
         Ok(loc_edit) => loc_edit,
@@ -196,12 +267,32 @@ fn convert_vcf_to_hgvs(
         loc_edit.location.start.inner().map(|p| p.base),
         loc_edit.location.end.inner().map(|p| p.base),
     );
-    let hgvs_g = GenomeVariant {
-        accession: parse_accession(&accession),
-        gene_symbol: None,
-        loc_edit,
-    }
-    .to_string();
+    // An insertion needs a base on each side. When the configured reference
+    // shows the contig ends at its left flank, keep the replaced REF span
+    // instead, which the reverse conversion accepts on the same reference.
+    // Without a readable contig the right flank cannot be checked, and the
+    // insertion is kept.
+    let past_contig_end = matches!(loc_edit.edit.inner(), Some(NaEdit::Insertion { .. }))
+        && span.0.is_some_and(|flank| {
+            reference.is_some_and(|provider| contig_ends_at(provider.as_ref(), &accession, flank))
+        });
+    let hgvs_g = if past_contig_end {
+        // The insertion was built from this REF, so its last base is
+        // representable.
+        let ref_end = pos + (ref_allele.len() as u64).saturating_sub(1);
+        if ref_end == pos {
+            format!("{accession}:g.{pos}delins{alt}")
+        } else {
+            format!("{accession}:g.{pos}_{ref_end}delins{alt}")
+        }
+    } else {
+        GenomeVariant {
+            accession: parse_accession(&accession),
+            gene_symbol: None,
+            loc_edit,
+        }
+        .to_string()
+    };
 
     // c. and p. notation require transcript mapping
     let (hgvs_c, hgvs_p, tx_error) = match (transcript, span) {
@@ -632,337 +723,1115 @@ fn protein_position(
     Some(format!("{}:p.{}", prot_acc, prot_position))
 }
 
-/// Convert parsed HGVS to VCF record
+/// Whether the configured reference holds `accession` and its last base is
+/// `pos` (1-based), so no base follows it.
+fn contig_ends_at<P: crate::reference::ReferenceProvider + ?Sized>(
+    provider: &P,
+    accession: &str,
+    pos: u64,
+) -> bool {
+    let Some(next) = pos.checked_add(1) else {
+        return false;
+    };
+    provider.get_genomic_sequence_exact(accession, 0, 0).is_ok()
+        && provider
+            .get_genomic_sequence_exact(accession, pos.saturating_sub(1), pos)
+            .is_ok()
+        && matches!(
+            provider.get_genomic_sequence_exact(accession, pos, next),
+            Err(crate::FerroError::InvalidCoordinates { .. })
+        )
+}
+
+/// Select a transcript without substituting a sibling for an explicit version.
+fn service_transcript_on_build<'a>(
+    cdot: &'a CdotMapper,
+    transcript_id: &str,
+    build: &GenomeBuild,
+) -> Option<&'a crate::data::cdot::CdotTranscript> {
+    let versioned = transcript_id.rsplit_once('.').is_some_and(|(_, version)| {
+        !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    if versioned {
+        cdot.get_transcript_on_build_exact(transcript_id, build.as_str())
+    } else {
+        cdot.get_transcript_on_build(transcript_id, build.as_str())
+    }
+}
+
+/// Convert through the library's genomic record builder, projecting c./n. edits
+/// first so both interval endpoints and the edit are in genomic strand order.
 fn convert_hgvs_to_vcf(
     variant: &crate::hgvs::variant::HgvsVariant,
     build: &GenomeBuild,
     cdot: Option<&Arc<CdotMapper>>,
+    reference: Option<&Arc<dyn crate::reference::ReferenceProvider + Send + Sync>>,
 ) -> (Option<VcfRecord>, Option<String>) {
-    match variant {
-        HgvsVariant::Genome(v) => {
-            // Extract chromosome from accession
-            let chrom = extract_chromosome_from_accession(&v.accession.to_string());
-
-            // Extract position and alleles from the edit
-            if let Some(edit) = v.loc_edit.edit.inner() {
-                let (pos, ref_allele, alt) = extract_vcf_fields(edit, &v.loc_edit.location);
-
-                if let (Some(pos), Some(ref_a), Some(alt_a)) = (pos, ref_allele, alt) {
-                    return (
-                        Some(VcfRecord {
-                            chrom,
-                            pos,
-                            ref_allele: ref_a,
-                            alt: alt_a,
-                            build: build.as_str().to_string(),
-                        }),
-                        None,
-                    );
-                }
-            }
-
-            (
-                None,
-                Some("Could not extract VCF fields from variant".to_string()),
-            )
-        }
-        HgvsVariant::Cds(v) => {
-            // c. variant - need coordinate conversion to g.
-            let accession = v.accession.to_string();
-            convert_cds_to_vcf(&accession, &v.loc_edit, build, cdot)
-        }
-        HgvsVariant::Tx(v) => {
-            // n. variant - need coordinate conversion to g.
-            let accession = v.accession.to_string();
-            convert_tx_to_vcf(&accession, &v.loc_edit, build, cdot)
-        }
-        _ => (
-            None,
-            Some("VCF conversion is only supported for g., c., and n. variants".to_string()),
-        ),
+    match reference_backed_vcf(variant, build, cdot, reference) {
+        Ok(record) => (Some(record), None),
+        Err(error) => (None, Some(error)),
     }
 }
 
-/// Convert c. variant to VCF via coordinate mapping
-///
-/// Handles both exonic and intronic variants:
-/// - Exonic: c.350C>T - position within CDS
-/// - Intronic: c.117-2del - position 2 bases into intron before exon position 117
-fn convert_cds_to_vcf(
-    transcript_id: &str,
-    loc_edit: &crate::hgvs::variant::LocEdit<
-        crate::hgvs::interval::CdsInterval,
-        crate::hgvs::edit::NaEdit,
-    >,
+/// Keep provider diagnostics (which can contain server paths) in server logs.
+fn vcf_conversion_error(error: crate::error::FerroError) -> String {
+    use crate::error::FerroError;
+    tracing::debug!(error = %error, "HGVS to VCF conversion declined");
+    match error {
+        FerroError::ReferenceNotFound { .. }
+        | FerroError::GenomicReferenceNotAvailable { .. }
+        | FerroError::Io { .. } =>
+            "Reference sequence or transcript unavailable for HGVS to VCF conversion".to_string(),
+        FerroError::InvalidCoordinates { .. } =>
+            "HGVS coordinates cannot be represented as a VCF record".to_string(),
+        FerroError::ReferenceMismatch { .. } =>
+            "Authored reference bases do not match the selected reference".to_string(),
+        FerroError::UnsupportedProjection { reason } if reason == UNDEPOSITED_TRANSCRIPT_REFERENCE => {
+            reason
+        }
+        _ => "HGVS description cannot be converted to a single VCF record with the available reference data".to_string(),
+    }
+}
+
+/// Why an authored transcript REF is declined when the reference has no
+/// deposited sequence for the transcript: bases rebuilt from the genome follow
+/// the genome, so matching them does not check the transcript's own bases.
+const UNDEPOSITED_TRANSCRIPT_REFERENCE: &str = "Authored transcript reference bases cannot be checked: the reference has no deposited sequence for this transcript version";
+
+/// Request-scoped sequence policy for the raw transcript-to-genome projection.
+/// Realignment keeps its transcript reads, but every genomic read uses the
+/// selected placement's exact accession. Length-based fallbacks remain disabled.
+#[derive(Clone)]
+struct ExactProjectionReference {
+    inner: Arc<dyn crate::reference::ReferenceProvider + Send + Sync>,
+    contig: String,
+    accession: String,
+    transcript: String,
+    transcript_source: Option<Arc<crate::reference::Transcript>>,
+    read_failure: Arc<std::sync::Mutex<Option<crate::FerroError>>>,
+}
+
+impl ExactProjectionReference {
+    fn unavailable(error: &crate::FerroError) -> bool {
+        matches!(
+            error,
+            crate::FerroError::ReferenceNotFound { .. }
+                | crate::FerroError::GenomicReferenceNotAvailable { .. }
+        )
+    }
+
+    /// Bound realignment slices before calling providers that may allocate the
+    /// entire interval. Retain the refusal like any other integrity failure.
+    fn check_read_range(start: u64, end: u64) -> Result<(), crate::FerroError> {
+        let length =
+            end.checked_sub(start)
+                .ok_or_else(|| crate::FerroError::InvalidCoordinates {
+                    msg: "Projection reference range is reversed".to_string(),
+                })?;
+        if length > MAX_VCF_REFERENCE_SPAN {
+            return Err(crate::FerroError::ConversionError {
+                msg: format!("Projection reference read exceeds the service limit of {MAX_VCF_REFERENCE_SPAN} bases"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Optional realignment swallows provider errors. Retain them across provider
+    /// clones so the service checks integrity before using the mapped coordinate.
+    fn observe_read(
+        &self,
+        result: Result<String, crate::FerroError>,
+        start: u64,
+        end: u64,
+    ) -> Result<String, crate::FerroError> {
+        let result = end
+            .checked_sub(start)
+            .ok_or_else(|| crate::FerroError::InvalidCoordinates {
+                msg: "Projection reference range is reversed".to_string(),
+            })
+            .and_then(|expected| {
+                result.and_then(|sequence| {
+                    crate::reference::provider::check_exact_genomic_read(sequence, expected)
+                })
+            });
+        if let Err(error) = &result {
+            let mut failure = self
+                .read_failure
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A later missing-data error must not erase a hard/integrity error.
+            if failure.as_ref().is_none_or(Self::unavailable) {
+                *failure = Some(error.clone());
+            }
+        }
+        result
+    }
+
+    fn check_projection_reads(&self, authored_substitution: bool) -> Result<(), crate::FerroError> {
+        let failure = self
+            .read_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(error) = failure else {
+            return Ok(());
+        };
+        if authored_substitution && Self::unavailable(&error) {
+            // Empty exact ranges are supported even at record boundaries. A
+            // refusal here means exact access is unavailable (not necessarily
+            // physical absence). A present exact record with missing exon data
+            // must refuse, even though its smaller allele reads could succeed.
+            match self.inner.get_genomic_sequence_exact(&self.accession, 0, 0) {
+                Err(unavailable) if Self::unavailable(&unavailable) => return Ok(()),
+                Err(other) => return Err(other),
+                Ok(_) => {}
+            }
+        }
+        Err(error)
+    }
+}
+
+impl crate::reference::ReferenceProvider for ExactProjectionReference {
+    fn get_transcript(
+        &self,
+        id: &str,
+    ) -> Result<Arc<crate::reference::Transcript>, crate::FerroError> {
+        if id == self.transcript {
+            if let Some(source) = &self.transcript_source {
+                return Ok(source.clone());
+            }
+        }
+        self.inner.get_transcript(id)
+    }
+
+    fn get_sequence(&self, id: &str, start: u64, end: u64) -> Result<String, crate::FerroError> {
+        if id == self.transcript {
+            let result =
+                Self::check_read_range(start, end).and_then(|()| match &self.transcript_source {
+                    Some(source) => bound_transcript_sequence(source, start, end),
+                    None => self.inner.get_sequence(id, start, end),
+                });
+            self.observe_read(result, start, end)
+        } else {
+            self.get_genomic_sequence(id, start, end)
+        }
+    }
+
+    fn get_genomic_sequence(
+        &self,
+        contig: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, crate::FerroError> {
+        let result = if contig != self.contig && contig != self.accession {
+            Err(crate::FerroError::GenomicReferenceNotAvailable {
+                contig: contig.to_string(),
+                start,
+                end,
+            })
+        } else {
+            Self::check_read_range(start, end).and_then(|()| {
+                self.inner
+                    .get_genomic_sequence_exact(&self.accession, start, end)
+            })
+        };
+        self.observe_read(result, start, end)
+    }
+
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, crate::FerroError> {
+        self.get_genomic_sequence(accession, start, end)
+    }
+
+    fn has_genomic_data(&self) -> bool {
+        // The exact API is independent of the legacy capability flag.
+        true
+    }
+
+    fn has_transcript_version_exact(&self, id: &str) -> bool {
+        self.inner.has_transcript_version_exact(id)
+    }
+
+    fn genomic_placement(
+        &self,
+        parent: &crate::hgvs::variant::Accession,
+    ) -> Option<crate::reference::GenomicPlacement> {
+        self.inner.genomic_placement(parent)
+    }
+
+    fn genomic_placement_on_build(
+        &self,
+        parent: &crate::hgvs::variant::Accession,
+        build: Option<&str>,
+    ) -> Option<crate::reference::GenomicPlacement> {
+        self.inner.genomic_placement_on_build(parent, build)
+    }
+
+    fn infer_genome_build(
+        &self,
+        accession: &crate::hgvs::variant::Accession,
+    ) -> Option<&'static str> {
+        self.inner.infer_genome_build(accession)
+    }
+}
+
+/// Bound reference-dependent service records; the public library is unrestricted.
+const MAX_VCF_REFERENCE_SPAN: u64 = 1_000_000;
+
+/// Reject oversized genomic intervals before allele reads or response allocation.
+fn check_vcf_reference_span(variant: &crate::hgvs::variant::GenomeVariant) -> Result<(), String> {
+    let interval = &variant.loc_edit.location;
+    let span = interval
+        .start
+        .inner()
+        .zip(interval.end.inner())
+        .and_then(|(start, end)| end.base.checked_sub(start.base)?.checked_add(1));
+    if span.is_some_and(|span| span > MAX_VCF_REFERENCE_SPAN) {
+        return Err(format!(
+            "HGVS allele span exceeds the service limit of {MAX_VCF_REFERENCE_SPAN} bases"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate genomic-frame SNP claims, or recover the target REF after source validation.
+/// An unavailable exact capability remains optional; a present but broken record does not.
+fn validate_authored_substitution<P: crate::reference::ReferenceProvider + ?Sized>(
+    variant: &mut crate::hgvs::variant::GenomeVariant,
+    accession: &str,
+    provider: &P,
+    source_validated: bool,
+) -> Result<(), crate::FerroError> {
+    use crate::reference::provider::check_exact_genomic_read;
+    let Some(crate::hgvs::edit::NaEdit::Substitution {
+        reference,
+        alternative,
+    }) = variant.loc_edit.edit.inner()
+    else {
+        return Ok(());
+    };
+    // A same-base substitution names no change. Refuse it before a REF checked
+    // in the transcript frame is replaced by the genome base, which can differ
+    // from the ALT and would otherwise emit a changed record.
+    if reference == alternative {
+        return Err(crate::FerroError::ConversionError {
+            msg: "Exact substitution must change the reference allele".to_string(),
+        });
+    }
+    let authored = reference.to_string();
+    let position = variant
+        .loc_edit
+        .location
+        .start
+        .inner()
+        .map(|position| position.base)
+        .ok_or_else(|| crate::FerroError::InvalidCoordinates {
+            msg: "Authored substitution has no exact position".to_string(),
+        })?;
+    let start = position
+        .checked_sub(1)
+        .ok_or_else(|| crate::FerroError::InvalidCoordinates {
+            msg: "Authored substitution position must be positive".to_string(),
+        })?;
+    match provider
+        .get_genomic_sequence_exact(accession, start, position)
+        .and_then(|sequence| check_exact_genomic_read(sequence, 1))
+    {
+        Ok(sequence) => {
+            if source_validated {
+                use crate::hgvs::edit::{Base, NaEdit};
+                let reference = sequence
+                    .chars()
+                    .next()
+                    .and_then(Base::from_char)
+                    .ok_or_else(|| crate::FerroError::Io {
+                        msg: "Exact substitution reference is not a nucleotide".to_string(),
+                    })?;
+                // The authored REF was checked in the transcript frame. Recover
+                // the target allele here without authenticating it in that frame.
+                variant.loc_edit.edit = variant.loc_edit.edit.map_ref(|edit| match edit {
+                    NaEdit::Substitution { alternative, .. } => NaEdit::Substitution {
+                        reference,
+                        alternative: *alternative,
+                    },
+                    _ => unreachable!("only substitutions materialize a target REF"),
+                });
+                Ok(())
+            } else if sequence.eq_ignore_ascii_case(&authored) {
+                Ok(())
+            } else {
+                Err(crate::FerroError::ReferenceMismatch {
+                    location: format!("{accession}:g.{position}"),
+                    expected: sequence,
+                    found: authored,
+                })
+            }
+        }
+        // A REF checked in the transcript frame says nothing about the genome
+        // base, which can differ; the VCF REF must then be read.
+        Err(error) if source_validated => Err(error),
+        Err(error) if ExactProjectionReference::unavailable(&error) => {
+            // A successful empty probe proves this record is present: its missing
+            // requested base cannot be treated as unavailable optional data.
+            match provider
+                .get_genomic_sequence_exact(accession, 0, 0)
+                .and_then(|sequence| check_exact_genomic_read(sequence, 0))
+            {
+                Err(missing) if ExactProjectionReference::unavailable(&missing) => Ok(()),
+                Err(hard) => Err(hard),
+                Ok(_) => Err(error),
+            }
+        }
+        Err(hard) => Err(hard),
+    }
+}
+
+/// Select source metadata using the request build without inventing a chromosome.
+fn lookup_transcript_for_build<P: crate::reference::ReferenceProvider + ?Sized>(
+    input: &crate::hgvs::variant::HgvsVariant,
+    build: &GenomeBuild,
+    provider: &P,
+) -> Result<Arc<crate::reference::Transcript>, crate::FerroError> {
+    use crate::hgvs::variant::{Accession, HgvsVariant};
+    let mut lookup = input.clone();
+    let accession = match &mut lookup {
+        HgvsVariant::Cds(v) => &mut v.accession,
+        HgvsVariant::Tx(v) => &mut v.accession,
+        _ => unreachable!("transcript-only lookup"),
+    };
+    let parent = accession
+        .genomic_context
+        .get_or_insert_with(|| Box::new(Accession::new("", "", None)));
+    if parent.assembly.is_none() && provider.infer_genome_build(parent).is_none() {
+        parent.assembly = Some(build.as_str().into());
+    }
+    provider.get_transcript_for_variant(&lookup)
+}
+
+/// An inferred genomic copy or inverse must preserve the complete source span.
+struct SourceEquivalence {
+    bases: String,
+    operation: &'static str,
+}
+
+/// Source record pinned to the mapper selection for validation and realignment.
+struct BoundTranscriptSource {
+    transcript: Arc<crate::reference::Transcript>,
+    equivalence: Option<SourceEquivalence>,
+    substitution_validated: bool,
+}
+
+/// Read only the selected record's embedded sequence, never a fresh alias lookup.
+fn bound_transcript_sequence(
+    transcript: &crate::reference::Transcript,
+    start: u64,
+    end: u64,
+) -> Result<String, crate::FerroError> {
+    use crate::FerroError;
+    ExactProjectionReference::check_read_range(start, end)?;
+    let sequence = transcript
+        .sequence
+        .as_ref()
+        .ok_or_else(|| FerroError::ReferenceNotFound {
+            id: transcript.id.clone(),
+        })?;
+    let invalid = || FerroError::InvalidCoordinates {
+        msg: "Source transcript range is outside the bound sequence".to_string(),
+    };
+    let start = usize::try_from(start).map_err(|_| invalid())?;
+    let end = usize::try_from(end).map_err(|_| invalid())?;
+    let bases = sequence.get(start..end).ok_or_else(invalid)?;
+    if bases
+        .bytes()
+        .any(|byte| crate::sequence::complement_base(byte).is_none())
+    {
+        return Err(FerroError::Io {
+            msg: "Bound source transcript contains an unsupported nucleotide byte".to_string(),
+        });
+    }
+    Ok(bases.to_string())
+}
+
+/// Validate and consume bounded exonic transcript claims before genomic projection.
+/// Bind the selected source through realignment; inferred copies and inverses also
+/// require complete source/target equivalence in genomic orientation.
+fn prepare_transcript_source_edit<P: crate::reference::ReferenceProvider + ?Sized>(
+    input: &mut crate::hgvs::variant::HgvsVariant,
+    build: &GenomeBuild,
+    provider: &P,
+    mapper: &CdotMapper,
+    selected: &crate::data::cdot::CdotTranscript,
+    provider_selection: Option<Arc<crate::reference::Transcript>>,
+) -> Result<Option<BoundTranscriptSource>, crate::FerroError> {
+    use crate::hgvs::edit::NaEdit;
+    use crate::hgvs::variant::HgvsVariant;
+    use crate::reference::provider::check_exact_genomic_read;
+    use crate::FerroError;
+
+    let (accession, edit) = match &*input {
+        HgvsVariant::Cds(v) => (&v.accession, &v.loc_edit.edit),
+        HgvsVariant::Tx(v) => (&v.accession, &v.loc_edit.edit),
+        _ => unreachable!("transcript-only source validation"),
+    };
+    // An explicit genomic parent supplies the reference frame, including introns.
+    // Its transformed payload remains subject to the exact genomic builder check.
+    if accession.genomic_context.is_some() {
+        return Ok(None);
+    }
+    let Some(source_edit) = edit.inner() else {
+        return Ok(None);
+    };
+    if !matches!(
+        source_edit,
+        NaEdit::Deletion { .. }
+            | NaEdit::Duplication { .. }
+            | NaEdit::Delins { .. }
+            | NaEdit::Inversion { .. }
+            | NaEdit::Substitution { .. }
+            | NaEdit::SubstitutionNoRef { .. }
+    ) {
+        return Ok(None);
+    }
+    let intronic = match &*input {
+        HgvsVariant::Cds(v) => [
+            v.loc_edit.location.start.inner(),
+            v.loc_edit.location.end.inner(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|position| position.is_intronic()),
+        HgvsVariant::Tx(v) => [
+            v.loc_edit.location.start.inner(),
+            v.loc_edit.location.end.inner(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|position| position.is_intronic()),
+        _ => unreachable!("transcript-only source interval"),
+    };
+    if intronic {
+        // Preserve the characterized genomic route for introns. The existing
+        // bare deletion-payload and duplication refusals remain distinct.
+        return match source_edit {
+            NaEdit::Deletion {
+                sequence: Some(_), ..
+            }
+            | NaEdit::Duplication { .. } => Err(FerroError::UnsupportedProjection {
+                reason: "Transcript payload requires a bounded, exonic source interval".to_string(),
+            }),
+            _ => Ok(None),
+        };
+    }
+    let substitution_validated = matches!(source_edit, NaEdit::Substitution { .. });
+    let transcript_id = accession.transcript_accession();
+    let transcript = match provider_selection {
+        Some(transcript) => transcript,
+        None => match lookup_transcript_for_build(input, build, provider) {
+            Ok(transcript) => transcript,
+            Err(error)
+                if substitution_validated && ExactProjectionReference::unavailable(&error) =>
+            {
+                // Metadata-only mappers retain the existing authored-SNP fallback
+                // only when exact target access is genuinely unavailable too.
+                let target = get_refseq_accession(&selected.contig, build)
+                    .unwrap_or_else(|| selected.contig.clone());
+                match provider
+                    .get_genomic_sequence_exact(&target, 0, 0)
+                    .and_then(|sequence| check_exact_genomic_read(sequence, 0))
+                {
+                    Err(missing) if ExactProjectionReference::unavailable(&missing) => {
+                        return Ok(None)
+                    }
+                    Err(hard) => return Err(hard),
+                    Ok(_) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        },
+    };
+    if accession.version.is_some() && transcript.id != transcript_id {
+        return Err(FerroError::UnsupportedProjection {
+            reason: "Authored source payload requires the exact transcript version".to_string(),
+        });
+    }
+    let reference_build = match build {
+        GenomeBuild::GRCh37 => crate::reference::transcript::GenomeBuild::GRCh37,
+        GenomeBuild::GRCh38 => crate::reference::transcript::GenomeBuild::GRCh38,
+    };
+    let same_selection = mapper
+        .get_transcript_on_build_exact(&transcript.id, build.as_str())
+        .is_some_and(|candidate| std::ptr::eq(candidate, selected));
+    if !same_selection
+        || (transcript.genome_build != crate::reference::transcript::GenomeBuild::Unknown
+            && transcript.genome_build != reference_build)
+        || transcript.strand != selected.strand
+        || transcript.cds_start == Some(0)
+        || transcript.cds_start.and_then(|start| start.checked_sub(1)) != selected.cds_start
+        || transcript.cds_end != selected.cds_end
+    {
+        return Err(FerroError::UnsupportedProjection {
+            reason:
+                "Source transcript cannot be bound to the selected version, build, and coding frame"
+                    .to_string(),
+        });
+    }
+    // Authored REF bases are checked only against the transcript's deposited
+    // sequence. Bases rebuilt from the genome through an alignment follow the
+    // genome wherever the transcript differs from it, so matching them would
+    // not check the claim.
+    let authored_reference = match source_edit {
+        NaEdit::Substitution { .. } => true,
+        NaEdit::Deletion { sequence, .. }
+        | NaEdit::Duplication { sequence, .. }
+        | NaEdit::Inversion { sequence, .. } => sequence.is_some(),
+        NaEdit::Delins {
+            deleted,
+            substitution_reference,
+            ..
+        } => deleted.is_some() || substitution_reference.is_some(),
+        _ => false,
+    };
+    if authored_reference && !provider.has_deposited_transcript_sequence(&transcript.id) {
+        return Err(FerroError::UnsupportedProjection {
+            reason: UNDEPOSITED_TRANSCRIPT_REFERENCE.to_string(),
+        });
+    }
+    let source_sequence =
+        transcript
+            .sequence
+            .as_deref()
+            .ok_or_else(|| FerroError::ReferenceNotFound {
+                id: transcript.id.clone(),
+            })?;
+    // Byte coordinates require a nucleotide-only source, including regions that
+    // modeled alignments or exon-local correction reads never visit.
+    if source_sequence
+        .bytes()
+        .any(|byte| crate::sequence::complement_base(byte).is_none())
+    {
+        return Err(FerroError::Io {
+            msg: format!(
+                "Bound source transcript '{}' contains an unsupported nucleotide byte",
+                transcript.id
+            ),
+        });
+    }
+    let invalid = || FerroError::UnsupportedProjection {
+        reason: "Transcript payload requires a bounded, exonic source interval".to_string(),
+    };
+    let (start, end) = match &*input {
+        HgvsVariant::Cds(v) => {
+            let mapper = crate::convert::mapper::CoordinateMapper::new(&transcript);
+            (
+                mapper.cds_to_tx(v.loc_edit.location.start.inner().ok_or_else(invalid)?)?,
+                mapper.cds_to_tx(v.loc_edit.location.end.inner().ok_or_else(invalid)?)?,
+            )
+        }
+        HgvsVariant::Tx(v) => (
+            *v.loc_edit.location.start.inner().ok_or_else(invalid)?,
+            *v.loc_edit.location.end.inner().ok_or_else(invalid)?,
+        ),
+        _ => unreachable!("transcript-only source interval"),
+    };
+    if start.is_intronic() || end.is_intronic() || start.downstream || end.downstream {
+        return Err(invalid());
+    }
+    let start = u64::try_from(start.base).map_err(|_| invalid())?;
+    let end = u64::try_from(end.base).map_err(|_| invalid())?;
+    let read_start = start.checked_sub(1).ok_or_else(invalid)?;
+    let length = end.checked_sub(read_start).ok_or_else(invalid)?;
+    if length == 0 || length > MAX_VCF_REFERENCE_SPAN {
+        return Err(invalid());
+    }
+    let reference = bound_transcript_sequence(&transcript, read_start, end)
+        .and_then(|sequence| check_exact_genomic_read(sequence, length))?;
+    let validate_sequence = |authored: &str| -> Result<(), FerroError> {
+        if !reference.eq_ignore_ascii_case(authored) {
+            return Err(FerroError::ReferenceMismatch {
+                location: format!("{transcript_id}:n.{start}_{end}"),
+                expected: reference.clone(),
+                found: authored.to_string(),
+            });
+        }
+        Ok(())
+    };
+    let validate_length = |count: Option<u64>| -> Result<(), FerroError> {
+        if count.is_some_and(|count| count != length) {
+            return Err(FerroError::InvalidCoordinates {
+                msg: "Authored length does not match the transcript source interval".to_string(),
+            });
+        }
+        Ok(())
+    };
+    let operation = match source_edit {
+        NaEdit::Substitution { reference, .. } => {
+            validate_sequence(&reference.to_string())?;
+            None
+        }
+        NaEdit::Deletion { sequence, length }
+        | NaEdit::Duplication {
+            sequence, length, ..
+        }
+        | NaEdit::Inversion { sequence, length } => {
+            validate_length(*length)?;
+            if let Some(sequence) = sequence {
+                validate_sequence(&sequence.to_string())?;
+            }
+            match source_edit {
+                NaEdit::Duplication { .. } => Some("duplication"),
+                NaEdit::Inversion { .. } => Some("inversion"),
+                _ => None,
+            }
+        }
+        NaEdit::Delins {
+            deleted,
+            deleted_length,
+            substitution_reference,
+            ..
+        } => {
+            validate_length(*deleted_length)?;
+            for sequence in [deleted.as_ref(), substitution_reference.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                validate_sequence(&sequence.to_string())?;
+            }
+            None
+        }
+        NaEdit::SubstitutionNoRef { .. } => None,
+        _ => unreachable!("only source-bound edit families are validated"),
+    };
+    use nom::Parser;
+    // Custom accessions require the HGVS separator to delimit their identifier.
+    let context = format!("{}:n.", transcript.id);
+    let (_, bound_accession) = nom::combinator::all_consuming(nom::sequence::terminated(
+        crate::hgvs::parser::accession::parse_accession,
+        nom::bytes::complete::tag(":n."),
+    ))
+    .parse(context.as_str())
+    .map_err(|_| invalid())?;
+    if bound_accession.transcript_accession() != transcript.id {
+        return Err(invalid());
+    }
+    let edit = match &mut *input {
+        HgvsVariant::Cds(v) => {
+            v.accession = bound_accession;
+            &mut v.loc_edit.edit
+        }
+        HgvsVariant::Tx(v) => {
+            v.accession = bound_accession;
+            &mut v.loc_edit.edit
+        }
+        _ => unreachable!("transcript-only source edit"),
+    };
+    *edit = edit.map_ref(|edit| match edit {
+        NaEdit::Deletion { .. } => NaEdit::Deletion {
+            sequence: None,
+            length: None,
+        },
+        NaEdit::Duplication {
+            uncertain_extent, ..
+        } => NaEdit::Duplication {
+            sequence: None,
+            length: None,
+            uncertain_extent: uncertain_extent.clone(),
+        },
+        NaEdit::Delins { sequence, .. } => NaEdit::Delins {
+            sequence: sequence.clone(),
+            deleted: None,
+            deleted_length: None,
+            substitution_reference: None,
+        },
+        NaEdit::Inversion { .. } => NaEdit::Inversion {
+            sequence: None,
+            length: None,
+        },
+        NaEdit::Substitution { .. } | NaEdit::SubstitutionNoRef { .. } => edit.clone(),
+        _ => unreachable!("only source-bound edit families consume claims"),
+    });
+    let equivalence = if let Some(operation) = operation {
+        let bases = match selected.strand {
+            crate::reference::Strand::Plus => reference,
+            crate::reference::Strand::Minus => crate::sequence::reverse_complement(&reference),
+            _ => return Err(invalid()),
+        };
+        Some(SourceEquivalence { bases, operation })
+    } else {
+        None
+    };
+    Ok(Some(BoundTranscriptSource {
+        transcript,
+        equivalence,
+        substitution_validated,
+    }))
+}
+
+/// Genomic duplication/inversion must operate on the complete oriented source
+/// span, not different target bases or an intron absent from that source.
+fn validate_projected_source_equivalence<P: crate::reference::ReferenceProvider + ?Sized>(
+    genomic: &crate::hgvs::variant::GenomeVariant,
+    source: &SourceEquivalence,
+    provider: &P,
+) -> Result<(), crate::FerroError> {
+    use crate::reference::provider::check_exact_genomic_read;
+    use crate::FerroError;
+    let invalid = || FerroError::UnsupportedProjection {
+        reason: format!(
+            "Transcript {} is not sequence-equivalent on the genomic reference",
+            source.operation
+        ),
+    };
+    let start = genomic
+        .loc_edit
+        .location
+        .start
+        .inner()
+        .ok_or_else(invalid)?
+        .base;
+    let end = genomic
+        .loc_edit
+        .location
+        .end
+        .inner()
+        .ok_or_else(invalid)?
+        .base;
+    let start = start.checked_sub(1).ok_or_else(invalid)?;
+    let length = end.checked_sub(start).ok_or_else(invalid)?;
+    if length != source.bases.len() as u64 || length > MAX_VCF_REFERENCE_SPAN {
+        return Err(invalid());
+    }
+    let reference = provider
+        .get_genomic_sequence_exact(&genomic.accession.to_string(), start, end)
+        .and_then(|sequence| check_exact_genomic_read(sequence, length))?;
+    if !reference.eq_ignore_ascii_case(&source.bases) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Recover VCF alleles using existing reference and projection policies. An empty
+/// provider remains intentional: authored substitutions tolerate unavailable exact
+/// access, but invalid coordinates and hard/integrity failures are refused.
+fn reference_backed_vcf(
+    variant: &crate::hgvs::variant::HgvsVariant,
     build: &GenomeBuild,
     cdot: Option<&Arc<CdotMapper>>,
-) -> (Option<VcfRecord>, Option<String>) {
-    // Need cdot for coordinate conversion
-    let cdot = match cdot {
-        Some(c) => c,
-        None => {
-            return (
-                None,
-                Some(
-                    "Converting c. to VCF requires cdot data. Configure 'data.cdot_path' in settings."
-                        .to_string(),
-                ),
-            );
-        }
-    };
+    reference: Option<&Arc<dyn crate::reference::ReferenceProvider + Send + Sync>>,
+) -> Result<VcfRecord, String> {
+    use crate::data::projection::Projector;
+    use crate::hgvs::parser::accession::parse_accession;
+    use crate::hgvs::variant::HgvsVariant;
+    use crate::project::VariantProjector;
+    use crate::reference::mock::JsonProvider;
+    use crate::reference::transcript::GenomeBuild as ReferenceBuild;
+    use crate::reference::ReferenceProvider;
+    use nom::Parser;
 
-    // Get transcript
-    let cdot_tx = match cdot.get_transcript(transcript_id) {
-        Some(tx) => tx,
-        None => {
-            return (
-                None,
-                Some(format!("Transcript {} not found", transcript_id)),
-            );
-        }
+    let provider: Arc<dyn ReferenceProvider + Send + Sync> = reference
+        .cloned()
+        .unwrap_or_else(|| Arc::new(JsonProvider::new()));
+    let reference_build = match build {
+        GenomeBuild::GRCh37 => ReferenceBuild::GRCh37,
+        GenomeBuild::GRCh38 => ReferenceBuild::GRCh38,
     };
-
-    // Extract CDS position and intronic offset
-    let (cds_base, offset) = match loc_edit.location.start.inner() {
-        Some(p) => (p.base, p.offset),
-        None => (1, None),
-    };
-
-    // Convert CDS to transcript position
-    let tx_pos = match cdot_tx.cds_to_tx(cds_base) {
-        Some(pos) => pos,
-        None => {
-            return (
-                None,
-                Some("Could not convert CDS to transcript position".to_string()),
-            );
-        }
-    };
-
-    // Handle intronic offset if present (e.g., c.117-2del has offset -2)
-    let genomic_pos = if let Some(intron_offset) = offset {
-        // This is an intronic variant
-        // Get the exon boundary genomic position first
-        let exon_boundary_pos = match cdot_tx.tx_to_genome(tx_pos) {
-            Some(pos) => pos,
-            None => {
-                return (None, Some("Exon boundary position not found".to_string()));
+    let mut display_contig = None;
+    let mut transcript_source_equivalence = None;
+    let mut source_validated_substitution = false;
+    let genomic = match variant {
+        HgvsVariant::Genome(v) => {
+            display_contig = Some(extract_chromosome_from_accession(&v.accession.to_string()));
+            let mut genomic = v.clone();
+            if let (Some(assembly), Some(chromosome)) = (
+                v.accession.assembly.as_deref(),
+                v.accession.chromosome.as_deref(),
+            ) {
+                let assembly = crate::liftover::aliases::normalize_assembly_name(assembly)
+                    .ok_or_else(|| "Unsupported genomic assembly for VCF conversion".to_string())?;
+                if assembly != build.as_str() {
+                    return Err(
+                        "Genomic accession does not match the requested genome build".to_string(),
+                    );
+                }
+                let parent = resolve_service_contig(chromosome, build).ok_or_else(|| {
+                    "Genomic contig cannot be resolved for VCF conversion".to_string()
+                })?;
+                let (_, accession) = nom::combinator::all_consuming(parse_accession)
+                    .parse(parent.as_str())
+                    .map_err(|_| {
+                        "Genomic contig cannot be resolved for VCF conversion".to_string()
+                    })?;
+                genomic.accession = accession;
             }
-        };
-
-        // Apply intron offset based on strand orientation
-        // Negative offset (e.g., -2) means position is before the exon in the intron
-        // Positive offset (e.g., +5) means position is after the exon in the intron
-        match cdot_tx.strand {
-            Strand::Plus => {
-                if intron_offset < 0 {
-                    // Position is before exon (5' splice site)
-                    // e.g., c.117-2 is 2 bases before position 117 in the transcript
-                    exon_boundary_pos.saturating_sub((-intron_offset) as u64)
-                } else {
-                    // Position is after exon (3' splice site)
-                    exon_boundary_pos.saturating_add(intron_offset as u64)
+            HgvsVariant::Genome(genomic)
+        }
+        HgvsVariant::Cds(_) | HgvsVariant::Tx(_) => {
+            let mut input = variant.clone();
+            let accession = match &mut input {
+                HgvsVariant::Cds(v) => &mut v.accession,
+                HgvsVariant::Tx(v) => &mut v.accession,
+                _ => unreachable!("c./n. branch"),
+            };
+            // Provider-only lookup must see the authored build before selecting
+            // a transcript, not a primary-build fallback for an assembly alias.
+            if let Some(parent) = accession.genomic_context.as_deref_mut() {
+                if let Some(assembly) = parent
+                    .assembly
+                    .as_deref()
+                    .and_then(crate::liftover::aliases::normalize_assembly_name)
+                {
+                    parent.assembly = Some(assembly.into());
                 }
             }
-            Strand::Minus => {
-                if intron_offset < 0 {
-                    // On minus strand, negative offset goes in positive genomic direction
-                    exon_boundary_pos.saturating_add((-intron_offset) as u64)
-                } else {
-                    // Positive offset goes in negative genomic direction
-                    exon_boundary_pos.saturating_sub(intron_offset as u64)
+            let mut transcript_id = accession.transcript_accession();
+            // Preserve the mapper's build/version/alias metadata. Re-keying a
+            // selected record in a fresh mapper would lose those policies.
+            let mut provider_selection = None;
+            let mapper = if let Some(mapper) = cdot.filter(|mapper| {
+                service_transcript_on_build(mapper, &transcript_id, build).is_some()
+            }) {
+                Arc::clone(mapper)
+            } else {
+                let tx = lookup_transcript_for_build(&input, build, provider.as_ref())
+                    .map_err(vcf_conversion_error)?;
+                if tx.genome_build != ReferenceBuild::Unknown && tx.genome_build != reference_build
+                {
+                    return Err(
+                        "Transcript mapping is not available for the requested genome build"
+                            .to_string(),
+                    );
                 }
-            }
-            Strand::Unknown => {
-                return (
-                    None,
-                    Some(format!(
-                        "Cannot convert intronic CDS position for transcript {}: \
-                         unknown strand",
-                        transcript_id
-                    )),
-                );
-            }
-        }
-    } else {
-        // Exonic variant - direct conversion
-        match cdot_tx.tx_to_genome(tx_pos) {
-            Some(pos) => pos,
-            None => {
-                return (None, Some("Position not found in exons".to_string()));
-            }
-        }
-    };
-
-    // Get chromosome
-    let chrom = cdot_tx.contig.clone();
-
-    // Extract alleles from edit
-    if let Some(edit) = loc_edit.edit.inner() {
-        let (ref_allele, alt) = extract_alleles_from_edit(edit);
-        if let (Some(ref_a), Some(alt_a)) = (ref_allele, alt) {
-            // Add warning for intronic variants using placeholder bases
-            let warning = if offset.is_some() {
-                Some("Intronic variant: VCF position calculated from intron offset. Reference allele may need verification.".to_string())
+                provider_selection = Some(tx.clone());
+                Arc::new(CdotMapper::from_transcripts_with_build(
+                    [tx.as_ref()],
+                    build.as_str(),
+                ))
+            };
+            let tx =
+                service_transcript_on_build(&mapper, &transcript_id, build).ok_or_else(|| {
+                    "Transcript mapping unavailable for HGVS to VCF conversion".to_string()
+                })?;
+            let source = prepare_transcript_source_edit(
+                &mut input,
+                build,
+                provider.as_ref(),
+                &mapper,
+                tx,
+                provider_selection,
+            )
+            .map_err(vcf_conversion_error)?;
+            let transcript_source = if let Some(source) = source {
+                transcript_id = source.transcript.id.clone();
+                transcript_source_equivalence = source.equivalence;
+                source_validated_substitution = source.substitution_validated;
+                Some(source.transcript)
             } else {
                 None
             };
-
-            return (
-                Some(VcfRecord {
-                    chrom,
-                    pos: genomic_pos,
-                    ref_allele: ref_a,
-                    alt: alt_a,
-                    build: build.as_str().to_string(),
-                }),
-                warning,
-            );
-        }
-    }
-
-    (
-        None,
-        Some("Could not extract alleles from variant".to_string()),
-    )
-}
-
-/// Convert n. variant to VCF via coordinate mapping
-fn convert_tx_to_vcf(
-    transcript_id: &str,
-    loc_edit: &crate::hgvs::variant::LocEdit<
-        crate::hgvs::interval::TxInterval,
-        crate::hgvs::edit::NaEdit,
-    >,
-    build: &GenomeBuild,
-    cdot: Option<&Arc<CdotMapper>>,
-) -> (Option<VcfRecord>, Option<String>) {
-    // Need cdot for coordinate conversion
-    let cdot = match cdot {
-        Some(c) => c,
-        None => {
-            return (
-                None,
-                Some(
-                    "Converting n. to VCF requires cdot data. Configure 'data.cdot_path' in settings."
-                        .to_string(),
-                ),
-            );
-        }
-    };
-
-    // Get transcript
-    let cdot_tx = match cdot.get_transcript(transcript_id) {
-        Some(tx) => tx,
-        None => {
-            return (
-                None,
-                Some(format!("Transcript {} not found", transcript_id)),
-            );
-        }
-    };
-
-    // Extract transcript position. `resolve_tx_start` refuses `n.*N`: reading
-    // `base` alone made `n.5` and `n.*5` resolve to the same coordinate, so
-    // this emitted a whole VCF record for a different nucleotide with no
-    // diagnostic.
-    let tx_pos = match resolve_tx_start(&loc_edit.location) {
-        Ok(pos) => pos,
-        Err(msg) => return (None, Some(msg)),
-    };
-
-    // Convert to genomic
-    let genomic_pos = match cdot_tx.tx_to_genome(tx_pos) {
-        Some(pos) => pos,
-        None => {
-            return (None, Some("Position not found in exons".to_string()));
-        }
-    };
-
-    // Get chromosome
-    let chrom = cdot_tx.contig.clone();
-
-    // Extract alleles from edit
-    if let Some(edit) = loc_edit.edit.inner() {
-        let (ref_allele, alt) = extract_alleles_from_edit(edit);
-        if let (Some(ref_a), Some(alt_a)) = (ref_allele, alt) {
-            return (
-                Some(VcfRecord {
-                    chrom,
-                    pos: genomic_pos,
-                    ref_allele: ref_a,
-                    alt: alt_a,
-                    build: build.as_str().to_string(),
-                }),
-                None,
-            );
-        }
-    }
-
-    (
-        None,
-        Some("Could not extract alleles from variant".to_string()),
-    )
-}
-
-/// Extract alleles from HGVS edit
-///
-/// VCF format requires a "padding" base for indels. When sequence data is not available,
-/// "N" is used as a placeholder. The returned alleles are suitable for VCF but may need
-/// reference lookup for accurate representation.
-///
-/// Returns (ref_allele, alt_allele) where either may be None if extraction fails.
-fn extract_alleles_from_edit(edit: &crate::hgvs::edit::NaEdit) -> (Option<String>, Option<String>) {
-    use crate::hgvs::edit::NaEdit;
-
-    match edit {
-        NaEdit::Substitution {
-            reference,
-            alternative,
-        } => (Some(reference.to_string()), Some(alternative.to_string())),
-        NaEdit::SubstitutionNoRef { alternative } => {
-            // Reference base not specified in HGVS - use "N" placeholder
-            // Accurate VCF requires fetching reference sequence
-            (Some("N".to_string()), Some(alternative.to_string()))
-        }
-        NaEdit::Deletion { sequence, .. } => {
-            if let Some(seq) = sequence {
-                // VCF requires padding base before deletion
-                // "N" is placeholder - accurate VCF needs reference lookup
-                (Some(format!("N{}", seq)), Some("N".to_string()))
-            } else {
-                // Deletion without explicit sequence cannot be converted without reference
-                (None, None)
+            // The endpoint already selects a genome build, so a bare transcript
+            // can use its cdot placement as the projector's explicit parent.
+            let parent =
+                get_refseq_accession(&tx.contig, build).unwrap_or_else(|| tx.contig.clone());
+            let accession = match &mut input {
+                HgvsVariant::Cds(v) => &mut v.accession,
+                HgvsVariant::Tx(v) => &mut v.accession,
+                _ => unreachable!("c./n. branch"),
+            };
+            let resolve_chromosome_parent = accession
+                .genomic_context
+                .as_deref()
+                .is_none_or(|parent| parent.is_assembly_ref());
+            if let Some(authored_parent) = accession.genomic_context.as_deref() {
+                let chromosome = if let (Some(assembly), Some(chromosome)) = (
+                    authored_parent.assembly.as_deref(),
+                    authored_parent.chromosome.as_deref(),
+                ) {
+                    if crate::liftover::aliases::normalize_assembly_name(assembly)
+                        != Some(build.as_str())
+                    {
+                        return Err("Genomic parent does not match the transcript placement on the requested genome build".to_string());
+                    }
+                    resolve_service_contig(chromosome, build).ok_or_else(|| {
+                        "Genomic parent does not match the transcript placement on the requested genome build".to_string()
+                    })?
+                } else if authored_parent.prefix.as_ref() == "NG" || authored_parent.is_lrg() {
+                    provider
+                        .genomic_placement_on_build(authored_parent, Some(build.as_str()))
+                        .map(|placement| placement.nc.to_string())
+                        .ok_or_else(|| {
+                            "Genomic parent placement unavailable for the requested genome build"
+                                .to_string()
+                        })?
+                } else {
+                    authored_parent.to_string()
+                };
+                if !crate::liftover::aliases::default_human_aliases().are_equivalent(
+                    &chromosome,
+                    &parent,
+                    reference_build,
+                ) {
+                    return Err("Genomic parent does not match the transcript placement on the requested genome build".to_string());
+                }
             }
-        }
-        NaEdit::Insertion { sequence } => {
-            // VCF requires padding base before insertion
-            // "N" is placeholder - accurate VCF needs reference lookup
-            (Some("N".to_string()), Some(format!("N{}", sequence)))
-        }
-        NaEdit::Delins { sequence, .. } => {
-            // Delins without original sequence - use "N" placeholder for ref
-            (Some("N".to_string()), Some(sequence.to_string()))
-        }
-        NaEdit::Duplication { sequence, .. } => {
-            if let Some(seq) = sequence {
-                (Some(seq.to_string()), Some(format!("{}{}", seq, seq)))
-            } else {
-                (None, None)
+            if resolve_chromosome_parent {
+                // Assembly/chromosome expressions identify the selected record,
+                // but are not literal FASTA keys. Keep NG/LRG parents in their
+                // own frames; only lower typed chromosome parents to the NC key.
+                let (_, parent) = nom::combinator::all_consuming(parse_accession)
+                    .parse(parent.as_str())
+                    .map_err(|_| {
+                        "Transcript contig cannot be resolved for VCF conversion".to_string()
+                    })?;
+                accession.genomic_context = Some(Box::new(parent));
             }
+            let chromosome_frame = accession
+                .genomic_context
+                .as_deref()
+                .is_some_and(|parent| parent.prefix.as_ref() != "NG" && !parent.is_lrg());
+            if chromosome_frame {
+                display_contig = Some(tx.contig.clone());
+            }
+            let projection_reference = ExactProjectionReference {
+                inner: provider.clone(),
+                contig: tx.contig.clone(),
+                accession: parent,
+                transcript: transcript_id,
+                transcript_source,
+                read_failure: Arc::new(std::sync::Mutex::new(None)),
+            };
+            let projected =
+                VariantProjector::new(Projector::from_shared(mapper), projection_reference.clone())
+                    .with_assembly(Some(build.as_str()))
+                    .without_length_dependent_projection()
+                    .project_to_genomic(&input);
+            let authored_substitution = match &input {
+                HgvsVariant::Cds(v) => v.loc_edit.edit.inner(),
+                HgvsVariant::Tx(v) => v.loc_edit.edit.inner(),
+                _ => None,
+            }
+            .is_some_and(|edit| matches!(edit, crate::hgvs::edit::NaEdit::Substitution { .. }));
+            projection_reference
+                .check_projection_reads(authored_substitution)
+                .map_err(vcf_conversion_error)?;
+            projected.map_err(vcf_conversion_error)?
         }
-        _ => (None, None),
+        _ => {
+            return Err("VCF conversion is only supported for g., c., and n. variants".to_string())
+        }
+    };
+    let HgvsVariant::Genome(mut genomic) = genomic else {
+        return Err("HGVS description does not resolve to a single genomic variant".to_string());
+    };
+    let exact_accession = genomic.accession.to_string();
+    let other_build = match build {
+        GenomeBuild::GRCh37 => GenomeBuild::GRCh38,
+        GenomeBuild::GRCh38 => GenomeBuild::GRCh37,
+    };
+    // A shared accession (for example rCRS) names the same sequence on either
+    // build. Reject only known other-build identities, before any allele read.
+    if genomic.accession.prefix.as_ref() == "NC"
+        && resolve_service_contig(&exact_accession, build).is_none()
+        && resolve_service_contig(&exact_accession, &other_build).is_some()
+    {
+        return Err("Genomic accession does not match the requested genome build".to_string());
     }
+    if genomic
+        .loc_edit
+        .edit
+        .inner()
+        .is_some_and(|edit| edit.is_whole_entity_identity())
+    {
+        return Err("Whole-entity identity edits are not supported by this endpoint".to_string());
+    }
+    // Repeat expansion was not supported by this endpoint. Do not introduce
+    // count-driven allocations when routing through the more general converter.
+    if matches!(
+        genomic.loc_edit.edit.inner(),
+        Some(crate::hgvs::edit::NaEdit::Repeat { .. })
+    ) {
+        return Err("Repeat edits are not supported by this endpoint".to_string());
+    }
+    check_vcf_reference_span(&genomic)?;
+    if let Some(source) = transcript_source_equivalence.as_ref() {
+        validate_projected_source_equivalence(&genomic, source, provider.as_ref())
+            .map_err(vcf_conversion_error)?;
+    }
+    validate_authored_substitution(
+        &mut genomic,
+        &exact_accession,
+        provider.as_ref(),
+        source_validated_substitution,
+    )
+    .map_err(vcf_conversion_error)?;
+    let record = crate::vcf::genomic_hgvs_to_vcf_with_reference(
+        &genomic,
+        provider.as_ref(),
+        reference_build,
+    )
+    .map_err(vcf_conversion_error)?
+    .record;
+    // The existing response has one ALT field and no INFO fields: do not drop
+    // additional alleles or structural metadata from a library result.
+    if record.alternate.len() != 1 || record.alternate[0].starts_with('<') {
+        return Err(
+            "HGVS description requires VCF fields not supported by this endpoint".to_string(),
+        );
+    }
+    Ok(VcfRecord {
+        // Preserve the service's existing contig labels; reference lookup still
+        // follows the library's accession policy (handled separately in #2344).
+        chrom: display_contig.unwrap_or_else(|| genomic.accession.to_string()),
+        pos: record.pos,
+        ref_allele: record.reference,
+        alt: record
+            .alternate
+            .into_iter()
+            .next()
+            .expect("one ALT checked above"),
+        build: build.as_str().to_string(),
+    })
 }
 
-/// Extract VCF fields from HGVS edit
-fn extract_vcf_fields(
-    edit: &crate::hgvs::edit::NaEdit,
-    location: &crate::hgvs::interval::GenomeInterval,
-) -> (Option<u64>, Option<String>, Option<String>) {
-    let pos = location.start.inner().map(|p| p.base);
-    let (ref_allele, alt) = extract_alleles_from_edit(edit);
-    (pos, ref_allele, alt)
+/// Resolve only recognized build-compatible contigs, including typed labels
+/// emitted by reverse conversion. An arbitrary NC prefix is not a build proof.
+fn resolve_service_contig(chrom: &str, build: &GenomeBuild) -> Option<String> {
+    use crate::reference::transcript::GenomeBuild as ReferenceBuild;
+    use nom::Parser;
+    let reference_build = match build {
+        GenomeBuild::GRCh37 => ReferenceBuild::GRCh37,
+        GenomeBuild::GRCh38 => ReferenceBuild::GRCh38,
+    };
+    let aliases = crate::liftover::aliases::default_human_aliases();
+    let resolve = |name: &str| {
+        if let Some(accession) = aliases.resolve_to_refseq(name, reference_build) {
+            return Some(accession.to_string());
+        }
+        // Preserve the service's existing numeric/sex/mitochondrial spellings,
+        // but do not repeat the legacy helper's permissive prefix stripping.
+        let bare = name.strip_prefix("chr").unwrap_or(name);
+        if bare.starts_with("chr") {
+            return None;
+        }
+        let accession = get_refseq_accession(bare, build)?;
+        aliases
+            .resolve_to_refseq(&accession, reference_build)
+            .map(str::to_string)
+    };
+    if let Some(accession) = resolve(chrom) {
+        return Some(accession);
+    }
+    let (_, accession) =
+        nom::combinator::all_consuming(crate::hgvs::parser::accession::parse_accession)
+            .parse(chrom)
+            .ok()?;
+    let assembly = accession.assembly.as_deref()?;
+    if crate::liftover::aliases::normalize_assembly_name(assembly) != Some(build.as_str()) {
+        return None;
+    }
+    resolve(accession.chromosome.as_deref()?)
 }
 
 /// Get RefSeq accession for a chromosome and build
@@ -1066,6 +1935,173 @@ mod tests {
     use crate::hgvs::interval::TxInterval;
     use crate::hgvs::location::TxPos;
     use crate::hgvs::variant::LocEdit;
+    use crate::reference::Strand;
+
+    #[test]
+    fn projection_read_limit_is_retained_across_clones_and_later_reads() {
+        use crate::reference::ReferenceProvider;
+        struct NoReads;
+        impl ReferenceProvider for NoReads {
+            fn get_transcript(
+                &self,
+                _: &str,
+            ) -> Result<Arc<crate::reference::Transcript>, crate::FerroError> {
+                unreachable!()
+            }
+            fn get_sequence(&self, _: &str, _: u64, _: u64) -> Result<String, crate::FerroError> {
+                panic!("oversized read reached provider")
+            }
+            fn get_genomic_sequence_exact(
+                &self,
+                _: &str,
+                _: u64,
+                _: u64,
+            ) -> Result<String, crate::FerroError> {
+                panic!("oversized exact read reached provider")
+            }
+        }
+        assert!(ExactProjectionReference::check_read_range(0, MAX_VCF_REFERENCE_SPAN).is_ok());
+        let provider = ExactProjectionReference {
+            inner: Arc::new(NoReads),
+            contig: "chr1".into(),
+            accession: "NC_000001.11".into(),
+            transcript: "NM_LARGE.1".into(),
+            transcript_source: None,
+            read_failure: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let clone = provider.clone();
+        assert!(matches!(
+            clone.get_sequence("NM_LARGE.1", 0, MAX_VCF_REFERENCE_SPAN + 1),
+            Err(crate::FerroError::ConversionError { .. })
+        ));
+        assert!(matches!(
+            provider.get_genomic_sequence_exact("NC_000001.11", 0, MAX_VCF_REFERENCE_SPAN + 1),
+            Err(crate::FerroError::ConversionError { .. })
+        ));
+        assert!(provider.observe_read(Ok("A".into()), 0, 1).is_ok());
+        assert!(matches!(
+            provider.check_projection_reads(true),
+            Err(crate::FerroError::ConversionError { .. })
+        ));
+    }
+
+    #[test]
+    fn strict_service_resolver_preserves_the_legacy_standard_alias_vocabulary() {
+        for build in [GenomeBuild::GRCh37, GenomeBuild::GRCh38] {
+            let mut names: Vec<String> = (1..=24)
+                .chain(std::iter::once(12920))
+                .flat_map(|n| [n.to_string(), format!("chr{n}")])
+                .collect();
+            names.extend(
+                [
+                    "X",
+                    "Y",
+                    "M",
+                    "MT",
+                    "chrX",
+                    "chrY",
+                    "chrM",
+                    "chrMT",
+                    "01",
+                    "chr01",
+                    "+1",
+                    "chr+1",
+                    "00023",
+                    "chr00023",
+                    "+12920",
+                    "chr+12920",
+                ]
+                .map(str::to_string),
+            );
+            for name in names {
+                let previous = get_refseq_accession(&name, &build);
+                assert!(
+                    previous.is_some(),
+                    "vocabulary fixture must be supported: {name}"
+                );
+                assert_eq!(
+                    resolve_service_contig(&name, &build),
+                    previous,
+                    "{build:?} {name}"
+                );
+            }
+            for name in [
+                "chrchr1",
+                "chrchrX",
+                "chrchrMT",
+                "25",
+                "chr25",
+                "NC_999999.1",
+                "NC_000001.9",
+            ] {
+                assert!(
+                    resolve_service_contig(name, &build).is_none(),
+                    "{build:?} {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn service_vcf_reference_span_limit_is_inclusive() {
+        for (span, accepted) in [
+            (MAX_VCF_REFERENCE_SPAN, true),
+            (MAX_VCF_REFERENCE_SPAN + 1, false),
+        ] {
+            let variant = crate::parse_hgvs(&format!("NC_000001.11:g.2_{}del", span + 1)).unwrap();
+            let crate::hgvs::variant::HgvsVariant::Genome(variant) = variant else {
+                unreachable!()
+            };
+            assert_eq!(check_vcf_reference_span(&variant).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn projection_read_failures_survive_clones_successes_and_later_missing_data() {
+        use crate::FerroError;
+        for hard_first in [true, false] {
+            for short in [true, false] {
+                let provider = ExactProjectionReference {
+                    inner: Arc::new(crate::reference::mock::JsonProvider::new()),
+                    contig: "chr1".into(),
+                    accession: "NC_000001.11".into(),
+                    transcript: "NM_TEST.1".into(),
+                    transcript_source: None,
+                    read_failure: Arc::new(std::sync::Mutex::new(None)),
+                };
+                let cloned = provider.clone();
+                let hard = if short {
+                    Ok("A".into())
+                } else {
+                    Err(FerroError::Io {
+                        msg: "read failed".into(),
+                    })
+                };
+                let missing = Err(FerroError::ReferenceNotFound {
+                    id: "NM_TEST.1".into(),
+                });
+                let (first, second) = if hard_first {
+                    (hard, missing)
+                } else {
+                    (missing, hard)
+                };
+                assert!(provider.observe_read(first, 0, 11).is_err());
+                assert!(cloned.observe_read(second, 0, 11).is_err());
+                assert_eq!(
+                    provider.observe_read(Ok("A".repeat(11)), 0, 11).unwrap(),
+                    "A".repeat(11)
+                );
+                assert!(matches!(
+                    cloned.check_projection_reads(true),
+                    Err(FerroError::Io { .. })
+                ));
+                assert!(matches!(
+                    provider.check_projection_reads(false),
+                    Err(FerroError::Io { .. })
+                ));
+            }
+        }
+    }
 
     /// One 9-base exon at genome 1000..1009, so every `n.` base in range maps
     /// to a genomic coordinate and a divergence cannot be an artifact of the
@@ -1107,11 +2143,15 @@ mod tests {
             alternative: Base::A,
         };
         let convert = |pos: TxPos| {
-            convert_tx_to_vcf(
-                "NM_TEST.1",
-                &LocEdit::new(TxInterval::point(pos), edit()),
+            convert_hgvs_to_vcf(
+                &crate::hgvs::variant::HgvsVariant::Tx(crate::hgvs::variant::TxVariant {
+                    accession: crate::hgvs::variant::Accession::new("NM", "TEST", Some(1)),
+                    gene_symbol: None,
+                    loc_edit: LocEdit::new(TxInterval::point(pos), edit()),
+                }),
                 &GenomeBuild::GRCh38,
                 Some(&cdot),
+                None,
             )
         };
 
@@ -1134,8 +2174,8 @@ mod tests {
              genomic position; the handler emitted {downstream:?} instead of refusing"
         );
         assert!(
-            downstream_err.is_some_and(|m| m.contains("n.*")),
-            "the decline must name the notation it refused"
+            downstream_err.is_some(),
+            "the decline must include a client-safe diagnostic"
         );
     }
 
@@ -1199,7 +2239,7 @@ mod tests {
             alt,
             &GenomeBuild::GRCh38,
             None,
-            None,
+            VcfSources::default(),
         );
         assert_eq!((hgvs_c, hgvs_p), (None, None));
         (hgvs_g, error)
@@ -1278,8 +2318,15 @@ mod tests {
             for chrom in [name.clone(), format!("chr{name}")] {
                 for build in [GenomeBuild::GRCh37, GenomeBuild::GRCh38] {
                     let expected = get_refseq_accession(&chrom, &build).expect("accepted");
-                    let (hgvs_g, _, _, error) =
-                        convert_vcf_to_hgvs(&chrom, 100, "G", "A", &build, None, None);
+                    let (hgvs_g, _, _, error) = convert_vcf_to_hgvs(
+                        &chrom,
+                        100,
+                        "G",
+                        "A",
+                        &build,
+                        None,
+                        VcfSources::default(),
+                    );
                     assert_eq!(
                         hgvs_g,
                         Some(format!("{expected}:g.100G>A")),
@@ -1307,7 +2354,7 @@ mod tests {
             "A",
             &GenomeBuild::GRCh38,
             Some("NM_000249.4"),
-            None,
+            VcfSources::default(),
         );
 
         assert!(hgvs_g.is_some());

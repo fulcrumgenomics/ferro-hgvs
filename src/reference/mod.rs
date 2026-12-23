@@ -7,6 +7,7 @@ pub mod authoritative;
 pub mod derived_placement;
 pub mod derived_tx_structure;
 pub mod fasta;
+mod fasta_validation;
 pub mod legacy_selector;
 pub mod loader;
 pub mod mock;
@@ -17,6 +18,7 @@ pub(crate) mod prepared_index;
 pub mod protein;
 pub mod provider;
 pub(crate) mod sequence_store;
+pub(crate) mod source_digest;
 pub mod transcript;
 pub mod validate;
 

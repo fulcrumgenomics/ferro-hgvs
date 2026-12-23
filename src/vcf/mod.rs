@@ -26,6 +26,8 @@ pub use annotator::{
     MultiIsoformAnnotator,
 };
 pub use batch::{BatchConfig, BatchProcessor, BatchStats};
+#[cfg(feature = "web-service")]
+pub(crate) use from_hgvs::genomic_hgvs_to_vcf_with_reference;
 pub use from_hgvs::{genomic_hgvs_to_vcf, HgvsToVcfConverter, VcfConversionResult};
 pub use line::{
     parse_vcf_line, parse_vcf_line_extended, parse_vcf_line_extended_with_build,
@@ -38,6 +40,7 @@ pub use parser::{
 pub use record::{
     is_reserved_allele, percent_decode_info_value, percent_encode_info_value, InfoValue, VcfRecord,
 };
+pub(crate) use to_hgvs::all_vcf_bases;
 // Only the web service names the g. reference itself, so only it needs this.
 #[cfg(feature = "web-service")]
 pub(crate) use to_hgvs::genomic_loc_edit;

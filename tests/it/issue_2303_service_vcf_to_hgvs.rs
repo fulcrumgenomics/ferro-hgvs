@@ -1257,9 +1257,11 @@ async fn hgvs_to_vcf_does_not_read_a_row_naming_another_build() {
             panic!("{hgvs}: HTTP error");
         };
         assert!(response.vcf.is_none(), "{hgvs}: {:?}", response.vcf);
+        // The reverse conversion reports a missing transcript without
+        // echoing provider detail (#2342).
         assert_eq!(
             response.error.as_deref(),
-            Some("Transcript NM_LABELED37.1 not found"),
+            Some("Reference sequence or transcript unavailable for HGVS to VCF conversion"),
             "{hgvs}"
         );
     }

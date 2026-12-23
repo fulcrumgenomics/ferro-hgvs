@@ -154,7 +154,7 @@ fn anchor_position_before(start: u64, hgvs_string: &str) -> Result<u64, FerroErr
 /// shared trunk for `convert_cds`, `convert_tx`, `convert_rna` and
 /// `convert_genome`, and it receives the edit in the *description's own*
 /// coordinate frame while
-/// [`HgvsToVcfConverter::get_reference_sequence`] reads the genomic contig by
+/// [`ReferenceVcfBuilder::get_reference_sequence`] reads the genomic contig by
 /// chromosome name. A `c.`-frame range resolved against genomic coordinates
 /// would return the wrong bases with nothing to show for it — trading a visibly
 /// malformed record for a silently wrong one. Doing it correctly needs the
@@ -661,58 +661,201 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
         })
     }
 
-    /// Convert a genomic variant to VCF
+    /// Convert a genomic variant to VCF.
     fn convert_genome(&self, variant: &GenomeVariant) -> Result<VcfConversionResult, FerroError> {
-        let hgvs_string = variant.to_string();
-        let warnings = Vec::new();
+        genomic_vcf_record(variant, self.provider, self.genome_build, None)
+    }
 
-        let interval = &variant.loc_edit.location;
-        reject_unresolvable_genomic_position(interval, &hgvs_string)?;
-        let edit = variant
-            .loc_edit
-            .edit
-            .inner()
+    /// Build a VCF record using the shared reference-backed genomic builder.
+    fn build_vcf_record(
+        &self,
+        chrom: &str,
+        start: u64,
+        end: u64,
+        edit: &NaEdit,
+        hgvs_string: &str,
+    ) -> Result<VcfRecord, FerroError> {
+        ReferenceVcfBuilder {
+            provider: self.provider,
+            genome_build: self.genome_build,
+            exact_accession: None,
+        }
+        .build_vcf_record(chrom, start, end, edit, hgvs_string)
+    }
+
+    /// Map CDS position to genomic position
+    fn cds_to_genomic(&self, cds_pos: &CdsPos) -> Result<u64, FerroError> {
+        self.mapper
+            .cds_to_genomic(cds_pos)?
             .ok_or_else(|| FerroError::ConversionError {
-                msg: format!(
-                    "Genomic variant with unknown edit cannot be converted to VCF: {}",
-                    hgvs_string
-                ),
-            })?;
+                msg: format!("Could not map CDS position {} to genomic", cds_pos),
+            })
+    }
+}
 
-        let genomic_start = interval
-            .start
-            .inner()
-            .ok_or_else(|| FerroError::ConversionError {
-                msg: format!(
-                    "Genomic variant with unknown start position cannot be converted to VCF: {}",
-                    hgvs_string
-                ),
-            })?
-            .base;
-        let genomic_end = interval
-            .end
-            .inner()
-            .ok_or_else(|| FerroError::ConversionError {
-                msg: format!(
-                    "Genomic variant with unknown end position cannot be converted to VCF: {}",
-                    hgvs_string
-                ),
-            })?
-            .base;
+/// Convert a genomic description using exact accession-bound reference reads.
+/// Authored substitutions still need no read; any required read must be exact.
+#[cfg(feature = "web-service")]
+pub(crate) fn genomic_hgvs_to_vcf_with_reference<P: ReferenceProvider + ?Sized>(
+    variant: &GenomeVariant,
+    provider: &P,
+    genome_build: GenomeBuild,
+) -> Result<VcfConversionResult, FerroError> {
+    let accession = variant.accession.to_string();
+    genomic_vcf_record(variant, provider, genome_build, Some(&accession))
+}
 
-        // For genomic variants, we need to derive chromosome from accession
-        // NC_000001.11 -> chr1, etc.
-        let chrom = accession_to_chromosome(&variant.accession.to_string())
-            .unwrap_or_else(|| variant.accession.number.to_string());
+/// Share allele construction while preserving the public converter's legacy lookup policy.
+fn genomic_vcf_record<P: ReferenceProvider + ?Sized>(
+    variant: &GenomeVariant,
+    provider: &P,
+    genome_build: GenomeBuild,
+    exact_accession: Option<&str>,
+) -> Result<VcfConversionResult, FerroError> {
+    let builder = ReferenceVcfBuilder {
+        provider,
+        genome_build,
+        exact_accession,
+    };
+    let hgvs_string = variant.to_string();
+    let warnings = Vec::new();
 
-        let record =
-            self.build_vcf_record(&chrom, genomic_start, genomic_end, edit, &hgvs_string)?;
+    let interval = &variant.loc_edit.location;
+    reject_unresolvable_genomic_position(interval, &hgvs_string)?;
+    let edit = variant
+        .loc_edit
+        .edit
+        .inner()
+        .ok_or_else(|| FerroError::ConversionError {
+            msg: format!(
+                "Genomic variant with unknown edit cannot be converted to VCF: {}",
+                hgvs_string
+            ),
+        })?;
 
-        Ok(VcfConversionResult {
-            record,
-            hgvs_string,
-            warnings,
-        })
+    let genomic_start = interval
+        .start
+        .inner()
+        .ok_or_else(|| FerroError::ConversionError {
+            msg: format!(
+                "Genomic variant with unknown start position cannot be converted to VCF: {}",
+                hgvs_string
+            ),
+        })?
+        .base;
+    let genomic_end = interval
+        .end
+        .inner()
+        .ok_or_else(|| FerroError::ConversionError {
+            msg: format!(
+                "Genomic variant with unknown end position cannot be converted to VCF: {}",
+                hgvs_string
+            ),
+        })?
+        .base;
+
+    // For genomic variants, we need to derive chromosome from accession
+    // NC_000001.11 -> chr1, etc.
+    let chrom = accession_to_chromosome(&variant.accession.to_string())
+        .unwrap_or_else(|| variant.accession.number.to_string());
+
+    let record =
+        builder.build_vcf_record(&chrom, genomic_start, genomic_end, edit, &hgvs_string)?;
+    if exact_accession.is_some() {
+        let is_literal_allele = |allele: &str| !allele.is_empty() && super::all_vcf_bases(allele);
+        if !is_literal_allele(&record.reference)
+            || record.alternate.len() != 1
+            || !record
+                .alternate
+                .iter()
+                .all(|allele| is_literal_allele(allele))
+        {
+            return Err(FerroError::ConversionError {
+                msg: "Exact conversion requires nonempty literal VCF alleles (A, C, G, T or N)"
+                    .to_string(),
+            });
+        }
+        if matches!(
+            edit,
+            NaEdit::Substitution { .. } | NaEdit::SubstitutionNoRef { .. }
+        ) && record.reference.eq_ignore_ascii_case(&record.alternate[0])
+        {
+            return Err(FerroError::ConversionError {
+                msg: "Exact substitution must change the reference allele".to_string(),
+            });
+        }
+    }
+
+    Ok(VcfConversionResult {
+        record,
+        hgvs_string,
+        warnings,
+    })
+}
+
+/// Genomic allele recovery shared by transcript and genomic entry points.
+struct ReferenceVcfBuilder<'a, P: ReferenceProvider + ?Sized> {
+    provider: &'a P,
+    genome_build: GenomeBuild,
+    exact_accession: Option<&'a str>,
+}
+
+impl<P: ReferenceProvider + ?Sized> ReferenceVcfBuilder<'_, P> {
+    /// Authored counts must equal the inclusive span in exact mode.
+    fn validate_authored_length(
+        &self,
+        start: u64,
+        end: u64,
+        length: u64,
+    ) -> Result<(), FerroError> {
+        if self.exact_accession.is_none() {
+            return Ok(());
+        }
+        let span = end.checked_sub(start).and_then(|span| span.checked_add(1));
+        if span != Some(length) {
+            return Err(FerroError::InvalidCoordinates {
+                msg: "Authored length does not match the genomic interval".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Authored reference payloads must match the complete exact reference span.
+    /// Legacy conversion retains its authored-payload policy.
+    fn validate_authored_sequence_span(
+        &self,
+        chrom: &str,
+        start: u64,
+        end: u64,
+        sequence: &str,
+    ) -> Result<(), FerroError> {
+        if self.exact_accession.is_none() {
+            return Ok(());
+        }
+        self.validate_authored_length(start, end, sequence.len() as u64)?;
+        let reference = self.get_reference_sequence(chrom, start, end)?;
+        self.validate_authored_sequence_bases(start, end, sequence, &reference)
+    }
+
+    /// Compare a size-checked payload with an already fetched reference span.
+    fn validate_authored_sequence_bases(
+        &self,
+        start: u64,
+        end: u64,
+        sequence: &str,
+        reference: &str,
+    ) -> Result<(), FerroError> {
+        let Some(accession) = self.exact_accession else {
+            return Ok(());
+        };
+        if !reference.eq_ignore_ascii_case(sequence) {
+            return Err(FerroError::ReferenceMismatch {
+                location: format!("{accession}:g.{start}_{end}"),
+                expected: reference.to_string(),
+                found: sequence.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Build a VCF record from genomic coordinates and edit
@@ -747,28 +890,58 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
                     vec![alt_base.to_char().to_string()],
                 )
             }
-            NaEdit::Deletion { sequence, .. } => {
-                // Deletion: need anchor base before the deletion
-                // VCF format: REF includes anchor + deleted bases, ALT is just anchor
-                let anchor_pos = anchor_position_before(start, hgvs_string)?;
+            NaEdit::Deletion { sequence, length } => {
+                if let Some(length) = length {
+                    self.validate_authored_length(start, end, *length)?;
+                }
+                // At position 1 exact conversion uses the following base; legacy
+                // conversion retains its preceding-anchor policy.
+                let right_anchor = self.exact_accession.is_some() && start == 1;
+                let anchor_pos = if right_anchor {
+                    end.checked_add(1)
+                        .ok_or_else(|| FerroError::InvalidCoordinates {
+                            msg: "Deletion right anchor is outside representable coordinates"
+                                .to_string(),
+                        })?
+                } else {
+                    anchor_position_before(start, hgvs_string)?
+                };
                 let anchor_base = self.get_reference_base(chrom, anchor_pos)?;
 
                 let deleted_seq = if let Some(seq) = sequence {
-                    seq.to_string()
+                    let authored = seq.to_string();
+                    self.validate_authored_sequence_span(chrom, start, end, &authored)?;
+                    authored
                 } else {
                     // Need to fetch from reference
                     self.get_reference_sequence(chrom, start, end)?
                 };
 
-                let ref_allele = format!("{}{}", anchor_base, deleted_seq);
+                let ref_allele = if right_anchor {
+                    format!("{}{}", deleted_seq, anchor_base)
+                } else {
+                    format!("{}{}", anchor_base, deleted_seq)
+                };
                 let alt_allele = anchor_base.to_string();
 
-                (anchor_pos, ref_allele, vec![alt_allele])
+                (
+                    if right_anchor { start } else { anchor_pos },
+                    ref_allele,
+                    vec![alt_allele],
+                )
             }
             NaEdit::Insertion { sequence } => {
+                if self.exact_accession.is_some() && start.checked_add(1) != Some(end) {
+                    return Err(FerroError::InvalidCoordinates {
+                        msg: "VCF insertion requires adjacent genomic flanks".to_string(),
+                    });
+                }
                 // Insertion: anchor base at position, ALT includes anchor + inserted sequence
                 let anchor_pos = start;
                 let anchor_base = self.get_reference_base(chrom, anchor_pos)?;
+                if self.exact_accession.is_some() {
+                    self.get_reference_base(chrom, end)?;
+                }
                 let inserted_seq = inserted_sequence_bases(sequence, hgvs_string)?;
 
                 let ref_allele = anchor_base.to_string();
@@ -782,14 +955,37 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
                         .to_string(),
                 });
             }
-            NaEdit::Delins { sequence, .. } => {
-                // Deletion-insertion: REF is deleted sequence, ALT is replacement
+            NaEdit::Delins {
+                sequence,
+                deleted,
+                deleted_length,
+                substitution_reference,
+            } => {
+                if let Some(length) = deleted_length {
+                    self.validate_authored_length(start, end, *length)?;
+                }
+                for claim in [deleted, substitution_reference].into_iter().flatten() {
+                    self.validate_authored_length(start, end, claim.len() as u64)?;
+                }
+                // Deletion-insertion: validate and emit the same fetched reference.
                 let deleted_seq = self.get_reference_sequence(chrom, start, end)?;
+                if self.exact_accession.is_some() {
+                    for claim in [deleted, substitution_reference].into_iter().flatten() {
+                        self.validate_authored_sequence_bases(
+                            start,
+                            end,
+                            &claim.to_string(),
+                            &deleted_seq,
+                        )?;
+                    }
+                }
                 let alt_seq = inserted_sequence_bases(sequence, hgvs_string)?;
 
-                // If lengths match, no anchor needed
-                // If different lengths, might need anchor for proper VCF normalization
-                if deleted_seq.len() == alt_seq.len() {
+                // Nonempty exact alleles at position 1 need no preceding pad.
+                // Other length-changing cases retain the existing anchor policy.
+                if deleted_seq.len() == alt_seq.len()
+                    || (self.exact_accession.is_some() && start == 1 && !alt_seq.is_empty())
+                {
                     (start, deleted_seq, vec![alt_seq])
                 } else {
                     // Add anchor for length-changing variants
@@ -800,10 +996,17 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
                     (anchor_pos, ref_allele, vec![alt_allele])
                 }
             }
-            NaEdit::Duplication { sequence, .. } => {
+            NaEdit::Duplication {
+                sequence, length, ..
+            } => {
+                if let Some(length) = length {
+                    self.validate_authored_length(start, end, *length)?;
+                }
                 // Duplication is an insertion of the duplicated sequence
                 let dup_seq = if let Some(seq) = sequence {
-                    seq.to_string()
+                    let authored = seq.to_string();
+                    self.validate_authored_sequence_span(chrom, start, end, &authored)?;
+                    authored
                 } else {
                     self.get_reference_sequence(chrom, start, end)?
                 };
@@ -831,9 +1034,23 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
 
                 (anchor_pos, ref_allele, vec![alt_allele])
             }
-            NaEdit::Inversion { .. } => {
-                // Inversion: REF is original, ALT is reverse complement
+            NaEdit::Inversion { sequence, length } => {
+                if let Some(length) = length {
+                    self.validate_authored_length(start, end, *length)?;
+                }
+                if let Some(sequence) = sequence {
+                    self.validate_authored_length(start, end, sequence.len() as u64)?;
+                }
+                // Inversion: validate and invert the same fetched reference.
                 let original_seq = self.get_reference_sequence(chrom, start, end)?;
+                if let (Some(_), Some(sequence)) = (self.exact_accession, sequence.as_ref()) {
+                    self.validate_authored_sequence_bases(
+                        start,
+                        end,
+                        &sequence.to_string(),
+                        &original_seq,
+                    )?;
+                }
                 let inverted_seq = reverse_complement(&original_seq);
                 (start, original_seq, vec![inverted_seq])
             }
@@ -1004,15 +1221,6 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
         Ok(record)
     }
 
-    /// Map CDS position to genomic position
-    fn cds_to_genomic(&self, cds_pos: &CdsPos) -> Result<u64, FerroError> {
-        self.mapper
-            .cds_to_genomic(cds_pos)?
-            .ok_or_else(|| FerroError::ConversionError {
-                msg: format!("Could not map CDS position {} to genomic", cds_pos),
-            })
-    }
-
     /// Get a single reference base at a 1-based genomic position on `chrom`.
     fn get_reference_base(&self, chrom: &str, pos: u64) -> Result<char, FerroError> {
         let bases = self.get_reference_sequence(chrom, pos, pos)?;
@@ -1029,10 +1237,9 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
     ///
     /// All callers in [`Self::build_vcf_record`] supply genomic coordinates
     /// (the CDS/transcript paths map to genomic before calling), so the bases
-    /// are fetched from the provider's genomic contig — keyed by the same
-    /// `chrom` name used for the output VCF record — rather than from the
-    /// transcript-relative sequence (which is in a different coordinate frame
-    /// and would yield the wrong base for genomic positions).
+    /// are fetched from a genomic record, never a transcript-relative sequence.
+    /// The service's exact mode retains the original genomic accession/version;
+    /// the public converter keeps its historical lookup by output `chrom`.
     ///
     /// Coordinates are validated (`start >= 1`, `end >= start`) before the
     /// 1-based → 0-based half-open conversion, and the returned slice is
@@ -1060,19 +1267,22 @@ impl<'a, P: ReferenceProvider> HgvsToVcfConverter<'a, P> {
         let zb_end = end;
         let expected_len = (zb_end - zb_start) as usize;
 
-        // The genomic accession is the contig name; prefer the dedicated
-        // genomic path and fall back to `get_sequence` for providers that
-        // store contigs under the generic sequence map. Only the "no genomic
-        // data" decline (`GenomicReferenceNotAvailable`) triggers the fallback;
-        // any other genomic error (e.g. an out-of-range fetch from a provider
-        // that *does* serve this contig) is propagated as-is rather than masked
-        // by whatever the generic path returns.
-        let bases = match self.provider.get_genomic_sequence(chrom, zb_start, zb_end) {
-            Ok(seq) => seq,
-            Err(FerroError::GenomicReferenceNotAvailable { .. }) => {
-                self.provider.get_sequence(chrom, zb_start, zb_end)?
+        // Legacy conversion prefers genomic lookup and falls back to generic
+        // sequence lookup only for missing genomic data. Exact conversion has
+        // its own opt-in path and must never make that fallback.
+        let bases = if let Some(accession) = self.exact_accession {
+            // The service opts in to exact identity. A failed exact lookup must
+            // never fall back to CHROM aliases, generic reads, or sibling versions.
+            self.provider
+                .get_genomic_sequence_exact(accession, zb_start, zb_end)?
+        } else {
+            match self.provider.get_genomic_sequence(chrom, zb_start, zb_end) {
+                Ok(seq) => seq,
+                Err(FerroError::GenomicReferenceNotAvailable { .. }) => {
+                    self.provider.get_sequence(chrom, zb_start, zb_end)?
+                }
+                Err(other) => return Err(other),
             }
-            Err(other) => return Err(other),
         };
 
         if bases.len() != expected_len {
@@ -1370,6 +1580,568 @@ mod tests {
         HgvsToVcfConverter::new(transcript, provider)
     }
 
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn exact_builder_checks_authored_deletion_bases_and_span() {
+        let mut provider = crate::reference::mock::JsonProvider::new();
+        provider.add_genomic_sequence("NC_000001.11", "A".repeat(24));
+        for (input, accepted) in [
+            ("NC_000001.11:g.24delA", true),
+            ("NC_000001.11:g.24delT", false),
+            ("NC_000001.11:g.25delA", false),
+            ("NC_000001.11:g.24_25delAA", false),
+        ] {
+            // Raw parsing retains authored suffixes. Validate direct builder
+            // callers as well as service requests.
+            let HgvsVariant::Genome(variant) = crate::parse_hgvs(input).unwrap() else {
+                unreachable!()
+            };
+            let result =
+                genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38);
+            assert_eq!(result.is_ok(), accepted, "{input}: {result:?}");
+            if accepted {
+                let record = result.unwrap().record;
+                assert_eq!(
+                    (
+                        record.pos,
+                        record.reference.as_str(),
+                        record.alternate[0].as_str()
+                    ),
+                    (23, "AA", "A")
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn exact_builder_rejects_mismatched_deletion_and_duplication_payloads() {
+        let mut provider = crate::reference::mock::JsonProvider::new();
+        provider.add_genomic_sequence("NC_000001.11", "ACGT");
+        for (input, expected) in [
+            ("NC_000001.11:g.2delC", Some((1, "AC", "A"))),
+            ("NC_000001.11:g.2delT", None),
+            ("NC_000001.11:g.2dupC", Some((2, "C", "CC"))),
+            ("NC_000001.11:g.2dupT", None),
+            ("NC_000001.11:g.2_3delCG", Some((1, "ACG", "A"))),
+            ("NC_000001.11:g.2_3delCT", None),
+            ("NC_000001.11:g.2_3dupCG", Some((3, "G", "GCG"))),
+            ("NC_000001.11:g.2_3dupCT", None),
+        ] {
+            let HgvsVariant::Genome(variant) = crate::parse_hgvs(input).unwrap() else {
+                unreachable!()
+            };
+            let result =
+                genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38);
+            if let Some(expected) = expected {
+                let record = result.unwrap().record;
+                assert_eq!(
+                    (
+                        record.pos,
+                        record.reference.as_str(),
+                        record.alternate[0].as_str()
+                    ),
+                    expected,
+                    "{input}",
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(FerroError::ReferenceMismatch { .. })),
+                    "{input}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_builder_keeps_authored_deletion_and_duplication_payloads() {
+        let mut provider = crate::reference::mock::JsonProvider::new();
+        provider.add_genomic_sequence("chr1", "ACGT");
+        let builder = ReferenceVcfBuilder {
+            provider: &provider,
+            genome_build: GenomeBuild::GRCh38,
+            exact_accession: None,
+        };
+        for (input, expected) in [
+            ("NC_000001.11:g.2delT", (1, "AT", "A")),
+            ("NC_000001.11:g.2dupT", (2, "C", "CT")),
+        ] {
+            let HgvsVariant::Genome(variant) = crate::parse_hgvs(input).unwrap() else {
+                unreachable!()
+            };
+            let record = builder
+                .build_vcf_record("chr1", 2, 2, variant.loc_edit.edit.inner().unwrap(), input)
+                .unwrap();
+            assert_eq!(
+                (
+                    record.pos,
+                    record.reference.as_str(),
+                    record.alternate[0].as_str()
+                ),
+                expected,
+                "{input}",
+            );
+        }
+    }
+
+    #[cfg(feature = "web-service")]
+    fn round6_genomic_variant(edit: NaEdit) -> GenomeVariant {
+        GenomeVariant {
+            accession: Accession::new("NC", "000001", Some(11)),
+            gene_symbol: None,
+            loc_edit: LocEdit::new(
+                GenomeInterval::new(GenomePos::new(2), GenomePos::new(3)),
+                edit,
+            ),
+        }
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn review_round6_exact_builder_checks_authored_counts() {
+        let mut provider = crate::reference::mock::JsonProvider::new();
+        provider.add_genomic_sequence("NC_000001.11", "ACATG");
+        provider.add_genomic_sequence("chr1", "ACATG");
+        for duplication in [false, true] {
+            for count in [None, Some(2), Some(1), Some(3), Some(0)] {
+                let edit = if duplication {
+                    NaEdit::Duplication {
+                        sequence: None,
+                        length: count,
+                        uncertain_extent: None,
+                    }
+                } else {
+                    NaEdit::Deletion {
+                        sequence: None,
+                        length: count,
+                    }
+                };
+                let variant = round6_genomic_variant(edit);
+                let result =
+                    genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38);
+                if count.is_none() || count == Some(2) {
+                    let record = result.unwrap().record;
+                    let expected = if duplication {
+                        (3, "A", "ACA")
+                    } else {
+                        (1, "ACA", "A")
+                    };
+                    assert_eq!(
+                        (
+                            record.pos,
+                            record.reference.as_str(),
+                            record.alternate[0].as_str()
+                        ),
+                        expected
+                    );
+                } else {
+                    assert!(
+                        matches!(result, Err(FerroError::InvalidCoordinates { .. })),
+                        "duplication={duplication}, count={count:?}: {result:?}"
+                    );
+                }
+                assert!(
+                    genomic_vcf_record(&variant, &provider, GenomeBuild::GRCh38, None).is_ok(),
+                    "legacy duplication={duplication}, count={count:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn review_round6_exact_builder_checks_delins_reference_claims() {
+        let mut provider = crate::reference::mock::JsonProvider::new();
+        provider.add_genomic_sequence("NC_000001.11", "ACATG");
+        provider.add_genomic_sequence("chr1", "ACATG");
+        for (deleted, deleted_length, substitution_reference, accepted) in [
+            (None, None, None, true),
+            (Some("CA"), None, None, true),
+            (None, Some(2), None, true),
+            (None, None, Some("CA"), true),
+            (Some("TT"), None, None, false),
+            (Some("C"), None, None, false),
+            (None, Some(3), None, false),
+            (None, None, Some("TT"), false),
+            (Some("CA"), Some(3), None, false),
+        ] {
+            let sequence = |s| Sequence::from_str(s).unwrap();
+            let edit = NaEdit::Delins {
+                sequence: InsertedSequence::Literal(sequence("AA")),
+                deleted: deleted.map(sequence),
+                deleted_length,
+                substitution_reference: substitution_reference.map(sequence),
+            };
+            let variant = round6_genomic_variant(edit);
+            let result =
+                genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38);
+            if accepted {
+                let record = result.unwrap().record;
+                assert_eq!(
+                    (
+                        record.pos,
+                        record.reference.as_str(),
+                        record.alternate[0].as_str()
+                    ),
+                    (2, "CA", "AA")
+                );
+            } else {
+                assert!(result.is_err(), "deleted={deleted:?}, length={deleted_length:?}, substitution={substitution_reference:?}: {result:?}");
+            }
+            let legacy = genomic_vcf_record(&variant, &provider, GenomeBuild::GRCh38, None)
+                .unwrap()
+                .record;
+            assert_eq!(
+                (
+                    legacy.pos,
+                    legacy.reference.as_str(),
+                    legacy.alternate[0].as_str()
+                ),
+                (2, "CA", "AA")
+            );
+        }
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn review_round6_exact_builder_checks_inversion_reference_claims() {
+        let mut provider = crate::reference::mock::JsonProvider::new();
+        provider.add_genomic_sequence("NC_000001.11", "ACATG");
+        provider.add_genomic_sequence("chr1", "ACATG");
+        for (sequence, length, accepted) in [
+            (None, None, true),
+            (Some("CA"), None, true),
+            (None, Some(2), true),
+            (Some("TT"), None, false),
+            (Some("C"), None, false),
+            (None, Some(3), false),
+            (Some("CA"), Some(3), false),
+        ] {
+            let variant = round6_genomic_variant(NaEdit::Inversion {
+                sequence: sequence.map(|s| Sequence::from_str(s).unwrap()),
+                length,
+            });
+            let result =
+                genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38);
+            if accepted {
+                let record = result.unwrap().record;
+                assert_eq!(
+                    (
+                        record.pos,
+                        record.reference.as_str(),
+                        record.alternate[0].as_str()
+                    ),
+                    (2, "CA", "TG")
+                );
+            } else {
+                assert!(
+                    result.is_err(),
+                    "sequence={sequence:?}, length={length:?}: {result:?}"
+                );
+            }
+            let legacy = genomic_vcf_record(&variant, &provider, GenomeBuild::GRCh38, None)
+                .unwrap()
+                .record;
+            assert_eq!(
+                (
+                    legacy.pos,
+                    legacy.reference.as_str(),
+                    legacy.alternate[0].as_str()
+                ),
+                (2, "CA", "TG")
+            );
+        }
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn review_round7_exact_substitutions_must_change_the_reference() {
+        let mut failures = Vec::new();
+        for sequence in ["ACGT", "acgt"] {
+            let mut provider = crate::reference::mock::JsonProvider::new();
+            provider.add_genomic_sequence("NC_000001.11", sequence);
+            provider.add_genomic_sequence("chr1", sequence);
+            for (edit, accepted, authored) in [
+                (
+                    NaEdit::Substitution {
+                        reference: Base::C,
+                        alternative: Base::C,
+                    },
+                    false,
+                    true,
+                ),
+                (
+                    NaEdit::SubstitutionNoRef {
+                        alternative: Base::C,
+                    },
+                    false,
+                    false,
+                ),
+                (
+                    NaEdit::Substitution {
+                        reference: Base::C,
+                        alternative: Base::G,
+                    },
+                    true,
+                    true,
+                ),
+                (
+                    NaEdit::SubstitutionNoRef {
+                        alternative: Base::G,
+                    },
+                    true,
+                    false,
+                ),
+            ] {
+                let mut variant = round6_genomic_variant(edit);
+                variant.loc_edit.location =
+                    GenomeInterval::new(GenomePos::new(2), GenomePos::new(2));
+                let legacy = genomic_vcf_record(&variant, &provider, GenomeBuild::GRCh38, None)
+                    .unwrap()
+                    .record;
+                assert_eq!(legacy.pos, 2);
+                assert_eq!(
+                    legacy.reference,
+                    if authored { "C" } else { &sequence[1..2] }
+                );
+                assert_eq!(legacy.alternate, [if accepted { "G" } else { "C" }]);
+                let result =
+                    genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38);
+                if accepted {
+                    let record = result.unwrap().record;
+                    assert_eq!(record.pos, 2);
+                    assert!(record.reference.eq_ignore_ascii_case("C"));
+                    assert_eq!(record.alternate, ["G"]);
+                } else {
+                    match result {
+                        Err(FerroError::ConversionError { .. }) => {}
+                        result => failures.push(format!(
+                            "{sequence} {variant}: expected substitution refusal, got {result:?}"
+                        )),
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "no-op exact substitutions: {failures:#?}"
+        );
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn review_round7_exact_positional_identity_stays_allowed() {
+        for sequence in ["ACGT", "acgt"] {
+            let mut provider = crate::reference::mock::JsonProvider::new();
+            provider.add_genomic_sequence("NC_000001.11", sequence);
+            provider.add_genomic_sequence("chr1", sequence);
+            for pos in [1, 2] {
+                let mut variant = round6_genomic_variant(NaEdit::Identity {
+                    sequence: None,
+                    whole_entity: false,
+                });
+                variant.loc_edit.location =
+                    GenomeInterval::new(GenomePos::new(pos), GenomePos::new(pos));
+                let exact =
+                    genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38)
+                        .unwrap()
+                        .record;
+                let legacy = genomic_vcf_record(&variant, &provider, GenomeBuild::GRCh38, None)
+                    .unwrap()
+                    .record;
+                let base = &sequence[(pos - 1) as usize..pos as usize];
+                for record in [exact, legacy] {
+                    assert_eq!(record.pos, pos);
+                    assert_eq!(record.reference, base);
+                    assert_eq!(record.alternate, [base]);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn review_round6_exact_builder_requires_literal_vcf_alleles() {
+        for (reference, inserted, accepted) in [
+            ("AC", "T", true),
+            ("NC", "T", true),
+            ("RC", "T", false),
+            ("UC", "T", false),
+            ("AC", "R", false),
+            ("AC", "N", true),
+        ] {
+            let mut provider = crate::reference::mock::JsonProvider::new();
+            provider.add_genomic_sequence("NC_000001.11", reference);
+            provider.add_genomic_sequence("chr1", reference);
+            let mut variant = round6_genomic_variant(NaEdit::Insertion {
+                sequence: InsertedSequence::Literal(Sequence::from_str(inserted).unwrap()),
+            });
+            variant.loc_edit.location = GenomeInterval::new(GenomePos::new(1), GenomePos::new(2));
+            let result =
+                genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38);
+            if accepted {
+                let record = result.unwrap().record;
+                assert_eq!(record.reference, &reference[..1]);
+                assert_eq!(
+                    record.alternate,
+                    vec![format!("{}{inserted}", &reference[..1])]
+                );
+            } else {
+                assert!(
+                    result.is_err(),
+                    "reference={reference}, inserted={inserted}: {result:?}"
+                );
+            }
+            let legacy = genomic_vcf_record(&variant, &provider, GenomeBuild::GRCh38, None)
+                .unwrap()
+                .record;
+            assert_eq!(legacy.reference, &reference[..1]);
+            assert_eq!(
+                legacy.alternate,
+                vec![format!("{}{inserted}", &reference[..1])]
+            );
+        }
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn review_round6_exact_builder_rejects_symbolic_early_returns() {
+        let mut provider = crate::reference::mock::JsonProvider::new();
+        provider.add_genomic_sequence("NC_000001.11", "ACATG");
+        provider.add_genomic_sequence("chr1", "ACATG");
+        let variant = round6_genomic_variant(NaEdit::CopyNumber { count: 2 });
+        assert!(
+            genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38).is_err()
+        );
+        let legacy = genomic_vcf_record(&variant, &provider, GenomeBuild::GRCh38, None)
+            .unwrap()
+            .record;
+        assert_eq!(legacy.reference, "C");
+        assert_eq!(legacy.alternate, vec!["<CNV>"]);
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn review_round6_exact_payload_validation_reuses_reference_read() {
+        struct SingleReadProvider(std::sync::atomic::AtomicUsize);
+        impl ReferenceProvider for SingleReadProvider {
+            fn get_transcript(&self, id: &str) -> Result<std::sync::Arc<Transcript>, FerroError> {
+                Err(FerroError::ReferenceNotFound { id: id.to_string() })
+            }
+            fn get_sequence(
+                &self,
+                _id: &str,
+                _start: u64,
+                _end: u64,
+            ) -> Result<String, FerroError> {
+                panic!("generic sequence fallback must not be used");
+            }
+            fn get_genomic_sequence_exact(
+                &self,
+                id: &str,
+                start: u64,
+                end: u64,
+            ) -> Result<String, FerroError> {
+                assert_eq!((id, start, end), ("NC_000001.11", 1, 3));
+                if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    Ok("CA".to_string())
+                } else {
+                    Err(FerroError::Io {
+                        msg: "redundant exact-reference read".to_string(),
+                    })
+                }
+            }
+        }
+        let seq = || Sequence::from_str("CA").unwrap();
+        let cases = [
+            (
+                NaEdit::Delins {
+                    sequence: InsertedSequence::Literal(Sequence::from_str("AA").unwrap()),
+                    deleted: Some(seq()),
+                    deleted_length: None,
+                    substitution_reference: None,
+                },
+                "AA",
+            ),
+            (
+                NaEdit::Delins {
+                    sequence: InsertedSequence::Literal(Sequence::from_str("AA").unwrap()),
+                    deleted: Some(seq()),
+                    deleted_length: Some(2),
+                    substitution_reference: Some(seq()),
+                },
+                "AA",
+            ),
+            (
+                NaEdit::Inversion {
+                    sequence: Some(seq()),
+                    length: Some(2),
+                },
+                "TG",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (edit, alternate) in cases {
+            let provider = SingleReadProvider(std::sync::atomic::AtomicUsize::new(0));
+            let variant = round6_genomic_variant(edit);
+            match genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38) {
+                Ok(result) => {
+                    assert_eq!(
+                        (
+                            result.record.pos,
+                            result.record.reference.as_str(),
+                            result.record.alternate[0].as_str()
+                        ),
+                        (2, "CA", alternate)
+                    );
+                    assert_eq!(provider.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+                }
+                Err(error) => failures.push(format!("{variant}: {error}")),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "redundant reference reads: {failures:?}"
+        );
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn exact_builder_rejects_nonadjacent_insertion_flanks() {
+        let mut provider = crate::reference::mock::JsonProvider::new();
+        provider.add_genomic_sequence("NC_000001.11", "A".repeat(24));
+        let HgvsVariant::Genome(mut variant) =
+            crate::parse_hgvs("NC_000001.11:g.8_9insAG").unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(
+            genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38).is_ok()
+        );
+        // Model an internal projection result, bypassing the parser's own guard.
+        variant.loc_edit.location = GenomeInterval::new(GenomePos::new(8), GenomePos::new(12));
+        assert!(
+            genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38).is_err()
+        );
+    }
+
+    #[cfg(feature = "web-service")]
+    #[test]
+    fn exact_builder_rejects_authored_payload_span_mismatches() {
+        let mut provider = crate::reference::mock::JsonProvider::new();
+        provider.add_genomic_sequence("NC_000001.11", "A".repeat(24));
+        for input in ["NC_000001.11:g.24delAA", "NC_000001.11:g.24dupAA"] {
+            let HgvsVariant::Genome(variant) = crate::parse_hgvs(input).unwrap() else {
+                unreachable!()
+            };
+            assert!(
+                genomic_hgvs_to_vcf_with_reference(&variant, &provider, GenomeBuild::GRCh38)
+                    .is_err(),
+                "{input}"
+            );
+        }
+    }
+
     #[test]
     fn test_get_reference_base_reads_genomic_contig() {
         // Genomic sequence "ACGTACGT" under chr1; 1-based position N returns
@@ -1377,6 +2149,11 @@ mod tests {
         let transcript = create_test_transcript();
         let mut provider = MockProvider::new();
         let converter = converter_with_genomic_chr1(&transcript, &mut provider, "ACGTACGT");
+        let converter = ReferenceVcfBuilder {
+            provider: converter.provider,
+            genome_build: converter.genome_build,
+            exact_accession: None,
+        };
 
         assert_eq!(converter.get_reference_base("chr1", 1).unwrap(), 'A');
         assert_eq!(converter.get_reference_base("chr1", 2).unwrap(), 'C');
@@ -1391,6 +2168,11 @@ mod tests {
         let transcript = create_test_transcript();
         let mut provider = MockProvider::new();
         let converter = converter_with_genomic_chr1(&transcript, &mut provider, "ACGT");
+        let converter = ReferenceVcfBuilder {
+            provider: converter.provider,
+            genome_build: converter.genome_build,
+            exact_accession: None,
+        };
 
         assert!(converter.get_reference_base("chr1", 0).is_err());
     }
@@ -1400,6 +2182,11 @@ mod tests {
         let transcript = create_test_transcript();
         let mut provider = MockProvider::new();
         let converter = converter_with_genomic_chr1(&transcript, &mut provider, "ACGTACGT");
+        let converter = ReferenceVcfBuilder {
+            provider: converter.provider,
+            genome_build: converter.genome_build,
+            exact_accession: None,
+        };
 
         // Correct 1-based inclusive range maps to the right bases.
         assert_eq!(
