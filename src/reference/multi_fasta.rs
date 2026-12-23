@@ -3344,24 +3344,14 @@ impl MultiFastaProvider {
                         None => cdot.get_transcript_exact(&resolved),
                     };
                     if let Some(tx) = cdot_tx_opt {
-                        // Convert cdot in-memory exons to transcript exons.
-                        // #742: `CdotTranscript.exons` now uses the HGVS
-                        // convention — `[genome_start (1-based incl), genome_end
-                        // (1-based excl), tx_start (0-based incl), tx_end (0-based
-                        // excl)]`. `TxExon` uses 1-based-inclusive coordinates on
-                        // both axes, so convert accordingly.
-                        let exons: Vec<TxExon> = tx
-                            .exons
-                            .iter()
-                            .enumerate()
-                            .map(|(i, e)| TxExon {
-                                number: (i + 1) as u32,
-                                start: e[2] + 1, // tx_start: 0-based incl → 1-based incl
-                                end: e[3],       // tx_end: 0-based excl = 1-based incl
-                                genomic_start: Some(e[0]), // genome_start: already 1-based incl
-                                genomic_end: Some(e[1] - 1), // genome_end: 1-based excl → incl
-                            })
-                            .collect();
+                        // cdot's flat exon table and CDS bounds on the
+                        // 1-based inclusive axes `TxExon` uses (#742). The
+                        // CDS bounds are already flat transcript offsets —
+                        // `from_genome_build` maps cdot's gap-collapsed
+                        // `start_codon`/`stop_codon` onto the exon table's own
+                        // space (#1619) — so this is a pure basis shift.
+                        let flat = tx.flat_coordinates();
+                        let exons: Vec<TxExon> = flat.exons;
 
                         // Validate exon continuity - for mRNA transcripts, tx coordinates
                         // should be contiguous (no gaps). If there are gaps, the cdot data
@@ -3387,30 +3377,15 @@ impl MultiFastaProvider {
                             );
                             self.get_supplemental_cds_info(&resolved, entry.length)
                         } else {
-                            // Compute transcript genomic bounds from exons
-                            let (genomic_start, genomic_end) = if !exons.is_empty() {
-                                let min_start = exons.iter().filter_map(|e| e.genomic_start).min();
-                                let max_end = exons.iter().filter_map(|e| e.genomic_end).max();
-                                (min_start, max_end)
-                            } else {
-                                (None, None)
-                            };
-
                             TranscriptMetadata {
                                 gene_symbol: tx.gene_name.clone(),
                                 strand: tx.strand,
-                                // CDS coordinates: cdot 0-based → transcript 1-based.
-                                // Both bounds are already FLAT transcript offsets
-                                // — `from_genome_build` maps cdot's gap-collapsed
-                                // `start_codon`/`stop_codon` onto the exon table's
-                                // own space (#1619) — so this is a pure basis
-                                // shift with no gap term left to apply here.
-                                cds_start: tx.cds_start.map(|s| s + 1), // 0-based → 1-based
-                                cds_end: tx.cds_end, // 0-based exclusive = 1-based inclusive
+                                cds_start: flat.cds_start,
+                                cds_end: flat.cds_end,
                                 chromosome: Some(tx.contig.clone()),
                                 exons,
-                                genomic_start,
-                                genomic_end,
+                                genomic_start: flat.genomic_start,
+                                genomic_end: flat.genomic_end,
                                 protein_id: tx.protein.clone(),
                                 exon_cigars: tx.exon_cigars.clone(),
                                 cds_start_incomplete: tx.cds_start_incomplete,

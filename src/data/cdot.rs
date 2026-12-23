@@ -30,7 +30,7 @@ use crate::reference::transcript::GenomeBuild;
 use crate::reference::Strand;
 use bincode::Options;
 use once_cell::sync::OnceCell;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -48,7 +48,7 @@ mod rkyv_cache {
     use crate::error::FerroError;
     use crate::reference::Strand;
     use rkyv::{Archive, Deserialize, Serialize};
-    use rustc_hash::FxHashMap;
+    use rustc_hash::{FxHashMap, FxHashSet};
     use std::collections::HashMap;
 
     /// Bump whenever the layout below changes **or its coordinates change
@@ -66,7 +66,10 @@ mod rkyv_cache {
     // a v3 cache would rehydrate the 58 gapped GRCh38 builds with a CDS short by
     // the enclosed gap, which is exactly the defect this bump exists to stop
     // surviving in a cache.
-    pub(super) const RKYV_FORMAT_VERSION: u32 = 4;
+    // v5 (#2303): `RkyvSnapshot` gained `unestablished_primary`, the primary
+    // accessions loaded from flat rows that did not name their genome build. A
+    // v4 cache cannot say which rows those are, so it is rejected and rebuilt.
+    pub(super) const RKYV_FORMAT_VERSION: u32 = 5;
 
     #[derive(Archive, Serialize, Deserialize)]
     pub(super) struct RkyvCigar {
@@ -101,6 +104,8 @@ mod rkyv_cache {
         pub(super) lrg_to_refseq: HashMap<String, String>,
         pub(super) primary_build: Option<String>,
         pub(super) alt_build_transcripts: HashMap<String, HashMap<String, RkyvTx>>,
+        /// See [`CdotMapper::unestablished_primary`]; sorted for a stable layout.
+        pub(super) unestablished_primary: Vec<String>,
     }
 
     fn strand_to_i8(s: Strand) -> i8 {
@@ -215,6 +220,7 @@ mod rkyv_cache {
         pub lrg_to_refseq: FxHashMap<String, String>,
         pub primary_build: Option<String>,
         pub alt_build_transcripts: FxHashMap<String, FxHashMap<String, CdotTranscript>>,
+        pub unestablished_primary: FxHashSet<String>,
     }
 
     /// Materialize owned cdot maps from a validated archive in a single pass.
@@ -266,6 +272,11 @@ mod rkyv_cache {
             lrg_to_refseq: str_map(&a.lrg_to_refseq),
             primary_build: a.primary_build.as_ref().map(|s| s.as_str().to_string()),
             alt_build_transcripts,
+            unestablished_primary: a
+                .unestablished_primary
+                .iter()
+                .map(|s| s.as_str().to_string())
+                .collect(),
         })
     }
 
@@ -360,21 +371,33 @@ mod rkyv_cache {
             // than the root record cannot be accessed at all.
             if self.mmap.len() < std::mem::size_of::<ArchivedRkyvSnapshot>() {
                 return Err(FerroError::Io {
-                    msg: format!("cdot rkyv archive is truncated ({} bytes)", self.mmap.len()),
+                    msg: format!(
+                        "cdot rkyv archive is truncated ({} bytes); {}",
+                        self.mmap.len(),
+                        super::CDOT_CACHE_REBUILD_HINT
+                    ),
                 });
             }
             // Checked access validates the entire archive's structure; only after
             // it succeeds is the unchecked path in `root()` sound.
             let root = rkyv::access::<ArchivedRkyvSnapshot, rkyv::rancor::Error>(&self.mmap[..])
                 .map_err(|e| FerroError::Io {
-                    msg: format!("cdot rkyv archive failed structural validation: {e}"),
+                    // An archive written by another cache format version
+                    // usually fails here, before its version can be read.
+                    msg: format!(
+                        "cdot rkyv archive failed structural validation (corrupt, or written \
+                         by another cache format version): {e}; {}",
+                        super::CDOT_CACHE_REBUILD_HINT
+                    ),
                 })?;
             let version = root.format_version.to_native();
             if version != RKYV_FORMAT_VERSION {
                 return Err(FerroError::Io {
                     msg: format!(
-                        "cdot rkyv schema version {} != expected {}",
-                        version, RKYV_FORMAT_VERSION
+                        "cdot rkyv cache format version {} is not the current version {}; {}",
+                        version,
+                        RKYV_FORMAT_VERSION,
+                        super::CDOT_CACHE_REBUILD_HINT
                     ),
                 });
             }
@@ -616,6 +639,11 @@ mod rkyv_cache {
                 .iter()
                 .map(|(b, txs)| (b.clone(), map(txs)))
                 .collect(),
+            unestablished_primary: {
+                let mut accessions: Vec<String> = m.unestablished_primary.iter().cloned().collect();
+                accessions.sort_unstable();
+                accessions
+            },
         })
     }
 
@@ -653,6 +681,7 @@ mod rkyv_cache {
             lrg_to_refseq: HashMap::new(),
             primary_build: None,
             alt_build_transcripts: HashMap::new(),
+            unestablished_primary: Vec::new(),
         };
         rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
             .expect("serialize test archive")
@@ -691,8 +720,69 @@ mod rkyv_cache {
             let round_tripped = tx_from_archived(archived).expect("deserialize RkyvTx");
             assert!(round_tripped.cds_start_incomplete);
         }
+
+        /// The v4 snapshot layout, before `unestablished_primary` (#2303).
+        #[derive(Archive, Serialize)]
+        struct RkyvSnapshotV4 {
+            format_version: u32,
+            transcripts: HashMap<String, RkyvTx>,
+            contig_index: HashMap<String, Vec<String>>,
+            contig_alias_to_canonical: HashMap<String, String>,
+            base_to_versioned: HashMap<String, String>,
+            lrg_to_refseq: HashMap<String, String>,
+            primary_build: Option<String>,
+            alt_build_transcripts: HashMap<String, HashMap<String, RkyvTx>>,
+        }
+
+        /// A cache in the previous layout, or stamped with another version, is
+        /// refused with a message that says how to rebuild it.
+        #[test]
+        fn an_archive_from_another_format_version_asks_for_a_rebuild() {
+            let temp = tempfile::TempDir::new().unwrap();
+            let v4 = RkyvSnapshotV4 {
+                format_version: RKYV_FORMAT_VERSION - 1,
+                transcripts: HashMap::new(),
+                contig_index: HashMap::new(),
+                contig_alias_to_canonical: HashMap::new(),
+                base_to_versioned: HashMap::new(),
+                lrg_to_refseq: HashMap::new(),
+                primary_build: Some("GRCh38".to_string()),
+                alt_build_transcripts: HashMap::new(),
+            };
+            let old_layout = temp.path().join("v4.rkyv");
+            std::fs::write(
+                &old_layout,
+                rkyv::to_bytes::<rkyv::rancor::Error>(&v4).unwrap(),
+            )
+            .unwrap();
+
+            let mut current_layout = snapshot_from_mapper(&CdotMapper::new()).unwrap();
+            current_layout.format_version = RKYV_FORMAT_VERSION + 1;
+            let other_version = temp.path().join("other-version.rkyv");
+            std::fs::write(
+                &other_version,
+                rkyv::to_bytes::<rkyv::rancor::Error>(&current_layout).unwrap(),
+            )
+            .unwrap();
+
+            for path in [old_layout, other_version] {
+                let error = CdotMapper::from_rkyv_file(&path)
+                    .expect_err("another format version must be refused")
+                    .to_string();
+                assert!(
+                    error.contains(super::super::CDOT_CACHE_REBUILD_HINT),
+                    "{}: {error}",
+                    path.display()
+                );
+            }
+        }
     }
 }
+
+/// How to recover from a cdot cache this build cannot read (another format
+/// version, truncated or corrupt).
+const CDOT_CACHE_REBUILD_HINT: &str =
+    "rebuild it with `ferro prepare`, or delete it so it is regenerated from the cdot JSON";
 
 /// Magic bytes prefixing a cdot bincode cache file, followed by a `u32`
 /// schema version. The version MUST be bumped whenever the serialized layout
@@ -717,7 +807,9 @@ const CDOT_BINCODE_MAGIC: [u8; 4] = *b"FCDT";
 // `RKYV_FORMAT_VERSION`, not after it: a *fresh* v3 bincode cache is loaded in
 // preference to the JSON and then PROMOTED to an rkyv archive, so leaving it at
 // 3 would launder the stale values into a current-version rkyv file.
-const CDOT_BINCODE_VERSION: u32 = 4;
+// v5 (#2303): `CdotMapperSnapshot` gained `unestablished_primary` as a trailing
+// field. Moves with `RKYV_FORMAT_VERSION` for the same promotion reason.
+const CDOT_BINCODE_VERSION: u32 = 5;
 
 /// Parse the integer version suffix of an accession (`"NM_003002.4"` -> `Some(4)`),
 /// or `None` when there is no trailing numeric `.<n>`. Used to pick the highest
@@ -818,6 +910,35 @@ struct RawCdotTranscript {
     cds_start: Option<u64>,
     #[serde(default)]
     cds_end: Option<u64>,
+    /// Genome build a flat row's `contig` and `exons` are on (e.g. `"GRCh37"`).
+    /// A flat row that names its build is placed on that build; one that does
+    /// not is loaded under the loader's build but recorded as having no
+    /// established build ([`CdotMapper::unestablished_primary`]), since that
+    /// build is a default, not evidence about the row.
+    #[serde(default, deserialize_with = "deserialize_genome_build")]
+    genome_build: Option<String>,
+}
+
+/// Read a flat row's `genome_build`, spelled as the service and cdot spell
+/// builds (`GRCh37`, `GRCh38`). `hg19`/`hg38` and other capitalizations are
+/// accepted for those two. Any other label is kept as written and warned
+/// about: the row then belongs to that build only, which no GRCh37/GRCh38
+/// request reaches, so it is refused rather than placed on a guessed build.
+fn deserialize_genome_build<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let label = Option::<String>::deserialize(deserializer)?;
+    Ok(
+        label.map(|label| match label.to_ascii_lowercase().as_str() {
+            "grch37" | "hg19" => "GRCh37".to_string(),
+            "grch38" | "hg38" => "GRCh38".to_string(),
+            _ => {
+                log::warn!("cdot flat row names unrecognized genome_build {label:?}");
+                label
+            }
+        }),
+    )
 }
 
 /// Genome build specific data in cdot format.
@@ -867,8 +988,26 @@ impl RawCdotTranscript {
             }
         }
 
-        // Fall back to flat format
+        // Fall back to flat format, but only on the build a flat row names, if
+        // it names one.
+        if self
+            .genome_build
+            .as_deref()
+            .is_some_and(|named| named != genome_build)
+        {
+            return None;
+        }
         self.from_flat_format()
+    }
+
+    /// Whether [`Self::to_transcript`] for `genome_build` reads a flat row that
+    /// does not name its build.
+    fn is_flat_without_build(&self, genome_build: &str) -> bool {
+        self.genome_build.is_none()
+            && !self
+                .genome_builds
+                .as_ref()
+                .is_some_and(|builds| builds.contains_key(genome_build))
     }
 
     /// Convert from nested genome_builds format.
@@ -1343,7 +1482,58 @@ impl Exon {
     }
 }
 
+/// A cdot record's flat exon table and CDS bounds on
+/// [`crate::reference::Transcript`]'s 1-based inclusive axes.
+///
+/// cdot exons are `[genome_start (1-based incl), genome_end (1-based excl),
+/// tx_start (0-based incl), tx_end (0-based excl)]` and its CDS bounds are
+/// 0-based half-open on the same flat transcript axis (#742, #1619). This is
+/// a basis shift only: it applies no CIGAR and makes no decision about gaps.
+#[derive(Debug, Clone)]
+pub(crate) struct FlatCoordinates {
+    /// One exon per cdot exon, numbered from 1 in cdot's (transcript) order.
+    pub(crate) exons: Vec<crate::reference::transcript::Exon>,
+    /// First CDS base, 1-based inclusive.
+    pub(crate) cds_start: Option<u64>,
+    /// Last CDS base, 1-based inclusive.
+    pub(crate) cds_end: Option<u64>,
+    /// Lowest exon genomic start, 1-based inclusive. `None` with no exons.
+    pub(crate) genomic_start: Option<u64>,
+    /// Highest exon genomic end, 1-based inclusive. `None` with no exons.
+    pub(crate) genomic_end: Option<u64>,
+}
+
 impl CdotTranscript {
+    /// This record's exon table and CDS bounds in the 1-based inclusive
+    /// coordinates [`crate::reference::Transcript`] uses. Shared by the
+    /// FASTA-backed `MultiFastaProvider` path and the web service, so both
+    /// read a cdot record the same way.
+    pub(crate) fn flat_coordinates(&self) -> FlatCoordinates {
+        let exons: Vec<crate::reference::transcript::Exon> = self
+            .exons
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                crate::reference::transcript::Exon::with_genomic(
+                    (i + 1) as u32,
+                    e[2] + 1,               // tx_start: 0-based incl → 1-based incl
+                    e[3],                   // tx_end: 0-based excl = 1-based incl
+                    e[0],                   // genome_start: already 1-based incl
+                    e[1].saturating_sub(1), // genome_end: 1-based excl → incl
+                )
+            })
+            .collect();
+        let genomic_start = exons.iter().filter_map(|e| e.genomic_start).min();
+        let genomic_end = exons.iter().filter_map(|e| e.genomic_end).max();
+        FlatCoordinates {
+            exons,
+            cds_start: self.cds_start.map(|s| s + 1), // 0-based → 1-based
+            cds_end: self.cds_end,                    // 0-based excl = 1-based incl
+            genomic_start,
+            genomic_end,
+        }
+    }
+
     /// Get exons as structured objects.
     pub fn get_exons(&self) -> Vec<Exon> {
         self.exons
@@ -1951,6 +2141,8 @@ struct CdotMapperSnapshot {
     /// load. Part of the v1 layout — a cache missing it fails the version/EOF
     /// guard and is regenerated.
     alt_build_transcripts: HashMap<String, HashMap<String, CdotTranscriptSnapshot>>,
+    /// Added in v5; see [`CdotMapper::unestablished_primary`].
+    unestablished_primary: Vec<String>,
 }
 
 /// Borrowed view of CdotMapper for zero-copy serialization to bincode.
@@ -1966,6 +2158,8 @@ struct CdotMapperSnapshotRef<'a> {
     lrg_to_refseq: &'a FxHashMap<String, String>,
     primary_build: Option<&'a str>,
     alt_build_transcripts: HashMap<&'a String, HashMap<&'a String, CdotTranscriptSnapshotRef<'a>>>,
+    /// Sorted, so equal mappers write equal caches.
+    unestablished_primary: Vec<&'a String>,
 }
 
 /// Bincode-friendly snapshot of CdotTranscript, using standard Strand serde.
@@ -2100,6 +2294,14 @@ pub struct CdotMapper {
     /// [`primary_build`](Self::primary_build) so downstream callers can
     /// honor uncertainty rather than assume a default (#389 follow-up).
     primary_build: Option<String>,
+    /// Primary-build accessions whose alignment came from a flat cdot row that
+    /// did not name its genome build. For those rows [`Self::primary_build`]
+    /// is the loader's default build, not evidence about the row, so their
+    /// build is not established: see
+    /// [`get_transcript_on_build_with_provenance`](Self::get_transcript_on_build_with_provenance).
+    /// [`Self::add_transcript`] clears an accession (its caller states the
+    /// build). Persisted in both cache formats.
+    unestablished_primary: FxHashSet<String>,
     /// Lazily-built per-contig SuperIntervals index for stabbing queries.
     ///
     /// Built on the first call to `transcripts_at_position` from the contents of
@@ -2203,6 +2405,7 @@ impl Clone for CdotMapper {
             lrg_to_refseq: self.lrg_to_refseq.clone(),
             alt_build_transcripts: self.alt_build_transcripts.clone(),
             primary_build: self.primary_build.clone(),
+            unestablished_primary: self.unestablished_primary.clone(),
             contig_query_index: OnceCell::new(),
             alt_build_query_index: OnceCell::new(),
             transcript_genome_spans: OnceCell::new(),
@@ -2315,6 +2518,7 @@ impl CdotMapper {
             lrg_to_refseq: FxHashMap::default(),
             alt_build_transcripts: FxHashMap::default(),
             primary_build: Some("GRCh38".to_string()),
+            unestablished_primary: FxHashSet::default(),
             archive: None,
             contig_query_index: OnceCell::new(),
             alt_build_query_index: OnceCell::new(),
@@ -2480,8 +2684,8 @@ impl CdotMapper {
         if version != CDOT_BINCODE_VERSION {
             return Err(FerroError::Io {
                 msg: format!(
-                    "cdot bincode schema version {} != expected {}",
-                    version, CDOT_BINCODE_VERSION
+                    "cdot bincode cache format version {} is not the current version {}; {}",
+                    version, CDOT_BINCODE_VERSION, CDOT_CACHE_REBUILD_HINT
                 ),
             });
         }
@@ -2522,6 +2726,7 @@ impl CdotMapper {
             // that pre-date this field surface as `None` rather than
             // claiming a fabricated GRCh38 (#389 follow-up).
             primary_build: snapshot.primary_build,
+            unestablished_primary: snapshot.unestablished_primary.into_iter().collect(),
             archive: None,
             contig_query_index: OnceCell::new(),
             alt_build_query_index: OnceCell::new(),
@@ -2566,6 +2771,11 @@ impl CdotMapper {
                 .iter()
                 .map(|(build, txs)| (build, txs.iter().map(|(k, v)| (k, v.into())).collect()))
                 .collect(),
+            unestablished_primary: {
+                let mut accessions: Vec<&String> = self.unestablished_primary.iter().collect();
+                accessions.sort_unstable();
+                accessions
+            },
         };
         // Write to a unique temp sibling, then atomically rename, so a crash
         // mid-write or a concurrent reader never observes a half-written cache.
@@ -2641,6 +2851,7 @@ impl CdotMapper {
             lrg_to_refseq: maps.lrg_to_refseq,
             alt_build_transcripts: maps.alt_build_transcripts,
             primary_build: maps.primary_build,
+            unestablished_primary: maps.unestablished_primary,
             contig_query_index: OnceCell::new(),
             alt_build_query_index: OnceCell::new(),
             transcript_genome_spans: OnceCell::new(),
@@ -2903,8 +3114,21 @@ impl CdotMapper {
             lrg_to_refseq: other_lrg,
             contig_alias_to_canonical: other_aliases,
             archive: other_archive,
+            primary_build: other_primary_build,
+            unestablished_primary: other_unestablished,
             ..
         } = other;
+        // `other`'s primary view is on `build_name` when it was loaded as that
+        // build. Otherwise (`load_secondary_build` reads with the default build)
+        // only its rows without an established build belong here: the caller
+        // names `build_name` for the whole source, so for those nothing else
+        // placed them. That covers a legacy cache with no primary build. A row
+        // established on another build (nested under it, or a flat row naming
+        // it) is not `build_name`'s alignment.
+        let on_build = |acc: &str| match other_primary_build.as_deref() {
+            None => true,
+            Some(other_build) => other_build == build_name || other_unestablished.contains(acc),
+        };
 
         // The requested build's transcripts can arrive two ways: as `other`'s
         // primary view (when the secondary file's primary build *is*
@@ -2923,11 +3147,15 @@ impl CdotMapper {
             // cached secondary build silently contributes nothing (#974).
             if let Some(archive) = &other_archive {
                 for (acc, tx) in archive.materialize_lossy() {
-                    target.insert(acc, tx);
+                    if on_build(&acc) {
+                        target.insert(acc, tx);
+                    }
                 }
             }
             for (acc, tx) in other_transcripts {
-                target.insert(acc, tx);
+                if on_build(&acc) {
+                    target.insert(acc, tx);
+                }
             }
         }
         // Fold in any builds the secondary file nested under `genome_builds`,
@@ -3012,10 +3240,43 @@ impl CdotMapper {
             lrg_to_refseq: other_lrg,
             contig_alias_to_canonical: other_aliases,
             archive: other_archive,
+            primary_build: other_primary_build,
+            unestablished_primary: other_unestablished,
             ..
         } = other;
 
+        // `merge_primary_build` reads `other` with the default build, which
+        // need not be ours. A row established on another build (nested under
+        // it, or a flat row naming it) joins that build's view, not our
+        // primary one. A row without an established build (a flat row that did
+        // not name one, or any row of a legacy cache with no primary build) is
+        // merged here and stays unestablished.
+        let other_build_unknown = other_primary_build.is_none();
+        // With no primary build of our own, every lookup reads the primary
+        // map, so nothing is routed away from it.
+        let elsewhere = match self.primary_build.as_deref() {
+            None => None,
+            Some(own) => other_primary_build.filter(|other_build| other_build != own),
+        };
         let mut merged = 0usize;
+        let mut merge = |this: &mut Self, acc: String, tx: CdotTranscript| {
+            let unestablished = other_build_unknown || other_unestablished.contains(&acc);
+            match &elsewhere {
+                Some(other_build) if !unestablished => {
+                    this.alt_build_transcripts
+                        .entry(other_build.clone())
+                        .or_default()
+                        .insert(acc, tx);
+                }
+                _ => {
+                    this.add_transcript(acc.clone(), tx);
+                    if unestablished {
+                        this.unestablished_primary.insert(acc);
+                    }
+                    merged += 1;
+                }
+            }
+        };
         // An archive-backed `other` (loaded from a `.rkyv` cache) keeps its
         // primary transcripts in the mmap'd archive, not the `transcripts`
         // overlay. Fold those in FIRST so the overlay (runtime modifications)
@@ -3024,19 +3285,26 @@ impl CdotMapper {
         // skipped per-record, matching lazy-lookup behaviour.
         if let Some(archive) = &other_archive {
             for (acc, tx) in archive.materialize_lossy() {
-                self.add_transcript(acc, tx);
-                merged += 1;
+                merge(self, acc, tx);
             }
         }
         for (accession, tx) in other_transcripts {
-            self.add_transcript(accession, tx);
-            merged += 1;
+            merge(self, accession, tx);
         }
         // Fold in any non-primary builds the merged file nested under
         // `genome_builds` (e.g. GRCh37 ENST views), without overwriting the
         // authoritative primary build.
         for (nested_build, txs) in other_alt {
             if Some(nested_build.as_str()) == self.primary_build.as_deref() {
+                // `other` was read with another default build, so its view of
+                // our build holds rows established on it. Add those we lack;
+                // a record we already have stays authoritative.
+                for (acc, tx) in txs {
+                    if self.primary_lookup(&acc, true).is_none() {
+                        self.add_transcript(acc, tx);
+                        merged += 1;
+                    }
+                }
                 continue;
             }
             let dest = self.alt_build_transcripts.entry(nested_build).or_default();
@@ -3092,8 +3360,29 @@ impl CdotMapper {
                 }
             }
 
+            // A flat row that names another build belongs to that build's view.
+            if let Some(named) = raw_transcript.genome_build.as_deref() {
+                let nested = raw_transcript
+                    .genome_builds
+                    .as_ref()
+                    .is_some_and(|builds| builds.contains_key(named));
+                if named != genome_build && !nested {
+                    if let Some(tx) = raw_transcript.from_flat_format() {
+                        mapper
+                            .alt_build_transcripts
+                            .entry(named.to_string())
+                            .or_default()
+                            .insert(accession.clone(), tx);
+                    }
+                }
+            }
+
+            let unestablished = raw_transcript.is_flat_without_build(genome_build);
             if let Some(transcript) = raw_transcript.to_transcript(genome_build, codon_space) {
-                mapper.add_transcript(accession, transcript);
+                mapper.add_transcript(accession.clone(), transcript);
+                if unestablished {
+                    mapper.unestablished_primary.insert(accession);
+                }
             }
         }
 
@@ -3153,6 +3442,8 @@ impl CdotMapper {
             }
         }
 
+        // The caller states this record's build (the mapper's primary build).
+        self.unestablished_primary.remove(&accession);
         self.transcripts.insert(accession, transcript);
 
         // Any previously-built query index is stale now. The next query will
@@ -3320,9 +3611,10 @@ impl CdotMapper {
         // ENS*-gated so a RefSeq probe never materializes the Ensembl mapper.
         self.primary_contains(accession)
             || (accession.starts_with("ENS")
-                && self
-                    .deferred_ensembl_mapper()
-                    .is_some_and(|ens| ens.has_transcript_exact(accession)))
+                && (self.ensembl_on_primary_build(accession, true).is_some()
+                    || self
+                        .deferred_ensembl_mapper()
+                        .is_some_and(|ens| ens.has_transcript_exact(accession))))
     }
 
     /// Name of the genome build whose data populates [`Self::transcripts`],
@@ -3342,47 +3634,172 @@ impl CdotMapper {
         self.primary_build.as_deref()
     }
 
+    /// Primary-build lookup shared by [`get_transcript`](Self::get_transcript)
+    /// (`exact == false`) and [`get_transcript_exact`](Self::get_transcript_exact)
+    /// (`exact == true`), without the deferred Ensembl fallback. Also reports
+    /// whether the record's build is established: false when the mapper's
+    /// primary build is unknown or the record came from a flat row that did
+    /// not name its build.
+    fn primary_lookup(&self, accession: &str, exact: bool) -> Option<(&CdotTranscript, bool)> {
+        let found = |key: &str| {
+            self.primary_transcript(key).map(|tx| {
+                let established =
+                    self.primary_build.is_some() && !self.unestablished_primary.contains(key);
+                (tx, established)
+            })
+        };
+        let version_fallback = |accession: &str| {
+            let base = accession.split('.').next()?;
+            found(self.base_to_versioned.get(base)?)
+        };
+
+        if let Some(hit) = found(accession) {
+            return Some(hit);
+        }
+        // Version fallback (e.g., NM_000088.2 -> NM_000088.3).
+        if !exact {
+            if let Some(hit) = version_fallback(accession) {
+                return Some(hit);
+            }
+        }
+        // An LRG transcript resolves through its RefSeq mapping, exactly, and
+        // for the inexact lookup also through that RefSeq's version fallback.
+        if accession.starts_with("LRG_") {
+            let refseq = self.lrg_to_refseq.get(accession)?;
+            if let Some(hit) = found(refseq) {
+                return Some(hit);
+            }
+            if !exact {
+                return version_fallback(refseq);
+            }
+        }
+        None
+    }
+
+    /// [`get_transcript_on_build_exact`](Self::get_transcript_on_build_exact)
+    /// (`exact == true`) or [`get_transcript_on_build`](Self::get_transcript_on_build)
+    /// (`exact == false`), also reporting whether the returned alignment's
+    /// build is established.
+    ///
+    /// A non-primary build's records are established: their build was named
+    /// by their source (a nested `genome_builds` key or a flat row's
+    /// `genome_build`) or by the caller that layered the source as that build
+    /// ([`load_secondary_build`](Self::load_secondary_build),
+    /// [`defer_secondary_build`](Self::defer_secondary_build)). A primary-build record is established unless
+    /// the mapper's primary build is unknown or the record came from a flat
+    /// cdot row that did not name its build, in which case the primary build is
+    /// only the loader's default: its contig can be trusted only when it is an
+    /// exact, build-specific accession, never as a chromosome alias.
+    pub fn get_transcript_on_build_with_provenance(
+        &self,
+        accession: &str,
+        build: &str,
+        exact: bool,
+    ) -> Option<(&CdotTranscript, bool)> {
+        let primary_matches = self.primary_build.as_deref().is_none_or(|pb| pb == build);
+        if primary_matches {
+            return self.get_transcript_with_provenance(accession, exact);
+        }
+        let tx = if exact {
+            self.get_transcript_on_build_exact(accession, build)
+        } else {
+            self.get_transcript_on_build(accession, build)
+        };
+        match tx {
+            Some(tx) => Some((tx, true)),
+            None => self.ensembl_on_build_with_provenance(accession, Some(build), exact),
+        }
+    }
+
+    /// [`get_transcript_exact`](Self::get_transcript_exact) (`exact == true`)
+    /// or [`get_transcript`](Self::get_transcript) (`exact == false`) on the
+    /// primary build, also reporting whether the record's build is established
+    /// (see [`get_transcript_on_build_with_provenance`](Self::get_transcript_on_build_with_provenance)).
+    pub fn get_transcript_with_provenance(
+        &self,
+        accession: &str,
+        exact: bool,
+    ) -> Option<(&CdotTranscript, bool)> {
+        if let Some(hit) = self.primary_lookup(accession, exact) {
+            return Some(hit);
+        }
+        if accession.starts_with("LRG_") && self.lrg_to_refseq.contains_key(accession) {
+            return None;
+        }
+        if accession.starts_with("ENS") {
+            if let Some(hit) = self.ensembl_on_build_with_provenance(
+                accession,
+                self.primary_build.as_deref(),
+                exact,
+            ) {
+                return Some(hit);
+            }
+            // The deferred Ensembl source is read with the default build, so
+            // its primary rows are established here only when that is our build.
+            // A row established on another known build is not our record; a row
+            // that names no build is returned unestablished.
+            let ensembl = self.deferred_ensembl_mapper()?;
+            let same_build =
+                self.primary_build.is_some() && ensembl.primary_build == self.primary_build;
+            let other_build = matches!(
+                (self.primary_build.as_deref(), ensembl.primary_build.as_deref()),
+                (Some(ours), Some(theirs)) if ours != theirs
+            );
+            return ensembl
+                .get_transcript_with_provenance(accession, exact)
+                .filter(|(_, established)| !(*established && other_build))
+                .map(|(tx, established)| (tx, established && same_build));
+        }
+        None
+    }
+
+    /// The deferred Ensembl source's established record of `accession` on
+    /// `build`: a row nested under that build or naming it, or one on the
+    /// source's own build when that is `build`. The source is read with the
+    /// default build, so a row naming another build sits in its alternate view.
+    fn ensembl_on_build_with_provenance(
+        &self,
+        accession: &str,
+        build: Option<&str>,
+        exact: bool,
+    ) -> Option<(&CdotTranscript, bool)> {
+        let build = build?;
+        if !accession.starts_with("ENS") {
+            return None;
+        }
+        let ensembl = self.deferred_ensembl_mapper()?;
+        ensembl.primary_build.as_ref()?;
+        ensembl
+            .get_transcript_on_build_with_provenance(accession, build, exact)
+            .filter(|(_, established)| *established)
+    }
+
+    /// The deferred Ensembl record of `accession` established on this mapper's
+    /// own build. On a mapper whose build is not the Ensembl source's default,
+    /// a row naming our build sits in the source's alternate view, which the
+    /// source's primary-only accessors do not consult.
+    fn ensembl_on_primary_build(&self, accession: &str, exact: bool) -> Option<&CdotTranscript> {
+        self.ensembl_on_build_with_provenance(accession, self.primary_build.as_deref(), exact)
+            .map(|(tx, _)| tx)
+    }
+
     /// RefSeq transcript if an LRG mapping has been loaded.
     ///
     /// Supports version fallback: if "NM_000088.2" is not found but "NM_000088.3"
     /// exists, the latter will be returned.
     pub fn get_transcript(&self, accession: &str) -> Option<&CdotTranscript> {
-        // First try direct lookup
-        if let Some(tx) = self.primary_transcript(accession) {
+        if let Some((tx, _)) = self.primary_lookup(accession, false) {
             return Some(tx);
-        }
-
-        // Try version fallback (e.g., NM_000088.2 -> NM_000088.3)
-        if let Some(base) = accession.split('.').next() {
-            if let Some(versioned) = self.base_to_versioned.get(base) {
-                if let Some(tx) = self.primary_transcript(versioned) {
-                    return Some(tx);
-                }
-            }
-        }
-
-        // For LRG transcripts, try to find via RefSeq mapping
-        if accession.starts_with("LRG_") {
-            if let Some(refseq) = self.lrg_to_refseq.get(accession) {
-                // Try direct lookup of RefSeq
-                if let Some(tx) = self.primary_transcript(refseq) {
-                    return Some(tx);
-                }
-                // Try version fallback for RefSeq too
-                if let Some(base) = refseq.split('.').next() {
-                    if let Some(versioned) = self.base_to_versioned.get(base) {
-                        if let Some(tx) = self.primary_transcript(versioned) {
-                            return Some(tx);
-                        }
-                    }
-                }
-            }
         }
 
         // Deferred Ensembl (#964): an `ENS*` accession absent from the primary
         // (RefSeq) map resolves via the lazily-loaded Ensembl mapper, including
         // that mapper's own version fallback. RefSeq accessions never reach here
-        // for Ensembl, so a pure-RefSeq workload never materializes it.
+        // for Ensembl, so a pure-RefSeq workload never materializes it. A row
+        // naming our build comes first (see `ensembl_on_primary_build`).
+        if let Some(tx) = self.ensembl_on_primary_build(accession, false) {
+            return Some(tx);
+        }
         self.ensembl_fallback(accession, |ens| ens.get_transcript(accession))
     }
 
@@ -3403,18 +3820,21 @@ impl CdotMapper {
     /// The LRG → RefSeq mapping is honored exactly (it is an alias to a specific
     /// `accession.version`, not a version fuzz).
     pub fn get_transcript_exact(&self, accession: &str) -> Option<&CdotTranscript> {
-        if let Some(tx) = self.primary_transcript(accession) {
+        if let Some((tx, _)) = self.primary_lookup(accession, true) {
             return Some(tx);
         }
-        if accession.starts_with("LRG_") {
-            if let Some(refseq) = self.lrg_to_refseq.get(accession) {
-                return self.primary_transcript(refseq);
-            }
+        if accession.starts_with("LRG_") && self.lrg_to_refseq.contains_key(accession) {
+            // An LRG alias names one RefSeq record; do not fall through to Ensembl.
+            return None;
         }
         // Deferred Ensembl (#964): version-exact ENS* lookup via the lazy mapper.
         // The build-aware `*_on_build_exact` / `*_exact_any_build` variants reach
         // GRCh38 Ensembl through their delegation to this method on the primary
-        // build, so wiring here covers them too.
+        // build, so wiring here covers them too. A row naming our build comes
+        // first (see `ensembl_on_primary_build`).
+        if let Some(tx) = self.ensembl_on_primary_build(accession, true) {
+            return Some(tx);
+        }
         self.ensembl_fallback(accession, |ens| ens.get_transcript_exact(accession))
     }
 
@@ -3556,8 +3976,12 @@ impl CdotMapper {
             // hold more than one version of the same base accession, and
             // returning whichever the hasher landed on first was nondeterministic
             // across runs (#389 follow-up).
+            //
+            // Siblings with the same numeric version (`.1` and `.01`) are
+            // ordered by key, shortest (the canonical spelling) first, so the
+            // choice does not depend on map order either.
             if let Some(base) = resolved.split('.').next() {
-                let mut best: Option<(u32, &CdotTranscript)> = None;
+                let mut best: Option<(u32, &str, &CdotTranscript)> = None;
                 for (k, v) in alt {
                     if !(k.starts_with(base) && k[base.len()..].starts_with('.')) {
                         continue;
@@ -3567,11 +3991,15 @@ impl CdotMapper {
                         .next()
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(0);
-                    if best.is_none_or(|(cur, _)| ver > cur) {
-                        best = Some((ver, v));
+                    let better = best.is_none_or(|(cur, cur_key, _)| {
+                        ver > cur
+                            || (ver == cur && (k.len(), k.as_str()) < (cur_key.len(), cur_key))
+                    });
+                    if better {
+                        best = Some((ver, k.as_str(), v));
                     }
                 }
-                if let Some((_, tx)) = best {
+                if let Some((_, _, tx)) = best {
                     return Some(tx);
                 }
             }
@@ -3608,7 +4036,8 @@ impl CdotMapper {
         cell.get_or_init(|| {
             let path = self.deferred_alt_sources.get(build)?;
             match Self::load(path) {
-                Ok(m) => {
+                Ok(mut m) => {
+                    m.place_unestablished_on(build);
                     let n = m.alt_build_transcripts.get(build).map_or(0, |t| t.len());
                     eprintln!("Loaded {n} {build} transcripts (deferred secondary build)");
                     Some(Box::new(m))
@@ -3623,6 +4052,35 @@ impl CdotMapper {
             }
         })
         .as_deref()
+    }
+
+    /// File this mapper's primary rows without an established build under
+    /// `build`'s view, as [`Self::load_secondary_build`] does for a source the
+    /// caller names `build`. A deferred secondary source is read with the
+    /// default build, and only its `build` view is consulted; without this its
+    /// unnamed flat rows would sit in a primary view no lookup reads. A row
+    /// already in `build`'s view (nested under it, or naming it) is kept, and a
+    /// row established on another build is not moved.
+    fn place_unestablished_on(&mut self, build: &str) {
+        if self.primary_build.as_deref() == Some(build) || self.unestablished_primary.is_empty() {
+            return;
+        }
+        let rows: Vec<(String, CdotTranscript)> = self
+            .unestablished_primary
+            .iter()
+            .filter_map(|acc| {
+                self.primary_transcript(acc)
+                    .map(|tx| (acc.clone(), tx.clone()))
+            })
+            .collect();
+        let target = self
+            .alt_build_transcripts
+            .entry(build.to_string())
+            .or_default();
+        for (acc, tx) in rows {
+            target.entry(acc).or_insert(tx);
+        }
+        self.alt_build_query_index = OnceCell::new();
     }
 
     /// Test probe: has the deferred-load attempt for `build` completed (whether it loaded or failed)?
@@ -3873,8 +4331,13 @@ impl CdotMapper {
         // with a DIRECT lookup on the Ensembl mapper's own span table (this is
         // not the RefSeq-scoped genomic *enumeration* of #933). Without this,
         // genome-pivot projection onto any `ENS*` transcript fails with
-        // `ReferenceNotFound`.
+        // `ReferenceNotFound`. A row naming our build comes first (see
+        // `ensembl_on_primary_build`), with the same degenerate-span rule.
         if transcript_id.starts_with("ENS") {
+            if let Some(tx) = self.ensembl_on_primary_build(transcript_id, true) {
+                let (min, max) = tx.genome_span()?;
+                return (max > min).then_some((min, max));
+            }
             return self
                 .deferred_ensembl_mapper()?
                 .transcript_genome_span(transcript_id);
@@ -4708,6 +5171,7 @@ mod tests {
             exons: None,
             cds_start: None,
             cds_end: None,
+            genome_build: None,
         }
     }
 
@@ -6890,14 +7354,349 @@ mod tests {
         assert!(!CdotMapper::bincode_is_current(&p));
         assert!(CdotMapper::from_bincode_file(&p).is_err());
 
-        // Correct magic but a future schema version is also rejected.
-        let mut wrong_version = Vec::new();
-        wrong_version.extend_from_slice(&CDOT_BINCODE_MAGIC);
-        wrong_version.extend_from_slice(&(CDOT_BINCODE_VERSION + 1).to_le_bytes());
-        wrong_version.extend_from_slice(&[0u8; 16]);
-        std::fs::write(&p, &wrong_version).unwrap();
-        assert!(!CdotMapper::bincode_is_current(&p));
-        assert!(CdotMapper::from_bincode_file(&p).is_err());
+        // Correct magic but a past or future schema version is also rejected,
+        // with a message that says how to rebuild the cache.
+        for version in [CDOT_BINCODE_VERSION - 1, CDOT_BINCODE_VERSION + 1] {
+            let mut wrong_version = Vec::new();
+            wrong_version.extend_from_slice(&CDOT_BINCODE_MAGIC);
+            wrong_version.extend_from_slice(&version.to_le_bytes());
+            wrong_version.extend_from_slice(&[0u8; 16]);
+            std::fs::write(&p, &wrong_version).unwrap();
+            assert!(!CdotMapper::bincode_is_current(&p));
+            let error = CdotMapper::from_bincode_file(&p)
+                .expect_err("another schema version must be refused")
+                .to_string();
+            assert!(
+                error.contains(CDOT_CACHE_REBUILD_HINT),
+                "v{version}: {error}"
+            );
+        }
+    }
+
+    /// A flat cdot row that does not name its build is loaded under the
+    /// loader's build without an established build; one that names the loader's
+    /// build is established; one that names another build is that build's
+    /// alignment only. `add_transcript` (whose caller states the build) marks a
+    /// record established.
+    #[test]
+    fn flat_rows_record_whether_their_build_is_established() {
+        let json = r#"{"transcripts": {
+            "NM_UNNAMED.1": {"contig": "chr7", "strand": "+", "exons": [[1000, 1010, 0, 10]]},
+            "NM_NAMED38.1": {"contig": "chr7", "strand": "+", "exons": [[1000, 1010, 0, 10]], "genome_build": "GRCh38"},
+            "NM_NAMED37.1": {"contig": "chr7", "strand": "+", "exons": [[2000, 2010, 0, 10]], "genome_build": "GRCh37"}
+        }}"#;
+        let mut mapper = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+        let established = |m: &CdotMapper, acc: &str, build: &str| {
+            m.get_transcript_on_build_with_provenance(acc, build, true)
+                .map(|(tx, established)| (tx.exons[0][0], established))
+        };
+        assert_eq!(
+            established(&mapper, "NM_UNNAMED.1", "GRCh38"),
+            Some((1000, false))
+        );
+        assert_eq!(
+            established(&mapper, "NM_NAMED38.1", "GRCh38"),
+            Some((1000, true))
+        );
+        assert_eq!(established(&mapper, "NM_NAMED38.1", "GRCh37"), None);
+        assert_eq!(
+            established(&mapper, "NM_NAMED37.1", "GRCh37"),
+            Some((2000, true))
+        );
+        assert_eq!(established(&mapper, "NM_NAMED37.1", "GRCh38"), None);
+        // The inexact lookup reports the record it resolved to.
+        assert_eq!(
+            mapper
+                .get_transcript_with_provenance("NM_UNNAMED.9", false)
+                .map(|(_, established)| established),
+            Some(false)
+        );
+
+        let tx = mapper.get_transcript("NM_UNNAMED.1").unwrap().clone();
+        mapper.add_transcript("NM_UNNAMED.1".to_string(), tx);
+        assert_eq!(
+            established(&mapper, "NM_UNNAMED.1", "GRCh38"),
+            Some((1000, true))
+        );
+    }
+
+    /// The deferred Ensembl source is read with the default build, so its
+    /// rows are established only for a mapper on that build. A row
+    /// established on another build is not this mapper's record; a row that
+    /// names no build is returned unestablished.
+    #[test]
+    fn deferred_ensembl_rows_are_established_only_on_their_build() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let ensembl = temp.path().join("ensembl.json");
+        std::fs::write(
+            &ensembl,
+            r#"{"transcripts": {
+                "ENST00000000001.1": {"genome_builds": {"GRCh38": {"contig": "chr7", "strand": "+", "exons": [[999, 1009, 1, 1, 10, "M10"]]}}},
+                "ENST00000000004.1": {"contig": "chr7", "strand": "+", "exons": [[999, 1009, 0, 10]]}
+            }}"#,
+        )
+        .unwrap();
+        for (build, named, unnamed) in [
+            ("GRCh38", Some(true), Some(false)),
+            ("GRCh37", None, Some(false)),
+        ] {
+            let mut mapper =
+                CdotMapper::from_reader_with_build(r#"{"transcripts": {}}"#.as_bytes(), build)
+                    .unwrap();
+            mapper.defer_ensembl_primary_merge(ensembl.clone());
+            let established = |accession: &str| {
+                mapper
+                    .get_transcript_with_provenance(accession, true)
+                    .map(|(_, established)| established)
+            };
+            assert_eq!(established("ENST00000000001.1"), named, "{build} mapper");
+            assert_eq!(established("ENST00000000004.1"), unnamed, "{build} mapper");
+        }
+    }
+
+    /// A deferred secondary source places its unnamed flat rows on the build it
+    /// was deferred as, like an eager `load_secondary_build`, and keeps a row
+    /// naming another build off it. JSON, rkyv and bincode sources agree.
+    #[test]
+    fn deferred_secondary_sources_place_unnamed_rows_on_their_build() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let json = r#"{"transcripts": {
+            "NM_UNNAMED.1": {"contig": "chr7", "strand": "+", "exons": [[999, 1009, 0, 10]]},
+            "NM_NAMED38.1": {"contig": "chr7", "strand": "+", "exons": [[1999, 2009, 0, 10]], "genome_build": "GRCh38"}
+        }}"#;
+        let json_path = temp.path().join("grch37.json");
+        std::fs::write(&json_path, json).unwrap();
+        let loaded = CdotMapper::from_reader(json.as_bytes()).unwrap();
+        let rkyv_path = temp.path().join("grch37.rkyv");
+        loaded.to_rkyv_file(&rkyv_path).unwrap();
+        let bincode_path = temp.path().join("grch37.bin");
+        loaded.to_bincode_file(&bincode_path).unwrap();
+        for path in [json_path, rkyv_path, bincode_path] {
+            let mut mapper =
+                CdotMapper::from_reader_with_build(r#"{"transcripts": {}}"#.as_bytes(), "GRCh38")
+                    .unwrap();
+            mapper.defer_secondary_build("GRCh37", path.clone());
+            assert_eq!(
+                mapper
+                    .get_transcript_on_build_with_provenance("NM_UNNAMED.1", "GRCh37", true)
+                    .map(|(tx, established)| (tx.exons[0][0], established)),
+                Some((999, true)),
+                "{}",
+                path.display()
+            );
+            assert!(
+                mapper
+                    .get_transcript_on_build("NM_NAMED38.1", "GRCh37")
+                    .is_none(),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    /// A deferred Ensembl row that names a build is found on that build, and
+    /// established there, whatever build the mapper or the Ensembl source was
+    /// read with. A row that names no build stays unestablished.
+    #[test]
+    fn deferred_ensembl_rows_naming_a_build_are_found_on_it() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let ensembl = temp.path().join("ensembl.json");
+        std::fs::write(
+            &ensembl,
+            r#"{"transcripts": {
+                "ENST00000000002.1": {"contig": "chr7", "strand": "+", "exons": [[999, 1009, 0, 10]], "genome_build": "GRCh37"},
+                "ENST00000000003.1": {"contig": "chr7", "strand": "+", "exons": [[999, 1009, 0, 10]]}
+            }}"#,
+        )
+        .unwrap();
+        for build in ["GRCh37", "GRCh38"] {
+            let mut mapper =
+                CdotMapper::from_reader_with_build(r#"{"transcripts": {}}"#.as_bytes(), build)
+                    .unwrap();
+            mapper.defer_ensembl_primary_merge(ensembl.clone());
+            let lookup = |accession: &str, on: &str| {
+                mapper
+                    .get_transcript_on_build_with_provenance(accession, on, true)
+                    .map(|(_, established)| established)
+            };
+            assert_eq!(lookup("ENST00000000002.1", "GRCh37"), Some(true), "{build}");
+            assert_eq!(lookup("ENST00000000002.1", "GRCh38"), None, "{build}");
+            assert_ne!(lookup("ENST00000000003.1", build), Some(true), "{build}");
+        }
+    }
+
+    /// On a GRCh37 mapper, a deferred Ensembl row naming GRCh37 sits in the
+    /// Ensembl source's alternate view. The primary-build accessors find it
+    /// there, as the provenance lookup does.
+    #[test]
+    fn primary_accessors_find_a_deferred_ensembl_row_naming_the_mapper_build() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let ensembl = temp.path().join("ensembl.json");
+        std::fs::write(
+            &ensembl,
+            r#"{"transcripts": {
+                "ENST00000000002.1": {"contig": "chr7", "strand": "+", "exons": [[999, 1009, 0, 10]], "genome_build": "GRCh37"}
+            }}"#,
+        )
+        .unwrap();
+        let mut mapper =
+            CdotMapper::from_reader_with_build(r#"{"transcripts": {}}"#.as_bytes(), "GRCh37")
+                .unwrap();
+        mapper.defer_ensembl_primary_merge(ensembl);
+        let accession = "ENST00000000002.1";
+        let start = |tx: Option<&CdotTranscript>| tx.map(|tx| tx.exons[0][0]);
+        assert_eq!(start(mapper.get_transcript(accession)), Some(999));
+        assert_eq!(start(mapper.get_transcript("ENST00000000002.2")), Some(999));
+        assert_eq!(start(mapper.get_transcript_exact(accession)), Some(999));
+        assert_eq!(
+            start(mapper.get_transcript_exact("ENST00000000002.2")),
+            None
+        );
+        assert!(mapper.has_transcript_exact(accession));
+        assert!(!mapper.has_transcript_exact("ENST00000000002.2"));
+        assert_eq!(mapper.transcript_genome_span(accession), Some((999, 1009)));
+        assert_eq!(
+            mapper
+                .get_transcript_with_provenance(accession, true)
+                .map(|(tx, established)| (tx.exons[0][0], established)),
+            Some((999, true))
+        );
+    }
+
+    /// `merge_primary_build` reads the source with the default build, so a row
+    /// naming the destination's own build arrives in the source's alternate
+    /// view. It is merged into the primary map unless the destination already
+    /// has that record.
+    #[test]
+    fn merging_keeps_rows_that_name_the_destination_build() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let source = temp.path().join("source.json");
+        std::fs::write(
+            &source,
+            r#"{"transcripts": {
+                "NM_NEW.1": {"contig": "chr7", "strand": "+", "exons": [[1000, 1010, 0, 10]], "genome_build": "GRCh37"},
+                "NM_KEEP.1": {"contig": "chr7", "strand": "+", "exons": [[2000, 2010, 0, 10]], "genome_build": "GRCh37"}
+            }}"#,
+        )
+        .unwrap();
+        let mut mapper = CdotMapper::from_reader_with_build(
+            r#"{"transcripts": {"NM_KEEP.1": {"contig": "chr7", "strand": "+", "exons": [[5000, 5010, 0, 10]], "genome_build": "GRCh37"}}}"#.as_bytes(),
+            "GRCh37",
+        )
+        .unwrap();
+        let kept = mapper
+            .get_transcript_exact("NM_KEEP.1")
+            .unwrap()
+            .exons
+            .clone();
+        assert_eq!(mapper.merge_primary_build(&source).unwrap(), 1);
+        assert_eq!(
+            mapper
+                .get_transcript_on_build_with_provenance("NM_NEW.1", "GRCh37", true)
+                .map(|(tx, established)| (tx.exons[0][0], established)),
+            Some((1000, true))
+        );
+        assert_eq!(
+            mapper.get_transcript_exact("NM_KEEP.1").unwrap().exons,
+            kept
+        );
+    }
+
+    /// Two alternate-build siblings with the same numeric version resolve the
+    /// same way in either source order: the canonical spelling wins.
+    #[test]
+    fn equal_version_alternate_siblings_resolve_deterministically() {
+        let row = |start: u64| {
+            format!(
+                r#"{{"start_codon": 0, "stop_codon": 9, "genome_builds": {{"GRCh37": {{"contig": "chr7", "strand": "+", "exons": [[{start}, {}, 1, 1, 10, "M10"]]}}}}}}"#,
+                start + 10
+            )
+        };
+        for order in [["NM_TIE.1", "NM_TIE.01"], ["NM_TIE.01", "NM_TIE.1"]] {
+            let starts = |id: &str| if id == "NM_TIE.1" { 999 } else { 1999 };
+            let json = format!(
+                r#"{{"transcripts": {{"{}": {}, "{}": {}}}}}"#,
+                order[0],
+                row(starts(order[0])),
+                order[1],
+                row(starts(order[1]))
+            );
+            let mapper = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+            assert_eq!(
+                mapper
+                    .get_transcript_on_build("NM_TIE", "GRCh37")
+                    .map(|tx| tx.exons[0][0]),
+                Some(1000),
+                "{order:?}"
+            );
+        }
+    }
+
+    /// A mapper with no primary build reads only its primary map, so a merge
+    /// keeps every merged row there, unestablished.
+    #[test]
+    fn merging_into_a_mapper_without_a_build_keeps_rows_reachable() {
+        let json = r#"{"transcripts": {
+            "NM_NESTED38.1": {"genome_builds": {"GRCh38": {"contig": "chr7", "strand": "+", "exons": [[3000, 3010, 1, 1, 10, "M10"]]}}}
+        }}"#;
+        let mut mapper = CdotMapper::new();
+        mapper.primary_build = None;
+        mapper.absorb_primary_build(CdotMapper::from_reader(json.as_bytes()).unwrap());
+        assert_eq!(
+            mapper
+                .get_transcript_on_build_with_provenance("NM_NESTED38.1", "GRCh38", true)
+                .map(|(tx, established)| (tx.exons[0][0], established)),
+            Some((3001, false))
+        );
+    }
+
+    /// A source read with the default build and layered as another build
+    /// contributes only the rows that did not name a build; a source merged
+    /// into a primary build of its own keeps its established rows on their
+    /// build and its unnamed rows unestablished.
+    #[test]
+    fn layered_sources_keep_each_row_on_its_build() {
+        let json = r#"{"transcripts": {
+            "NM_UNNAMED.1": {"contig": "chr7", "strand": "+", "exons": [[1000, 1010, 0, 10]]},
+            "NM_NESTED38.1": {"genome_builds": {"GRCh38": {"contig": "chr7", "strand": "+", "exons": [[3000, 3010, 1, 1, 10, "M10"]]}}}
+        }}"#;
+
+        let mut layered =
+            CdotMapper::from_reader_with_build(r#"{"transcripts": {}}"#.as_bytes(), "GRCh38")
+                .unwrap();
+        let source = CdotMapper::from_reader(json.as_bytes()).unwrap();
+        layered.absorb_secondary_build(source, "GRCh37");
+        assert!(layered
+            .get_transcript_on_build_exact("NM_UNNAMED.1", "GRCh37")
+            .is_some());
+        assert!(
+            layered
+                .get_transcript_on_build_exact("NM_NESTED38.1", "GRCh37")
+                .is_none(),
+            "a GRCh38 alignment must not be layered as GRCh37"
+        );
+
+        let mut merged =
+            CdotMapper::from_reader_with_build(r#"{"transcripts": {}}"#.as_bytes(), "GRCh37")
+                .unwrap();
+        let source = CdotMapper::from_reader(json.as_bytes()).unwrap();
+        merged.absorb_primary_build(source);
+        assert_eq!(
+            merged
+                .get_transcript_on_build_with_provenance("NM_UNNAMED.1", "GRCh37", true)
+                .map(|(_, established)| established),
+            Some(false)
+        );
+        assert!(merged
+            .get_transcript_on_build_exact("NM_NESTED38.1", "GRCh37")
+            .is_none());
+        assert_eq!(
+            merged
+                .get_transcript_on_build_exact("NM_NESTED38.1", "GRCh38")
+                .map(|tx| tx.exons[0][0]),
+            // cdot's nested exon starts are 0-based.
+            Some(3001)
+        );
     }
 
     /// #972 round-trip: `cds_start_incomplete = true` must survive the legacy
@@ -7776,6 +8575,89 @@ mod tests {
     // pre-date the primary_build field must surface as None rather than
     // fabricating "GRCh38" (which mis-stamps GRCh37 snapshots).
     // -------------------------------------------------------------------------
+
+    /// Legacy archives can lack primary-build provenance. The service must
+    /// not resolve their chromosome aliases using the client's build label.
+    #[cfg(feature = "web-service")]
+    #[tokio::test]
+    async fn service_unknown_build_requires_independent_contig_identity() {
+        use crate::service::config::ServiceConfig;
+        use crate::service::handlers::vcf_convert::vcf_to_hgvs;
+        use crate::service::server::{AppState, HealthCache};
+        use crate::service::tools::ToolManager;
+        use crate::service::types::{GenomeBuild, VcfToHgvsRequest};
+        use axum::{extract::State, response::Json};
+        use std::sync::Arc;
+
+        for contig in ["chr7", "NC_000007.14", "NC_000007.13"] {
+            for build in [GenomeBuild::GRCh37, GenomeBuild::GRCh38] {
+                let mut mapper = CdotMapper::new();
+                // Simulate the legacy archive state without changing public APIs.
+                mapper.primary_build = None;
+                mapper.add_transcript(
+                    "NM_LEGACY.1".to_string(),
+                    CdotTranscript {
+                        cds_start_incomplete: false,
+                        gene_name: None,
+                        contig: contig.to_string(),
+                        strand: Strand::Plus,
+                        exons: vec![[1000, 1010, 0, 10]],
+                        cds_start: Some(2),
+                        cds_end: Some(10),
+                        gene_id: None,
+                        protein: Some("NP_LEGACY.1".to_string()),
+                        exon_cigars: Vec::new(),
+                    },
+                );
+                let state = AppState {
+                    tool_manager: Arc::new(ToolManager::empty()),
+                    config: Arc::new(ServiceConfig::default()),
+                    cdot: Some(Arc::new(mapper)),
+                    reference: None,
+                    liftover: None,
+                    health_cache: HealthCache::default(),
+                };
+                let request = VcfToHgvsRequest {
+                    chrom: "chr7".to_string(),
+                    pos: 1003,
+                    ref_allele: "A".to_string(),
+                    alt: "G".to_string(),
+                    build,
+                    transcript: Some("NM_LEGACY.1".to_string()),
+                };
+                let Json(response) = vcf_to_hgvs(State(state), Json(request)).await.unwrap();
+                let accession = if build == GenomeBuild::GRCh38 {
+                    "NC_000007.14"
+                } else {
+                    "NC_000007.13"
+                };
+                assert_eq!(response.hgvs_g, Some(format!("{accession}:g.1003A>G")));
+                if contig == accession {
+                    assert_eq!(response.hgvs_c.as_deref(), Some("NM_LEGACY.1:c.2A>G"));
+                    assert_eq!(response.hgvs_p.as_deref(), Some("NP_LEGACY.1:p.1"));
+                    assert_eq!(response.error, None);
+                } else {
+                    assert_eq!(
+                        (response.hgvs_c, response.hgvs_p),
+                        (None, None),
+                        "{contig} / {build}"
+                    );
+                    let error = response.error.expect("refusal must explain why");
+                    if contig == "chr7" {
+                        assert!(
+                            error.contains("unknown") && error.contains("chr7"),
+                            "{error}"
+                        );
+                    } else {
+                        assert!(
+                            error.contains(contig) && error.contains(accession),
+                            "{error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_primary_build_known_after_explicit_build_load() {
