@@ -6665,8 +6665,9 @@ fn resolve_special_genome_pos<P: ReferenceProvider>(
     }
 }
 
-/// Widest **half**-width [`Normalizer::normalize_in_grown_window`] will grow the
-/// fetch to before refusing to shift any further.
+/// Widest **half**-width [`Normalizer::normalize_in_grown_window`] (and, for a
+/// transcript-anchored shuffle, [`Normalizer::shuffle_within_genomic_bound`])
+/// will grow the fetch to before refusing to shift any further.
 ///
 /// **This bounds `window`, not the span read.** `normalize_in_grown_window`
 /// fetches `[start - window, end + window]`, so the widest reference span is
@@ -6751,6 +6752,57 @@ struct WindowedNormalization {
     new_edit: NaEdit,
     /// Warnings raised while normalizing it.
     warnings: Vec<NormalizationWarning>,
+}
+
+/// A transcript-anchored edit shuffled on the genome. See
+/// [`Normalizer::shuffle_within_genomic_bound`].
+struct GenomicShuffle {
+    /// 1-based genomic start of the normalized edit.
+    g_start: u64,
+    /// 1-based genomic end of the normalized edit.
+    g_end: u64,
+    /// The normalized edit.
+    edit: NaEdit,
+    /// Warnings raised while normalizing it.
+    warnings: Vec<NormalizationWarning>,
+}
+
+/// Edge margin for a minted repeat (#2036): its tract is recognized in whole
+/// units, and a partial unit at a window edge is not counted, so the
+/// recognized endpoint can sit one *unit* short of the edge rather than one
+/// *base*. Every other edit gets `1`. Shared by both growth loops,
+/// [`Normalizer::normalize_in_grown_window`] and
+/// [`Normalizer::shuffle_within_genomic_bound`], so the rule cannot drift
+/// between them.
+fn minted_repeat_edge_margin(edit: &NaEdit) -> u64 {
+    match edit {
+        NaEdit::Repeat {
+            sequence: Some(seq),
+            ..
+        } if !seq.is_empty() => seq.len() as u64,
+        _ => 1,
+    }
+}
+
+/// How far inside an artificial window edge a result of
+/// [`Normalizer::shuffle_within_genomic_bound`] must rest before the window
+/// can be trusted not to have cut it short (#2356).
+///
+/// The larger of [`minted_repeat_edge_margin`] and [`capped_typing_flank`],
+/// plus one:
+///
+/// - a minted repeat can stop one unit short of the edge (#2036);
+/// - an insertion is a duplication when the `|payload|` bases 5' of it match
+///   (`duplication.md:5`, "directly 3' of the original copy"), so a window that
+///   ends within `|payload|` bases of it may hide the original copy and leave
+///   the input an `ins`;
+/// - the `+ 1` covers the 5' shuffle direction, whose walk stops one base
+///   inside the window's left edge, because [`Boundaries`]'s `left` is
+///   handed a 1-based position here.
+///
+/// A wider margin only costs an extra fetch.
+fn shuffle_settle_margin(edit: &NaEdit) -> u64 {
+    minted_repeat_edge_margin(edit).max(capped_typing_flank(edit)) + 1
 }
 
 /// Where the 1-based span [`Normalizer::normalize_na_edit`] is handed sits,
@@ -7034,13 +7086,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
             //
             // Only `NaEdit::Repeat` is affected; every other edit keeps the
             // exact `<= 1` / `>= seq_len` test (`margin == 1`).
-            let repeat_unit_len = match &new_edit {
-                NaEdit::Repeat {
-                    sequence: Some(seq),
-                    ..
-                } if !seq.is_empty() => seq.len() as u64,
-                _ => 1,
-            };
+            let repeat_unit_len = minted_repeat_edge_margin(&new_edit);
             // The 3' edge is artificial only where the contig is known to
             // continue past it; the 5' edge only where the window did not start
             // at the contig's first base.
@@ -11787,6 +11833,213 @@ impl<P: ReferenceProvider> Normalizer<P> {
             .get_genomic_sequence(chromosome, start - 1, end)
     }
 
+    /// Shuffle a transcript-anchored edit on the genome, confined to the
+    /// genomic span `bound` (`bound.0..=bound.1`: an intron, or for a
+    /// boundary-spanning edit the union of its exon and intron), and return
+    /// the result on the genome.
+    ///
+    /// Shared by the four transcript paths that normalize on the genome:
+    /// intronic and boundary-spanning, on `c.` and `n.`.
+    ///
+    /// **The window.** [`intronic_window_bounds`] sizes the first fetch to the
+    /// union of the bound and the variant ± `window`, so when that union fits
+    /// in [`MAX_INTRONIC_SHUFFLE_WINDOW`] both edges are fetched and the
+    /// shuffle stops at the real edge, in one fetch. Past the cap the fetch is
+    /// the variant ± `window`, and an edge it does not reach is replaced by the
+    /// window's own edge, which is *artificial*: the shuffle may stop there
+    /// because the fetch ends, not because the intron does.
+    ///
+    /// **Growing past an artificial edge (#2356).** A result that comes to rest
+    /// near an artificial edge may not be a fixed point: normalizing it again
+    /// re-centres the window on it and walks on. So, as
+    /// [`Self::normalize_in_grown_window`] does for `g.`, the window doubles
+    /// ([`grow_shuffle_fetch_window`]) until the result rests clear of every
+    /// artificial edge. Before this, the intronic paths refused any variant
+    /// whose window union passed the cap (`intron span … exceeds intronic
+    /// shuffle window`), so every intronic variant in a 64 KiB+ intron failed,
+    /// including the intronic output of a boundary-spanning normalization; the
+    /// boundary-spanning paths clamped the edge into the window without
+    /// checking whether the shuffle had reached it.
+    ///
+    /// "Clear" is measured by [`shuffle_settle_margin`], which covers three
+    /// ways a result can sit inside the window and still be cut short by it:
+    /// a minted repeat recognized in whole units (#2036), an insertion whose
+    /// duplicated copy lies up to `|payload|` bases 5' of it, and the 5'
+    /// shuffle direction, whose walk stops one base inside the left edge.
+    ///
+    /// A minted repeat's tract walk does not honour the bound: a tract that
+    /// runs from the intron into the exon is counted into the exon. For a
+    /// repeat, then, a window edge past a real bound edge is still artificial,
+    /// unless it is the contig's own edge or the contig's length is unknown.
+    ///
+    /// The fetch is clamped to the contig's end, which is a real edge. A
+    /// variant past the contig's end is refused before any fetch.
+    ///
+    /// **At the cap** the travel is refused with a `ConversionError`, as the
+    /// intronic paths refused before. This differs on purpose from
+    /// [`Self::normalize_in_grown_window`], which re-types the edit without
+    /// travel ([`Self::canonicalize_without_shifting`]): that re-typing reads a
+    /// plus-strand `g.` window and reports mismatches in window offsets
+    /// (`MismatchFrame::Window`), where this path reads a window that is
+    /// reverse-complemented on a minus-strand transcript and must report the
+    /// genomic coordinate (#1612). A tract long enough to reach the cap is a
+    /// structural feature, not a repeat (see [`MAX_SHUFFLE_FETCH_WINDOW`]).
+    ///
+    /// The #670 continuation, which re-normalizes an exonic edge variant
+    /// across the boundary on `c.`, `n.` and `r.`, keeps its exon-confined
+    /// result when this refuses, so there an at-cap tract leaves the variant
+    /// at the exon edge rather than failing.
+    fn shuffle_within_genomic_bound(
+        &self,
+        chromosome: &str,
+        strand: Strand,
+        (g_start, g_end): (u64, u64),
+        (bound_g_start, bound_g_end): (u64, u64),
+        edit: &NaEdit,
+    ) -> Result<GenomicShuffle, FerroError> {
+        // Guard against an inverted bound before any subtraction: the intron
+        // builder only sets genomic coords when `genomic_end >= genomic_start`,
+        // so a valid intron is never inverted, but defend against malformed
+        // boundaries (e.g. injected via the public `Intron` fields) that would
+        // otherwise underflow (debug panic / release wraparound).
+        if bound_g_end < bound_g_start {
+            return Err(FerroError::ConversionError {
+                msg: format!("inverted intron span ({bound_g_start}..{bound_g_end})"),
+            });
+        }
+        // `get_genomic_sequence_1based` reads the 1-based `seq_start..=seq_end`.
+        // A grown fetch can run past the contig's end, so it is clamped to the
+        // contig's length when that is known. A variant past the end is refused
+        // here: clamping would hand it a truncated window, and a provider that
+        // truncates a past-end read instead of rejecting it would let the loop
+        // grow over the same bases until the cap.
+        let contig_len = self.provider.get_sequence_length(chromosome).ok();
+        if let Some(len) = contig_len {
+            if g_end > len {
+                return Err(FerroError::InvalidCoordinates {
+                    msg: format!(
+                        "Position {g_start}-{g_end} out of range for {chromosome} (length {len})"
+                    ),
+                });
+            }
+        }
+        let mut window = self.config.window_size;
+        loop {
+            let (seq_start, seq_end) =
+                intronic_window_bounds(g_start, g_end, bound_g_start, bound_g_end, window);
+            let seq_end = contig_len.map_or(seq_end, |len| seq_end.min(len));
+            let genomic_seq = self.get_genomic_sequence_1based(chromosome, seq_start, seq_end)?;
+            let seq_len = genomic_seq.len() as u64;
+
+            // 1-based positions relative to the fetched window.
+            let rel_start = (g_start - seq_start) + 1;
+            let rel_end = (g_end - seq_start) + 1;
+
+            // An edge of the bound outside the window is replaced by the
+            // window's own edge, which is artificial.
+            let start_is_real = bound_g_start >= seq_start;
+            let end_is_real = bound_g_end - seq_start < seq_len;
+            let boundaries = Boundaries::new(
+                if start_is_real {
+                    bound_g_start - seq_start + 1
+                } else {
+                    1
+                },
+                if end_is_real {
+                    bound_g_end - seq_start + 1
+                } else {
+                    seq_len
+                },
+            );
+
+            // On minus-strand transcripts the genomic-strand sequence is the
+            // reverse complement of the transcript view, but the variant's
+            // edit alt is in transcript view. Running `normalize_na_edit` on
+            // the genomic-strand bytes therefore defeats every rule that
+            // compares the alt against the local reference window. Flip the
+            // sequence and the relative positions / boundaries to transcript
+            // view here, run normalization, then map the result positions
+            // back to the genomic frame. (Issue #98.)
+            let (work_seq, work_rel_start, work_rel_end, work_boundaries) =
+                flip_intronic_for_strand(strand, &genomic_seq, rel_start, rel_end, &boundaries)?;
+
+            // HGVS spec (repeated.md): the codon-frame restriction
+            // (`unit_len % 3 == 0` for repeat notation in `c.` context)
+            // applies only to bases inside the CDS proper. Introns are
+            // exempt:
+            //   > This restriction only applies to the coding sequence,
+            //   > which does not include the introns or the UTR sequence.
+            // A boundary-spanning edit crosses an exon/intron boundary, so its
+            // footprint is not entirely coding either. Pass
+            // `CodonGate::NotApplicable` so an intronic homopolymer dup/del can
+            // emit `[N±k]` repeat notation instead of falling back to the
+            // gated `ins<literal>` / plain `del` forms.
+            let (work_new_rel_start, work_new_rel_end, new_edit, warnings) = self
+                .normalize_na_edit(
+                    work_seq.as_bytes(),
+                    edit,
+                    work_rel_start,
+                    work_rel_end,
+                    &work_boundaries,
+                    CodonGate::NotApplicable,
+                    // The bases read here are the CONTIG's, not the transcript
+                    // the description names, and `work_*` are offsets into a
+                    // window that is reverse-complemented on a minus-strand
+                    // transcript. So the reported coordinate is genomic and is
+                    // qualified by the contig accession — see
+                    // [`MismatchFrame::GenomicWindow`] (#1612).
+                    MismatchFrame::GenomicWindow {
+                        accession: chromosome,
+                        seq_start,
+                        strand,
+                        window_len: work_seq.len() as u64,
+                    },
+                )?;
+
+            // Map the result positions back to the genomic-strand frame.
+            let (new_rel_start, new_rel_end) = unflip_intronic_positions(
+                strand,
+                work_seq.len() as u64,
+                work_new_rel_start,
+                work_new_rel_end,
+            );
+
+            // Which window edges the shuffle could have been cut short by. The
+            // contig's own edges are real; past that, an edge is artificial
+            // when the bound runs beyond it, or, for a minted repeat (whose
+            // tract walk ignores the bound), whenever the contig is known to
+            // continue past it.
+            let is_repeat = matches!(new_edit, NaEdit::Repeat { .. });
+            let at_contig_start = seq_start == 1;
+            let at_contig_end = contig_len.is_some_and(|len| seq_end >= len);
+            let start_is_artificial = !at_contig_start && (!start_is_real || is_repeat);
+            let end_is_artificial =
+                !at_contig_end && (!end_is_real || (is_repeat && contig_len.is_some()));
+
+            let margin = shuffle_settle_margin(&new_edit);
+            let near_artificial_start = start_is_artificial && new_rel_start <= margin;
+            let near_artificial_end = end_is_artificial && new_rel_end + margin > seq_len;
+            if !near_artificial_start && !near_artificial_end {
+                return Ok(GenomicShuffle {
+                    g_start: seq_start + new_rel_start - 1,
+                    g_end: seq_start + new_rel_end - 1,
+                    edit: new_edit,
+                    warnings,
+                });
+            }
+            window =
+                grow_shuffle_fetch_window(window).ok_or_else(|| FerroError::ConversionError {
+                    msg: format!(
+                        "cannot normalize {chromosome}:g.{g_start}_{g_end} within \
+                         ({bound_g_start}..{bound_g_end}): the shuffle had not settled when the \
+                         fetch reached its cap of {MAX_SHUFFLE_FETCH_WINDOW} bases either side of \
+                         the variant (last fetch {seq_start}..{seq_end}); a tract this long is \
+                         refused rather than cut short at the fetch edge"
+                    ),
+                })?;
+        }
+    }
+
     /// Normalize an intronic CDS variant
     ///
     /// This converts the intronic position to genomic coordinates, normalizes
@@ -11895,105 +12148,20 @@ impl<P: ReferenceProvider> Normalizer<P> {
             }
         };
 
-        // Get a window of genomic sequence around the variant, extended to
-        // cover the enclosing intron boundaries (capped for huge introns).
-        let window = self.config.window_size;
-        let (seq_start, seq_end) =
-            intronic_window_bounds(g_start, g_end, intron_g_start, intron_g_end, window);
-
-        // Fetch genomic sequence (1-based window; see `get_genomic_sequence_1based`)
-        let genomic_seq = self.get_genomic_sequence_1based(chromosome, seq_start, seq_end)?;
-
-        // Calculate the variant position relative to the fetched sequence
-        let rel_start = (g_start - seq_start) + 1; // 1-based
-        let rel_end = (g_end - seq_start) + 1;
-
-        // Calculate relative intron boundaries (now within the fetched window).
-        // Guard against an inverted intron span before any subtraction: the intron
-        // builder only sets genomic coords when `genomic_end >= genomic_start`, so
-        // a valid intron is never inverted, but defend against malformed boundaries
-        // (e.g. injected via the public `Intron` fields) that would otherwise make
-        // `intron_g_end - seq_start` underflow (debug panic / release wraparound).
-        if intron_g_end < intron_g_start {
-            return Err(FerroError::ConversionError {
-                msg: format!("inverted intron span ({intron_g_start}..{intron_g_end})"),
-            });
-        }
-        // When the huge-intron cap fires, `intronic_window_bounds` falls back to
-        // the variant-only window, which may not include one or both intron edges.
-        // Silently using `saturating_sub` in that case clamps the boundary to 1,
-        // which passes the `flip_intronic_for_strand` in-window guard on minus-strand
-        // transcripts and produces incorrect normalization. Return an error instead.
-        if intron_g_start < seq_start || intron_g_end.saturating_add(1) > seq_end {
-            return Err(FerroError::ConversionError {
-                msg: format!(
-                    "intron span ({intron_g_start}..{intron_g_end}) exceeds \
-                     intronic shuffle window ({seq_start}..{seq_end})"
-                ),
-            });
-        }
-        let intron_rel_start = intron_g_start - seq_start + 1;
-        let intron_rel_end = intron_g_end - seq_start + 1;
-        let boundaries = Boundaries::new(intron_rel_start, intron_rel_end);
-
-        // On minus-strand transcripts the genomic-strand sequence is the
-        // reverse complement of the transcript view, but the variant's
-        // edit alt is in transcript view. Running `normalize_na_edit` on
-        // the genomic-strand bytes therefore defeats every rule that
-        // compares the alt against the local reference window. Flip the
-        // sequence and the relative positions / boundaries to transcript
-        // view here, run normalization, then map the result positions
-        // back to the genomic frame. (Issue #98.)
-        let (work_seq, work_rel_start, work_rel_end, work_boundaries) = flip_intronic_for_strand(
+        // Shuffle within the bound, growing the fetch past a huge intron (#2356);
+        // see `shuffle_within_genomic_bound`.
+        let GenomicShuffle {
+            g_start: new_g_start,
+            g_end: new_g_end,
+            edit: new_edit,
+            warnings,
+        } = self.shuffle_within_genomic_bound(
+            chromosome,
             transcript.strand,
-            &genomic_seq,
-            rel_start,
-            rel_end,
-            &boundaries,
-        )?;
-
-        // Perform normalization in transcript-view space (CDS intronic context).
-        // HGVS spec (repeated.md): the codon-frame restriction
-        // (`unit_len % 3 == 0` for repeat notation in `c.` context)
-        // applies only to bases inside the CDS proper. Introns are
-        // exempt:
-        //   > This restriction only applies to the coding sequence,
-        //   > which does not include the introns or the UTR sequence.
-        // Pass `CodonGate::NotApplicable` so an intronic homopolymer dup/del
-        // can emit `[N±k]` repeat notation instead of falling back to
-        // the gated `ins<literal>` / plain `del` forms.
-        let seq_bytes = work_seq.as_bytes();
-        let (work_new_rel_start, work_new_rel_end, new_edit, warnings) = self.normalize_na_edit(
-            seq_bytes,
+            (g_start, g_end),
+            (intron_g_start, intron_g_end),
             edit,
-            work_rel_start,
-            work_rel_end,
-            &work_boundaries,
-            CodonGate::NotApplicable,
-            // The bases read here are the CONTIG's, not the transcript the
-            // description names, and `work_*` are offsets into a window that
-            // is reverse-complemented on a minus-strand transcript. So the
-            // reported coordinate is genomic and is qualified by the contig
-            // accession — see [`MismatchFrame::GenomicWindow`] (#1612).
-            MismatchFrame::GenomicWindow {
-                accession: chromosome,
-                seq_start,
-                strand: transcript.strand,
-                window_len: work_seq.len() as u64,
-            },
         )?;
-
-        // Map the result positions back to the genomic-strand frame
-        let (new_rel_start, new_rel_end) = unflip_intronic_positions(
-            transcript.strand,
-            work_seq.len() as u64,
-            work_new_rel_start,
-            work_new_rel_end,
-        );
-
-        // Convert the normalized genomic position back to absolute genomic
-        let new_g_start = seq_start + new_rel_start - 1;
-        let new_g_end = seq_start + new_rel_end - 1;
 
         // Convert back to CDS intronic notation
         let new_start = mapper.genomic_to_cds_intronic(new_g_start)?;
@@ -12115,82 +12283,20 @@ impl<P: ReferenceProvider> Normalizer<P> {
             }
         };
 
-        // Get a window of genomic sequence around the variant, extended to
-        // cover the enclosing intron boundaries (capped for huge introns).
-        let window = self.config.window_size;
-        let (seq_start, seq_end) =
-            intronic_window_bounds(g_start, g_end, intron_g_start, intron_g_end, window);
-
-        // Fetch genomic sequence (1-based window; see `get_genomic_sequence_1based`)
-        let genomic_seq = self.get_genomic_sequence_1based(chromosome, seq_start, seq_end)?;
-
-        // Calculate the variant position relative to the fetched sequence
-        let rel_start = (g_start - seq_start) + 1; // 1-based
-        let rel_end = (g_end - seq_start) + 1;
-
-        // Calculate relative intron boundaries (now within the fetched window).
-        // See `normalize_intronic_cds`: same inverted-span guard applies here,
-        // defending against an `intron_g_end - seq_start` underflow.
-        if intron_g_end < intron_g_start {
-            return Err(FerroError::ConversionError {
-                msg: format!("inverted intron span ({intron_g_start}..{intron_g_end})"),
-            });
-        }
-        // See `normalize_intronic_cds`: same cap-fallback guard applies here.
-        if intron_g_start < seq_start || intron_g_end.saturating_add(1) > seq_end {
-            return Err(FerroError::ConversionError {
-                msg: format!(
-                    "intron span ({intron_g_start}..{intron_g_end}) exceeds \
-                     intronic shuffle window ({seq_start}..{seq_end})"
-                ),
-            });
-        }
-        let intron_rel_start = intron_g_start - seq_start + 1;
-        let intron_rel_end = intron_g_end - seq_start + 1;
-        let boundaries = Boundaries::new(intron_rel_start, intron_rel_end);
-
-        // See `normalize_intronic_cds`: same orientation fix for #98.
-        let (work_seq, work_rel_start, work_rel_end, work_boundaries) = flip_intronic_for_strand(
+        // Shuffle within the bound, growing the fetch past a huge intron (#2356);
+        // see `shuffle_within_genomic_bound`.
+        let GenomicShuffle {
+            g_start: new_g_start,
+            g_end: new_g_end,
+            edit: new_edit,
+            warnings,
+        } = self.shuffle_within_genomic_bound(
+            chromosome,
             transcript.strand,
-            &genomic_seq,
-            rel_start,
-            rel_end,
-            &boundaries,
-        )?;
-
-        // Perform normalization in transcript-view space (n. non-coding intronic context).
-        let seq_bytes = work_seq.as_bytes();
-        let (work_new_rel_start, work_new_rel_end, new_edit, warnings) = self.normalize_na_edit(
-            seq_bytes,
+            (g_start, g_end),
+            (intron_g_start, intron_g_end),
             edit,
-            work_rel_start,
-            work_rel_end,
-            &work_boundaries,
-            CodonGate::NotApplicable,
-            // The bases read here are the CONTIG's, not the transcript the
-            // description names, and `work_*` are offsets into a window that
-            // is reverse-complemented on a minus-strand transcript. So the
-            // reported coordinate is genomic and is qualified by the contig
-            // accession — see [`MismatchFrame::GenomicWindow`] (#1612).
-            MismatchFrame::GenomicWindow {
-                accession: chromosome,
-                seq_start,
-                strand: transcript.strand,
-                window_len: work_seq.len() as u64,
-            },
         )?;
-
-        // Map the result positions back to the genomic-strand frame
-        let (new_rel_start, new_rel_end) = unflip_intronic_positions(
-            transcript.strand,
-            work_seq.len() as u64,
-            work_new_rel_start,
-            work_new_rel_end,
-        );
-
-        // Convert the normalized genomic position back to absolute genomic
-        let new_g_start = seq_start + new_rel_start - 1;
-        let new_g_end = seq_start + new_rel_end - 1;
 
         // Convert back to transcript intronic notation
         let new_start = mapper.genomic_to_tx_with_intron(new_g_start)?;
@@ -12296,81 +12402,20 @@ impl<P: ReferenceProvider> Normalizer<P> {
         let (bound_g_start, bound_g_end) =
             self.get_boundary_spanning_genomic_extent(transcript, &mapper, start_pos, end_pos)?;
 
-        // Fetch genomic sequence (1-based window; see `get_genomic_sequence_1based`).
-        let window = self.config.window_size;
-        let (seq_start, seq_end) =
-            intronic_window_bounds(g_start, g_end, bound_g_start, bound_g_end, window);
-        let genomic_seq = self.get_genomic_sequence_1based(chromosome, seq_start, seq_end)?;
-
-        // Calculate relative positions (1-based)
-        let rel_start = (g_start - seq_start) + 1;
-        let rel_end = (g_end - seq_start) + 1;
-
-        // Boundaries within the fetched window. If the huge-intron cap in
-        // `intronic_window_bounds` fired, the boundary may lie outside the
-        // window; clamp into range so the shuffle simply can't reach that far
-        // (the homopolymer it follows ends well before any realistic cap).
-        let seq_len = genomic_seq.len() as u64;
-        let boundaries = Boundaries::new(
-            bound_g_start.saturating_sub(seq_start) + 1,
-            (bound_g_end.saturating_sub(seq_start) + 1).min(seq_len),
-        );
-
-        // On minus-strand transcripts the genomic-strand window is the
-        // reverse complement of the transcript view, but the variant's edit
-        // alt is in transcript view. Running `normalize_na_edit` on raw
-        // genomic bytes therefore canonicalizes against the wrong alphabet
-        // (and the codon-frame repeat gate inspects ref context here too).
-        // Mirror the intronic flow: flip into transcript view before
-        // normalization, then unflip the result positions back to the
-        // genomic frame. (CDS boundary-spanning context.)
-        let (work_seq, work_rel_start, work_rel_end, work_boundaries) = flip_intronic_for_strand(
+        // Shuffle within the bound, growing the fetch past a huge intron (#2356);
+        // see `shuffle_within_genomic_bound`.
+        let GenomicShuffle {
+            g_start: new_g_start,
+            g_end: new_g_end,
+            edit: new_edit,
+            warnings,
+        } = self.shuffle_within_genomic_bound(
+            chromosome,
             transcript.strand,
-            &genomic_seq,
-            rel_start,
-            rel_end,
-            &boundaries,
-        )?;
-
-        // HGVS spec (repeated.md): the codon-frame restriction applies
-        // only to bases inside the CDS proper. Boundary-spanning
-        // variants cross an exon/intron boundary, so their footprint
-        // is not entirely within coding sequence — pass
-        // `CodonGate::NotApplicable` to match the intronic exemption. (A
-        // hypothetical purely-exonic-span variant won't enter this
-        // function; the exonic CDS path in `normalize_cds` makes its
-        // own UTR/CDS-aware choice.)
-        let seq_bytes = work_seq.as_bytes();
-        let (work_new_rel_start, work_new_rel_end, new_edit, warnings) = self.normalize_na_edit(
-            seq_bytes,
+            (g_start, g_end),
+            (bound_g_start, bound_g_end),
             edit,
-            work_rel_start,
-            work_rel_end,
-            &work_boundaries,
-            CodonGate::NotApplicable,
-            // The bases read here are the CONTIG's, not the transcript the
-            // description names, and `work_*` are offsets into a window that
-            // is reverse-complemented on a minus-strand transcript. So the
-            // reported coordinate is genomic and is qualified by the contig
-            // accession — see [`MismatchFrame::GenomicWindow`] (#1612).
-            MismatchFrame::GenomicWindow {
-                accession: chromosome,
-                seq_start,
-                strand: transcript.strand,
-                window_len: work_seq.len() as u64,
-            },
         )?;
-
-        let (new_rel_start, new_rel_end) = unflip_intronic_positions(
-            transcript.strand,
-            work_seq.len() as u64,
-            work_new_rel_start,
-            work_new_rel_end,
-        );
-
-        // Convert back to absolute genomic
-        let new_g_start = seq_start + new_rel_start - 1;
-        let new_g_end = seq_start + new_rel_end - 1;
 
         // Convert genomic back to CDS
         // The result might be:
@@ -12780,59 +12825,20 @@ impl<P: ReferenceProvider> Normalizer<P> {
         let (bound_g_start, bound_g_end) =
             self.get_boundary_spanning_genomic_extent_tx(transcript, start_pos, end_pos)?;
 
-        let window = self.config.window_size;
-        let (seq_start, seq_end) =
-            intronic_window_bounds(g_start, g_end, bound_g_start, bound_g_end, window);
-        let genomic_seq = self.get_genomic_sequence_1based(chromosome, seq_start, seq_end)?;
-
-        let rel_start = (g_start - seq_start) + 1;
-        let rel_end = (g_end - seq_start) + 1;
-
-        let seq_len = genomic_seq.len() as u64;
-        let boundaries = Boundaries::new(
-            bound_g_start.saturating_sub(seq_start) + 1,
-            (bound_g_end.saturating_sub(seq_start) + 1).min(seq_len),
-        );
-
-        // Flip to transcript view before normalization (see the cds mirror).
-        let (work_seq, work_rel_start, work_rel_end, work_boundaries) = flip_intronic_for_strand(
+        // Shuffle within the bound, growing the fetch past a huge intron (#2356);
+        // see `shuffle_within_genomic_bound`.
+        let GenomicShuffle {
+            g_start: new_g_start,
+            g_end: new_g_end,
+            edit: new_edit,
+            warnings,
+        } = self.shuffle_within_genomic_bound(
+            chromosome,
             transcript.strand,
-            &genomic_seq,
-            rel_start,
-            rel_end,
-            &boundaries,
-        )?;
-
-        let seq_bytes = work_seq.as_bytes();
-        let (work_new_rel_start, work_new_rel_end, new_edit, warnings) = self.normalize_na_edit(
-            seq_bytes,
+            (g_start, g_end),
+            (bound_g_start, bound_g_end),
             edit,
-            work_rel_start,
-            work_rel_end,
-            &work_boundaries,
-            CodonGate::NotApplicable,
-            // The bases read here are the CONTIG's, not the transcript the
-            // description names, and `work_*` are offsets into a window that
-            // is reverse-complemented on a minus-strand transcript. So the
-            // reported coordinate is genomic and is qualified by the contig
-            // accession — see [`MismatchFrame::GenomicWindow`] (#1612).
-            MismatchFrame::GenomicWindow {
-                accession: chromosome,
-                seq_start,
-                strand: transcript.strand,
-                window_len: work_seq.len() as u64,
-            },
         )?;
-
-        let (new_rel_start, new_rel_end) = unflip_intronic_positions(
-            transcript.strand,
-            work_seq.len() as u64,
-            work_new_rel_start,
-            work_new_rel_end,
-        );
-
-        let new_g_start = seq_start + new_rel_start - 1;
-        let new_g_end = seq_start + new_rel_end - 1;
 
         let new_start = mapper.genomic_to_tx_with_intron(new_g_start)?;
         let new_end = mapper.genomic_to_tx_with_intron(new_g_end)?;
@@ -14910,11 +14916,14 @@ fn single_variant_shift_info(
     })
 }
 
-/// Maximum genomic span fetched for intronic shuffle normalization. Sizing
-/// the window to the enclosing intron (issue #573) lets the minus-strand
-/// boundary check see the intron edges; a pathologically large intron is
-/// capped here, in which case the variant-sized window is used and the
-/// downstream guard returns a clean `Err` rather than fetching megabases.
+/// Widest span [`intronic_window_bounds`] will size the *first* intronic
+/// fetch to so it holds the whole intron. Sizing the window to the enclosing
+/// intron (issue #573) lets the minus-strand boundary check see the intron
+/// edges; a span larger than this is capped here, in
+/// which case the variant-sized window is fetched first and
+/// [`Normalizer::shuffle_within_genomic_bound`] grows it only as far as the
+/// shuffle travels, up to [`MAX_SHUFFLE_FETCH_WINDOW`], rather than fetching
+/// the whole intron (#2356).
 const MAX_INTRONIC_SHUFFLE_WINDOW: u64 = 64 * 1024;
 
 /// Genomic `[seq_start, seq_end]` window for intronic normalization, sized to
@@ -14975,11 +14984,12 @@ fn flip_intronic_for_strand(
     // for minus-strand intronic inputs whose enclosing intron extends past
     // the variant-sized window — `boundaries.right` is the far intron edge,
     // which for a large intron can lie far outside the fetched bases (e.g.
-    // `NG_007107.2(NM_004992.3):c.378-17delT`). We cannot reliably 3'-shift
-    // within bases we did not fetch, and silently clamping the boundary to
-    // the window edge produces an off-by-one shift, so surface a clear error
-    // instead. Sizing the window to the enclosing intron is the real fix that
-    // would let these normalize (and demote) rather than error — see #488.
+    // `NG_007107.2(NM_004992.3):c.378-17delT`). Clamping such a boundary to
+    // the window edge and treating it as real produces a wrong shift (#573),
+    // so this refuses it. The caller, `shuffle_within_genomic_bound`, now
+    // clamps an out-of-window edge itself, but marks it artificial and grows
+    // the window until the result rests clear of it (#2356), so this guard is
+    // a backstop that it does not reach.
     let in_window = |x: u64| (1..=seq_len).contains(&x);
     if !in_window(rel_start)
         || !in_window(rel_end)
@@ -15015,7 +15025,10 @@ fn unflip_intronic_positions(
     rel_end: u64,
 ) -> (u64, u64) {
     if strand == Strand::Minus {
-        (seq_len - rel_end + 1, seq_len - rel_start + 1)
+        // `seq_len + 1` first: an insertion can rest after the window's last
+        // base (`rel_end == seq_len + 1`), which `seq_len - rel_end` would
+        // underflow (#2356).
+        (seq_len + 1 - rel_end, seq_len + 1 - rel_start)
     } else {
         (rel_start, rel_end)
     }
@@ -19081,8 +19094,8 @@ mod tests {
         assert_eq!((s2, e2), (850, 1110));
 
         // Pathologically large intron beyond the cap: fall back to the
-        // variant-sized window (the downstream guard then returns a clean Err
-        // rather than forcing a huge fetch).
+        // variant-sized window, which `shuffle_within_genomic_bound` then grows
+        // only as far as the shuffle travels, rather than forcing a huge fetch.
         assert_eq!(
             intronic_window_bounds(1_000_000, 1_000_010, 1, 5_000_000, 100),
             (999_900, 1_000_110)
@@ -19096,7 +19109,8 @@ mod tests {
         let (s_near, _) = intronic_window_bounds(50, 60, 40, 200, 100);
         assert_eq!(s_near, 1, "window start near contig start must clamp to 1");
         // Cap-fallback path also clamps: a huge intron forces the variant-sized
-        // window, whose start (`g_start - window`) still underflows to 0 here.
+        // window (which `shuffle_within_genomic_bound` then grows), whose start
+        // (`g_start - window`) still underflows to 0 here.
         let (s_cap, _) = intronic_window_bounds(50, 60, 1, 5_000_000, 100);
         assert_eq!(
             s_cap, 1,

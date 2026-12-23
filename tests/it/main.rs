@@ -362,6 +362,7 @@ mod issue_226_protein_canonicalization_audit;
 mod issue_228_vcf_annotate_extension_stop_loss;
 mod issue_231_rna_lowercase_coverage;
 mod issue_233_rna_cds_consistency;
+mod issue_2356_intronic_shuffle_window_growth;
 mod issue_235_heteroplasmy_prose_audit;
 mod issue_237_uncertain_position_range;
 mod issue_239_unknown_position_asymmetry;

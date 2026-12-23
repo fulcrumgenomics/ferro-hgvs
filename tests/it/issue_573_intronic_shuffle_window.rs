@@ -9,18 +9,26 @@
 //! That 1-valued boundary passed the `flip_intronic_for_strand` in-window guard
 //! on minus-strand transcripts, producing incorrect normalization. After the
 //! fix both callers (`normalize_intronic_cds` and `normalize_intronic_tx`)
-//! explicitly check that both intron edges lie within the resolved window and
-//! return a `ConversionError` when they do not.
+//! explicitly checked that both intron edges lay within the resolved window and
+//! returned a `ConversionError` when they did not.
+//!
+//! #2356 replaced that refusal: an intron edge outside the window is replaced
+//! by the window's own (artificial) edge, and the window grows until the
+//! shuffle rests clear of it, so a variant in an intron longer than the cap
+//! normalizes instead of failing. The #573 defect, a clamped boundary silently
+//! treated as real, cannot recur: a result near an artificial edge is not
+//! returned. `issue_2356_intronic_shuffle_window_growth.rs` covers the growth
+//! and the cap.
 //!
 //! #682 interaction: the two `c.` fixtures here use a *bare* `NM_` transcript
 //! (no `NG_(…)`/`NC_(…)` context), which is itself a spec-invalid intronic form
 //! (W4007 / EINTRONIC). In warn-only (default) mode that form-level invalidity
-//! is the actionable signal, so `normalize()` now surfaces W4007 and echoes the
-//! input unchanged rather than propagating the internal shuffle-window
-//! `ConversionError`. The guard's *error* path is still exercised here by the
-//! `n.`-on-`NM_` case (not classified as intronic-on-bare-transcript), which
-//! continues to return the `ConversionError`; the guard also still fires for
-//! genomic-context forms, where preventing silent mis-normalization matters.
+//! is the actionable signal, so `normalize()` surfaces W4007. Until #2356 it
+//! also echoed the input in place of the internal shuffle-window
+//! `ConversionError`; since #2356 the shuffle succeeds, and the output equals
+//! the input because the deleted base has unlike neighbours and does not
+//! move. The `n.`-on-`NM_` case (not classified as intronic-on-bare-transcript)
+//! returned the `ConversionError` until #2356 and now normalizes.
 //!
 //! Fixture geometry (minus strand, `c.`/`n.` notation):
 //!
@@ -35,15 +43,15 @@
 //! Two variants are tested, each hitting one of the two out-of-window cases:
 //!
 //! - `c.20+3`: near the 5'-donor end (large genomic coords); after the cap
-//!   fires, `intron_g_start` (1021) < `seq_start` (~69878). Before the fix
+//!   fires, `intron_g_start` (1021) < `seq_start` (~69878). Before #573
 //!   this silently clamped `intron_rel_start` to 1.
 //!
 //! - `c.21-3`: near the 3'-acceptor end (small genomic coords); after the cap
-//!   fires, `intron_g_end + 1` (69981) > `seq_end` (~1123). Before the fix
+//!   fires, `intron_g_end + 1` (69981) > `seq_end` (~1123). Before #573
 //!   this silently clamped `intron_rel_end` to `seq_len`.
 
 use ferro_hgvs::reference::transcript::{Exon, GenomeBuild, ManeStatus, Strand, Transcript};
-use ferro_hgvs::{parse_hgvs, FerroError, MockProvider, Normalizer};
+use ferro_hgvs::{parse_hgvs, MockProvider, Normalizer};
 
 /// Build a mock provider with:
 /// - A minus-strand transcript `NM_573TEST.1` whose single intron is
@@ -94,23 +102,10 @@ fn make_huge_intron_fixture() -> MockProvider {
     provider
 }
 
-/// Helper: normalize and return the `Err` variant, asserting it is a
-/// `ConversionError`.
-fn expect_conversion_error(provider: MockProvider, input: &str) -> FerroError {
-    let normalizer = Normalizer::new(provider);
-    let variant = parse_hgvs(input).expect("parse should succeed");
-    let result = normalizer.normalize(&variant);
-    match result {
-        Err(e @ FerroError::ConversionError { .. }) => e,
-        other => panic!("expected ConversionError for {input:?}, got {other:?}"),
-    }
-}
-
-/// Assert warn-only (default) mode echoes a bare intronic form unchanged and
-/// surfaces W4007, rather than propagating the internal shuffle-window error
-/// (#682). The #573 guard still fires internally; for a bare (spec-invalid)
-/// form the actionable W4007 takes precedence and nothing is mis-normalized
-/// because the input is echoed.
+/// Assert warn-only (default) mode returns a bare intronic form unchanged and
+/// surfaces W4007 (#682). Until #2356 the #573 guard fired internally and the
+/// input was echoed in place of its `ConversionError`; since #2356 the shuffle
+/// runs, so "unchanged" holds only for a fixture variant that does not move.
 fn expect_w4007_warn_echo(provider: MockProvider, input: &str) {
     let normalizer = Normalizer::new(provider);
     let variant = parse_hgvs(input).expect("parse should succeed");
@@ -140,12 +135,13 @@ fn expect_w4007_warn_echo(provider: MockProvider, input: &str) {
 /// Variant: `c.20+3del` — 3 bases into the intron from the upstream exon.
 /// On minus strand, this is at genomic position 69981 - 3 = 69978.
 ///
-/// After the cap fires: `seq_start ≈ 69878`, `seq_end ≈ 70078`.
-/// `intron_g_start = 1021 < seq_start` → the #573 guard fires internally
-/// (`ConversionError`). Because this is a *bare* `NM_` intronic form, warn-only
-/// (default) mode surfaces W4007 and echoes the input rather than propagating
-/// that error (#682). Before #573 the guard did not exist and minus-strand
-/// normalization silently proceeded with a wrong `boundaries.left`.
+/// After the cap fires: `seq_start ≈ 69878`, `seq_end ≈ 70078`, so
+/// `intron_g_start = 1021 < seq_start`. Before #573 minus-strand normalization
+/// silently proceeded with a wrong `boundaries.left`; from #573 to #2356 the
+/// #573 guard refused it internally and, because this is a *bare* `NM_`
+/// intronic form, warn-only mode surfaced W4007 and echoed the input (#682).
+/// Since #2356 the near edge is artificial and the window grows; the deleted
+/// base does not move, so the output is the input, still with W4007.
 #[test]
 fn near_donor_huge_intron_cds_warns_w4007() {
     let provider = make_huge_intron_fixture();
@@ -158,17 +154,15 @@ fn near_donor_huge_intron_cds_warns_w4007() {
 /// Variant: `c.21-3del` — 3 bases into the intron from the downstream exon.
 /// On minus strand, this is at genomic position 1020 + 3 = 1023.
 ///
-/// After the cap fires: `seq_start ≈ 923`, `seq_end ≈ 1123`.
-/// `intron_g_end + 1 = 69981 > seq_end` → guard fires → `ConversionError`.
+/// After the cap fires: `seq_start ≈ 923`, `seq_end ≈ 1123`, so
+/// `intron_g_end + 1 = 69981 > seq_end`.
 ///
-/// Before #573: `69980.saturating_sub(923)` = 69057, which produces a
-/// relative boundary far past the fetched window length, but the *left*
-/// boundary (`intron_g_start = 1021`) would also be clamped via `saturating_sub`
-/// only if `< seq_start` (here it isn't). The right boundary (69057) is >> seq_len,
-/// so `flip_intronic_for_strand` would have caught it — but the explicit guard
-/// makes the rejection happen earlier with a clearer diagnostic. As with the
-/// donor case, warn-only mode now surfaces W4007 + echo for this bare form
-/// instead of the internal `ConversionError` (#682).
+/// Before #573: `69980.saturating_sub(923)` = 69057, a relative boundary far
+/// past the fetched window, which `flip_intronic_for_strand` would have caught;
+/// the #573 guard refused it earlier with a clearer diagnostic, and warn-only
+/// mode surfaced W4007 and echoed the bare form (#682). Since #2356 the far
+/// edge is artificial and the window grows; as with the donor case the deleted
+/// base does not move, so the output is the input, still with W4007.
 #[test]
 fn near_acceptor_huge_intron_cds_warns_w4007() {
     let provider = make_huge_intron_fixture();
@@ -179,13 +173,22 @@ fn near_acceptor_huge_intron_cds_warns_w4007() {
 ///
 /// Mirrors `near_donor_huge_intron_cds_warns_w4007` but uses `n.` notation,
 /// which routes through `normalize_intronic_tx` instead of
-/// `normalize_intronic_cds`. Both callers now carry the same guard.
+/// `normalize_intronic_cds`. Until #2356 this returned the #573
+/// `ConversionError`; the window now grows past the near edge instead. The
+/// deleted base has unlike neighbours, so it does not move, and the result is a
+/// fixed point.
 #[test]
-fn near_donor_huge_intron_tx_returns_error() {
-    let provider = make_huge_intron_fixture();
-    let err = expect_conversion_error(provider, "NM_573TEST.1:n.20+3del");
-    assert!(
-        format!("{err}").contains("intronic shuffle window"),
-        "error should mention 'intronic shuffle window', got: {err}"
-    );
+fn near_donor_huge_intron_tx_normalizes() {
+    let normalizer = Normalizer::new(make_huge_intron_fixture());
+    let input = "NM_573TEST.1:n.20+3del";
+    let once = normalizer
+        .normalize(&parse_hgvs(input).expect("parse should succeed"))
+        .expect("an intronic n. variant in a 64 KiB+ intron normalizes")
+        .to_string();
+    assert_eq!(once, input);
+    let twice = normalizer
+        .normalize(&parse_hgvs(&once).expect("output parses"))
+        .expect("the output re-normalizes")
+        .to_string();
+    assert_eq!(twice, once);
 }
