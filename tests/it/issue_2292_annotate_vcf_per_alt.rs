@@ -19,7 +19,9 @@
 //! known-wrong value.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
+
+use crate::common::cli::run_ferro;
 
 use tempfile::NamedTempFile;
 
@@ -174,30 +176,30 @@ fn annotate_vcf_parallel_matches_serial_including_warnings() {
     assert_eq!(parallel, serial);
 }
 
-/// The stdin path is a separate copy of the loop, and parses a missing ALT `.`
-/// as a literal `.` where the file path parses it as no ALT. Both must give the
-/// same rows and the same stderr: `.` is skipped, not warned about or counted.
+/// The stdin path reads its input the way the file path does (#2300). Both
+/// must give the same output and the same stderr: a missing ALT `.` is
+/// skipped, not warned about or counted.
 #[test]
 fn annotate_vcf_stdin_path_matches_the_file_path() {
-    let mut child = ferro()
-        .args(["annotate-vcf", "-i", "-", "--gff", GFF, "--build", "GRCh38"])
-        .args(["-o", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ferro annotate-vcf");
-    {
-        let mut stdin = child.stdin.take().expect("child stdin");
-        stdin.write_all(HEADER.as_bytes()).unwrap();
-        stdin.write_all(RECORDS.as_bytes()).unwrap();
-    }
-    let (stdout, stderr, ok) = outcome(child.wait_with_output().expect("wait"));
+    let (stdout, stderr, ok) = outcome(run_ferro(
+        &[
+            "annotate-vcf",
+            "-i",
+            "-",
+            "--gff",
+            GFF,
+            "--build",
+            "GRCh38",
+            "-o",
+            "-",
+        ],
+        Some(&format!("{HEADER}{RECORDS}")),
+    ));
     assert!(ok, "annotate-vcf failed: {stderr}");
     assert_per_alt_rows(&stdout);
 
     let (file_stdout, file_stderr, _) = annotate_file(RECORDS, 1);
-    assert_eq!(id_and_info(&stdout), id_and_info(&file_stdout));
+    assert_eq!(stdout, file_stdout);
     assert_eq!(stderr, file_stderr);
 }
 
@@ -505,20 +507,10 @@ fn vcf_to_hgvs_multi_alt_honours_build_on_both_input_paths() {
         ]
     );
 
-    let mut child = ferro()
-        .args(["vcf-to-hgvs", "-i", "-", "--build", "GRCh37"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ferro vcf-to-hgvs");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{RECORD}not a vcf line\n").as_bytes())
-        .unwrap();
-    let (stdout, stderr, ok) = outcome(child.wait_with_output().expect("run ferro"));
+    let (stdout, stderr, ok) = outcome(run_ferro(
+        &["vcf-to-hgvs", "-i", "-", "--build", "GRCh37"],
+        Some(&format!("{RECORD}not a vcf line\n")),
+    ));
     assert!(!ok, "an unparsable stdin line must fail the run");
     assert_eq!(stdout, EXPECTED);
     let lines: Vec<&str> = stderr.lines().collect();
