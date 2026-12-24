@@ -1256,7 +1256,7 @@ impl ErrorType {
             }
             ErrorType::IntronicOnBareTranscript => (
                 "NM_004006.2:c.357+1G>A",
-                "NG_012337.1(NM_004006.2):c.357+1G>A",
+                "NG_012232.1(NM_004006.2):c.357+1G>A",
             ),
             ErrorType::IncompleteCdsStartReference => (
                 "ENST00000381176.3:c.10A>G (transcript is cds_start_NF)",

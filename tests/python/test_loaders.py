@@ -39,6 +39,33 @@ class TestObjectFormJson:
         out = norm.normalize("NM_TEST.1:c.1A>G")
         assert "NM_TEST.1" in out
 
+    @pytest.mark.parametrize("mode", ["strict", "lenient", "silent"])
+    @pytest.mark.parametrize("variant", ["c.10+2G>A", "c.1G>A", "c.10+2del"])
+    def test_noncoding_lrg_cds_origin_is_not_invented(
+        self, tmp_path: Path, mode: str, variant: str
+    ) -> None:
+        ref_file = tmp_path / "noncoding-lrg.json"
+        ref_file.write_text(
+            json.dumps(
+                {
+                    "transcripts": [
+                        {
+                            "id": "LRG_5t1",
+                            "strand": "+",
+                            "sequence": "A" * 40,
+                            "exons": [{"number": 1, "start": 1, "end": 40}],
+                        }
+                    ]
+                }
+            )
+        )
+        config = getattr(ferro_hgvs.ErrorConfig, mode)()
+        normalizer = ferro_hgvs.Normalizer(reference_json=str(ref_file), error_config=config)
+        for normalize in (normalizer.normalize, normalizer.normalize_with_warnings):
+            with pytest.raises(ferro_hgvs.NormalizationError, match="has no CDS start"):
+                normalize(f"LRG_5t1:{variant}")
+        assert normalizer.normalize("LRG_5t1:n.1A>G") == "LRG_5t1:n.1A>G"
+
     def test_bare_array_form_still_works(self, tmp_path: Path) -> None:
         ref = [
             {
