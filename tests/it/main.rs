@@ -77,6 +77,7 @@ mod issue_2302_vcf_intronic_genomic_reference;
 mod issue_2303_service_vcf_to_hgvs;
 mod issue_2317_annotate_vcf_consequence;
 mod issue_2321_vcf_json_escape;
+mod issue_2343_service_protein_effects;
 #[cfg(feature = "dev")]
 mod partition_adapter_kind_directed;
 #[cfg(feature = "dev")]

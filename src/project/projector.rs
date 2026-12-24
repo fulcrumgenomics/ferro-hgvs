@@ -257,6 +257,10 @@ impl<P: ReferenceProvider> ReferenceProvider for SharedTranscriptCacheProvider<P
         self.inner.has_transcript_version_exact(id)
     }
 
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        self.inner.has_deposited_transcript_sequence(id)
+    }
+
     fn get_genomic_sequence(
         &self,
         contig: &str,

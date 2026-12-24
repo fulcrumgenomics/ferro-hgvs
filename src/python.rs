@@ -613,6 +613,13 @@ impl ReferenceProvider for PyProvider {
         }
     }
 
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        match self {
+            PyProvider::Mock(p) => p.has_deposited_transcript_sequence(id),
+            PyProvider::MultiFasta(p) => p.has_deposited_transcript_sequence(id),
+        }
+    }
+
     fn genomic_placement(
         &self,
         parent: &crate::hgvs::variant::Accession,

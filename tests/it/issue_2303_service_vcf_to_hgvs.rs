@@ -184,9 +184,62 @@ async fn service_contig_aliases_retain_intronic_genomic_context() {
                     "{chrom} / {contig}"
                 );
                 assert_eq!(response.vcf.chrom, chrom);
-                assert_eq!((response.hgvs_p, response.error), (None, None));
+                assert_no_protein_without_reference(&response);
             }
         }
+    }
+}
+
+/// A zero-padded chromosome name the service accepts (`chr07`) gives the same
+/// intronic c. as `chr7`, with the genomic reference kept.
+#[tokio::test]
+async fn zero_padded_chromosome_keeps_intronic_genomic_context() {
+    let expected = Some(format!("NC_000007.14({PLUS}):c.8+3A>G"));
+    for chrom in ["chr7", "chr07"] {
+        let response = convert_on(chrom, GenomeBuild::GRCh38, 1012, "A", "G", Some(PLUS)).await;
+        assert_eq!(
+            response.hgvs_g.as_deref(),
+            Some("NC_000007.14:g.1012A>G"),
+            "{chrom}"
+        );
+        assert_eq!(response.hgvs_c, expected, "{chrom}");
+        assert_eq!(response.vcf.chrom, chrom);
+    }
+}
+
+/// A cdot CDS start that overflows when shifted to 1-based (a 0-based
+/// `u64::MAX`) is refused in `error` with the g. kept, not a panic. (An exon
+/// transcript start of `u64::MAX` cannot match its genomic span, so the gap
+/// guard refuses it first; `flat_coordinates` covers it directly.)
+#[tokio::test]
+async fn overflowing_cdot_coordinates_are_refused_in_error() {
+    let plus = || cdot_transcript(Strand::Plus, PLUS_EXONS.to_vec());
+    for (id, tx) in [(
+        "NM_OVERFLOW_CDS.1",
+        CdotTranscript {
+            cds_start: Some(u64::MAX),
+            ..plus()
+        },
+    )] {
+        let mut state = state();
+        let mut mapper = CdotMapper::from_transcripts_with_build(std::iter::empty(), "GRCh38");
+        mapper.add_transcript(id.to_string(), tx);
+        state.cdot = Some(Arc::new(mapper));
+        let response =
+            convert_with_state(state, "chr7", GenomeBuild::GRCh38, 1003, "A", "G", Some(id)).await;
+        assert_eq!(
+            response.hgvs_g.as_deref(),
+            Some("NC_000007.14:g.1003A>G"),
+            "{id}"
+        );
+        assert_eq!((response.hgvs_c, response.hgvs_p), (None, None), "{id}");
+        let error = response
+            .error
+            .expect("an overflow must be refused in error");
+        assert!(
+            error.contains(id) && error.contains("coordinates"),
+            "{id}: {error}"
+        );
     }
 }
 
@@ -204,7 +257,7 @@ async fn cdot_chromosome_alias_requires_the_requested_build() {
                 convert_with_state(state.clone(), "chr7", build, 1003, "A", "G", Some(PLUS)).await;
             if build.as_str() == primary {
                 assert_eq!(response.hgvs_c.as_deref(), Some("NM_PLUS.1:c.2A>G"));
-                assert_eq!(response.error, None);
+                assert_no_protein_without_reference(&response);
             } else {
                 assert_eq!(
                     (response.hgvs_c, response.hgvs_p),
@@ -331,12 +384,15 @@ async fn flat_cdot_rows_need_an_established_build() {
                 }
                 if maps_on.contains(&build) {
                     let expected = format!("{transcript}:c.2A>G");
+                    // These fixtures have no sequence provider, so a mapped
+                    // record has c. and no p.
                     if response.hgvs_c.as_deref() != Some(expected.as_str())
-                        || response.hgvs_p.as_deref() != Some("NP_TEST.1:p.1")
-                        || response.error.is_some()
+                        || response.hgvs_p.is_some()
+                        || response.error.as_deref()
+                            != Some("Protein prediction unavailable: reference provider is not configured")
                     {
                         failures.push(format!(
-                            "{context}: expected {expected} / NP_TEST.1:p.1, got {:?} / {:?} / {:?}",
+                            "{context}: expected {expected} and no p., got {:?} / {:?} / {:?}",
                             response.hgvs_c, response.hgvs_p, response.error
                         ));
                     }
@@ -394,7 +450,7 @@ async fn alternate_build_uses_its_own_alignment_and_exact_version() {
             "{id}: {:?}",
             response.error
         );
-        assert_eq!(response.error, None);
+        assert_no_protein_without_reference(&response);
     }
     let response = convert_with_state(
         state,
@@ -415,7 +471,7 @@ async fn alternate_build_uses_its_own_alignment_and_exact_version() {
 }
 
 /// Eager alternate-build fallback and deferred exact lookup may return
-/// different records; coordinates and protein must come from the named one.
+/// different records; coordinates must come from the named one.
 #[tokio::test]
 async fn versioned_request_consumes_deferred_exact_alignment() {
     let eager = serde_json::json!({"transcripts": {
@@ -438,11 +494,11 @@ async fn versioned_request_consumes_deferred_exact_alignment() {
     mapper.defer_secondary_build("GRCh37", path);
     let mut state = state();
     state.cdot = Some(Arc::new(mapper));
-    for (id, coding, protein) in [
-        ("NM_SELECT.1", "NM_SELECT.1:c.2A>G", "NP_EXACT.1:p.1"),
-        ("NM_SELECT.2", "NM_SELECT.2:c.4A>G", "NP_EAGER.2:p.2"),
-        ("NM_SELECT", "NM_SELECT:c.4A>G", "NP_EAGER.2:p.2"),
-        ("NM_DEFERRED.1", "NM_DEFERRED.1:c.2A>G", "NP_EXACT.1:p.1"),
+    for (id, coding) in [
+        ("NM_SELECT.1", "NM_SELECT.1:c.2A>G"),
+        ("NM_SELECT.2", "NM_SELECT.2:c.4A>G"),
+        ("NM_SELECT", "NM_SELECT:c.4A>G"),
+        ("NM_DEFERRED.1", "NM_DEFERRED.1:c.2A>G"),
     ] {
         let response = convert_with_state(
             state.clone(),
@@ -455,9 +511,8 @@ async fn versioned_request_consumes_deferred_exact_alignment() {
         )
         .await;
         assert_eq!(response.hgvs_c.as_deref(), Some(coding), "{id}");
-        assert_eq!(response.hgvs_p.as_deref(), Some(protein), "{id}");
         assert_eq!(response.hgvs_g.as_deref(), Some("NC_000007.13:g.1003A>G"));
-        assert_eq!(response.error, None);
+        assert_no_protein_without_reference(&response);
     }
     let response = convert_with_state(
         state,
@@ -475,6 +530,14 @@ async fn versioned_request_consumes_deferred_exact_alignment() {
         .error
         .expect("missing version")
         .contains("another version"));
+}
+
+fn assert_no_protein_without_reference(response: &VcfToHgvsResponse) {
+    assert!(response.hgvs_p.is_none());
+    assert_eq!(
+        response.error.as_deref(),
+        Some("Protein prediction unavailable: reference provider is not configured")
+    );
 }
 
 /// The response for a GRCh38 chr7 record.
@@ -501,57 +564,35 @@ fn library_g(pos: u64, reference: &str, alt: &str) -> String {
         .to_string()
 }
 
-/// POS, REF, ALT, then the expected g., c. and p. (`None` for no p.).
-type Row = (
-    u64,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    Option<&'static str>,
-);
+/// POS, REF, ALT, then the expected g. and c.; these fixtures have no sequence provider.
+type Row = (u64, &'static str, &'static str, &'static str, &'static str);
 
-/// The g., c. and p. of each record on `NM_PLUS.1`. The rows are the issue's
+/// The g. and c. of each record on `NM_PLUS.1`. The rows are the issue's
 /// table moved onto the fixture: multi-base REF, an anchor trimmed from
 /// either end, mixed case, `REF == ALT`, an insertion and a deletion.
 #[tokio::test]
 async fn genomic_coding_and_protein_descriptions() {
     let cases: [Row; 9] = [
         // A multi-base delins names its whole span.
-        (
-            1003,
-            "ATG",
-            "CCA",
-            "g.1003_1005delinsCCA",
-            "c.2_4delinsCCA",
-            Some("p.1"),
-        ),
+        (1003, "ATG", "CCA", "g.1003_1005delinsCCA", "c.2_4delinsCCA"),
         // A shared prefix is trimmed; the deletion is the two bases after it.
-        (
-            1003,
-            "ATGC",
-            "AT",
-            "g.1005_1006del",
-            "c.4_5del",
-            Some("p.2"),
-        ),
+        (1003, "ATGC", "AT", "g.1005_1006del", "c.4_5del"),
         // Shared prefix and suffix: one substituted base.
-        (1003, "ATG", "ACG", "g.1004T>C", "c.3T>C", Some("p.1")),
+        (1003, "ATG", "ACG", "g.1004T>C", "c.3T>C"),
         // Mixed case is folded, and the deletion is the base after the anchor.
-        (1003, "aT", "A", "g.1004del", "c.3del", Some("p.1")),
+        (1003, "aT", "A", "g.1004del", "c.3del"),
         // A case-only difference is no change, so there is no p. position.
-        (1003, "a", "A", "g.1003A=", "c.2A=", None),
+        (1003, "a", "A", "g.1003A=", "c.2A="),
         // Lower-case bases are emitted upper case.
-        (1003, "a", "g", "g.1003A>G", "c.2A>G", Some("p.1")),
+        (1003, "a", "g", "g.1003A>G", "c.2A>G"),
         // `REF == ALT` is an identity, not an empty result, and has no p.
-        (1003, "A", "A", "g.1003A=", "c.2A=", None),
-        // An anchored insertion names both flanking bases on c. too. Its p.
-        // position is the codon of the 5' flank.
-        (1003, "G", "GA", "g.1003_1004insA", "c.2_3insA", Some("p.1")),
+        (1003, "A", "A", "g.1003A=", "c.2A="),
+        // An anchored insertion names both flanking bases on c. too.
+        (1003, "G", "GA", "g.1003_1004insA", "c.2_3insA"),
         // An anchored deletion is named at the deleted base, not the anchor.
-        (1003, "AG", "A", "g.1004del", "c.3del", Some("p.1")),
+        (1003, "AG", "A", "g.1004del", "c.3del"),
     ];
-    for (pos, reference, alt, g, c, p) in cases {
+    for (pos, reference, alt, g, c) in cases {
         let response = convert(pos, reference, alt, Some(PLUS)).await;
         let label = format!("{pos} {reference}>{alt}");
         assert_eq!(
@@ -569,12 +610,7 @@ async fn genomic_coding_and_protein_descriptions() {
             Some(format!("{PLUS}:{c}").as_str()),
             "{label}"
         );
-        assert_eq!(
-            response.hgvs_p,
-            p.map(|p| format!("NP_TEST.1:{p}")),
-            "{label}"
-        );
-        assert_eq!(response.error, None, "{label}");
+        assert_no_protein_without_reference(&response);
         // The request is echoed unchanged.
         assert_eq!(
             (response.vcf.ref_allele.as_str(), response.vcf.alt.as_str()),
@@ -635,19 +671,18 @@ async fn multiple_alts_in_one_request_are_refused() {
 
 /// On a minus-strand transcript the c. bases are reverse-complemented and an
 /// interval runs 5' to 3' along the transcript. The g. stays on the plus
-/// strand. The p. position is the codon of the transcript-5' end, which is the
-/// genomic end of the record.
+/// strand. Without sequence data neither strand has a protein prediction.
 #[tokio::test]
 async fn minus_strand_transcript_is_described_on_its_own_strand() {
-    let cases: [(u64, &str, &str, &str, &str, &str); 4] = [
-        (1026, "A", "G", "g.1026A>G", "c.2T>C", "p.1"),
-        (1025, "TA", "T", "g.1026del", "c.2del", "p.1"),
-        (1025, "T", "TGA", "g.1025_1026insGA", "c.2_3insTC", "p.1"),
+    let cases: [(u64, &str, &str, &str, &str); 4] = [
+        (1026, "A", "G", "g.1026A>G", "c.2T>C"),
+        (1025, "TA", "T", "g.1026del", "c.2del"),
+        (1025, "T", "TGA", "g.1025_1026insGA", "c.2_3insTC"),
         // g.1025 is c.3 and g.1023 is c.5: the first changed base on the
         // transcript is c.3, in codon 1. A genomic-order start would be codon 2.
-        (1022, "AGTC", "A", "g.1023_1025del", "c.3_5del", "p.1"),
+        (1022, "AGTC", "A", "g.1023_1025del", "c.3_5del"),
     ];
-    for (pos, reference, alt, g, c, p) in cases {
+    for (pos, reference, alt, g, c) in cases {
         let response = convert(pos, reference, alt, Some(MINUS)).await;
         let label = format!("{pos} {reference}>{alt}");
         assert_eq!(
@@ -660,25 +695,19 @@ async fn minus_strand_transcript_is_described_on_its_own_strand() {
             Some(format!("{MINUS}:{c}").as_str()),
             "{label}"
         );
-        assert_eq!(
-            response.hgvs_p.as_deref(),
-            Some(format!("NP_TEST.1:{p}").as_str()),
-            "{label}"
-        );
+        assert_no_protein_without_reference(&response);
     }
 }
 
-/// The p. position is the codon of the first changed base, not of the VCF
-/// anchor: deleting c.4 after the anchor c.3 touches codon 2.
+/// Deleting c.4 after the anchor c.3 retains c. even without a protein prediction.
 #[tokio::test]
-async fn protein_position_follows_the_changed_base() {
+async fn changed_base_retains_c_without_sequence() {
     let response = convert(1004, "TG", "T", Some(PLUS)).await;
     assert_eq!(response.hgvs_c.as_deref(), Some("NM_PLUS.1:c.4del"));
-    assert_eq!(response.hgvs_p.as_deref(), Some("NP_TEST.1:p.2"));
+    assert_no_protein_without_reference(&response);
 }
 
-/// A record whose transcript-5' end is in a UTR gets a c. but no p., even
-/// when the interval runs on into the CDS.
+/// UTR records retain c. and explain the missing sequence-dependent prediction.
 #[tokio::test]
 async fn utr_records_get_no_protein_position() {
     let cases = [
@@ -694,7 +723,7 @@ async fn utr_records_get_no_protein_position() {
             Some(format!("{PLUS}:{c}").as_str()),
             "{label}"
         );
-        assert_eq!((response.hgvs_p, response.error), (None, None), "{label}");
+        assert_no_protein_without_reference(&response);
     }
 }
 
@@ -707,7 +736,7 @@ async fn intronic_record_gets_an_offset_position() {
         response.hgvs_c.as_deref(),
         Some("NC_000007.14(NM_PLUS.1):c.8+3A>G")
     );
-    assert_eq!((response.hgvs_p, response.error), (None, None));
+    assert_no_protein_without_reference(&response);
 }
 
 #[tokio::test]
@@ -734,8 +763,7 @@ async fn coding_reference_is_the_requested_transcript_id() {
             Some(format!("{id}:c.2A>G").as_str()),
             "{id}"
         );
-        assert_eq!(response.hgvs_p.as_deref(), Some("NP_TEST.1:p.1"), "{id}");
-        assert_eq!(response.error, None, "{id}");
+        assert_no_protein_without_reference(&response);
     }
 }
 
@@ -832,7 +860,7 @@ async fn a_requested_version_is_not_substituted() {
 
     let response = convert(1003, "A", "G", Some("NM_PLUS")).await;
     assert_eq!(response.hgvs_c.as_deref(), Some("NM_PLUS:c.2A>G"));
-    assert_eq!(response.error, None);
+    assert_no_protein_without_reference(&response);
 }
 
 /// A CIGAR gap is refused even when the exon's genomic and transcript spans
@@ -981,7 +1009,7 @@ async fn intronic_custom_ids_require_a_representable_genomic_reference() {
         assert_eq!(response.hgvs_g.as_deref(), Some("NC_000007.14:g.1012A>G"));
         if id.starts_with("LRG_") {
             assert_eq!(response.hgvs_c.as_deref(), Some("LRG_1t1:c.8+3A>G"));
-            assert_eq!(response.error, None);
+            assert_no_protein_without_reference(&response);
         } else {
             assert_eq!((response.hgvs_c, response.hgvs_p), (None, None), "{id}");
             let error = response
@@ -1049,7 +1077,7 @@ async fn transcript_version_spelling_is_preserved_or_explicitly_refused() {
             };
             if coding {
                 assert_eq!(response.hgvs_c, Some(format!("{reference}:c.{suffix}")));
-                assert_eq!(response.error, None);
+                assert_no_protein_without_reference(&response);
             } else {
                 assert_eq!((response.hgvs_c, response.hgvs_p), (None, None));
                 let suffix = if pos == 1012 { "10+3A>G" } else { "4A>G" };
@@ -1082,8 +1110,7 @@ async fn record_on_a_gapped_exon_is_refused_in_error() {
     // Exon 2: transcript base 16, so c.14 in codon 5.
     let response = convert(1025, "A", "G", Some("NM_GAP.1")).await;
     assert_eq!(response.hgvs_c.as_deref(), Some("NM_GAP.1:c.14A>G"));
-    assert_eq!(response.hgvs_p.as_deref(), Some("NP_TEST.1:p.5"));
-    assert_eq!(response.error, None);
+    assert_no_protein_without_reference(&response);
 }
 
 /// A version-bearing identifier with a suffix is opaque to version fallback:
@@ -1170,10 +1197,11 @@ async fn deferred_ensembl_rows_naming_grch37_map_grch37_records() {
                 response.hgvs_p.as_deref(),
                 response.error.as_deref()
             ),
+            // No sequence provider: c. without p.
             (
                 Some("ENST00000000037.1:c.2A>G"),
-                Some("ENSP00000000037.1:p.1"),
-                None
+                None,
+                Some("Protein prediction unavailable: reference provider is not configured")
             ),
             "{primary} RefSeq data"
         );
@@ -1231,7 +1259,10 @@ async fn insertions_need_adjacent_transcript_flanks() {
     )
     .await;
     assert_eq!(inside.hgvs_c.as_deref(), Some("NM_SPLIT.1:c.5_6insT"));
-    assert_eq!(inside.error, None);
+    assert_eq!(
+        inside.error.as_deref(),
+        Some("Protein prediction unavailable: reference provider is not configured")
+    );
 }
 
 /// A flat row naming GRCh37 is not a GRCh38 alignment, so a GRCh38 mapper's
@@ -1347,6 +1378,6 @@ async fn edits_across_an_ordinary_intron_are_described() {
         let response =
             convert_on("chr7", GenomeBuild::GRCh38, pos, reference, alt, Some(PLUS)).await;
         assert_eq!(response.hgvs_c.as_deref(), Some(coding), "{response:?}");
-        assert_eq!(response.error, None, "{coding}");
+        assert_no_protein_without_reference(&response);
     }
 }

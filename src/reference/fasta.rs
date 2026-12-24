@@ -612,6 +612,10 @@ impl ReferenceProvider for CachedFastaProvider {
         self.inner.has_transcript_version_exact(id)
     }
 
+    fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
+        self.inner.has_deposited_transcript_sequence(id)
+    }
+
     fn get_sequence(&self, id: &str, start: u64, end: u64) -> Result<String, FerroError> {
         // Create cache key
         let key = (id.to_string(), start, end);

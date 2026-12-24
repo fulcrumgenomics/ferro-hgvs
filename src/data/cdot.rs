@@ -1508,30 +1508,37 @@ impl CdotTranscript {
     /// coordinates [`crate::reference::Transcript`] uses. Shared by the
     /// FASTA-backed `MultiFastaProvider` path and the web service, so both
     /// read a cdot record the same way.
-    pub(crate) fn flat_coordinates(&self) -> FlatCoordinates {
-        let exons: Vec<crate::reference::transcript::Exon> = self
+    ///
+    /// `None` when a 0-based start (an exon's transcript start or the CDS
+    /// start) is `u64::MAX`, which has no 1-based value.
+    pub(crate) fn flat_coordinates(&self) -> Option<FlatCoordinates> {
+        let exons = self
             .exons
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                crate::reference::transcript::Exon::with_genomic(
+                Some(crate::reference::transcript::Exon::with_genomic(
                     (i + 1) as u32,
-                    e[2] + 1,               // tx_start: 0-based incl → 1-based incl
-                    e[3],                   // tx_end: 0-based excl = 1-based incl
-                    e[0],                   // genome_start: already 1-based incl
+                    e[2].checked_add(1)?, // tx_start: 0-based incl → 1-based incl
+                    e[3],                 // tx_end: 0-based excl = 1-based incl
+                    e[0],                 // genome_start: already 1-based incl
                     e[1].saturating_sub(1), // genome_end: 1-based excl → incl
-                )
+                ))
             })
-            .collect();
+            .collect::<Option<Vec<crate::reference::transcript::Exon>>>()?;
         let genomic_start = exons.iter().filter_map(|e| e.genomic_start).min();
         let genomic_end = exons.iter().filter_map(|e| e.genomic_end).max();
-        FlatCoordinates {
+        let cds_start = match self.cds_start {
+            Some(start) => Some(start.checked_add(1)?), // 0-based → 1-based
+            None => None,
+        };
+        Some(FlatCoordinates {
             exons,
-            cds_start: self.cds_start.map(|s| s + 1), // 0-based → 1-based
-            cds_end: self.cds_end,                    // 0-based excl = 1-based incl
+            cds_start,
+            cds_end: self.cds_end, // 0-based excl = 1-based incl
             genomic_start,
             genomic_end,
-        }
+        })
     }
 
     /// Get exons as structured objects.
@@ -7373,6 +7380,29 @@ mod tests {
         }
     }
 
+    /// A 0-based start of `u64::MAX` has no 1-based value, so the flat
+    /// coordinates are refused rather than overflowing; `0` becomes `1`.
+    #[test]
+    fn flat_coordinates_refuse_an_overflowing_start() {
+        let tx = |exons: Vec<[u64; 4]>, cds_start: Option<u64>| CdotTranscript {
+            exons,
+            cds_start,
+            cds_end: Some(9),
+            exon_cigars: Vec::new(),
+            ..sample_transcript()
+        };
+        let flat = tx(vec![[100, 110, 0, 10]], Some(0))
+            .flat_coordinates()
+            .expect("in range");
+        assert_eq!((flat.exons[0].start, flat.cds_start), (1, Some(1)));
+        assert!(tx(vec![[100, 110, 0, 10]], Some(u64::MAX))
+            .flat_coordinates()
+            .is_none());
+        assert!(tx(vec![[100, 110, u64::MAX, 10]], Some(0))
+            .flat_coordinates()
+            .is_none());
+    }
+
     /// A flat cdot row that does not name its build is loaded under the
     /// loader's build without an established build; one that names the loader's
     /// build is established; one that names another build is that build's
@@ -8634,8 +8664,14 @@ mod tests {
                 assert_eq!(response.hgvs_g, Some(format!("{accession}:g.1003A>G")));
                 if contig == accession {
                     assert_eq!(response.hgvs_c.as_deref(), Some("NM_LEGACY.1:c.2A>G"));
-                    assert_eq!(response.hgvs_p.as_deref(), Some("NP_LEGACY.1:p.1"));
-                    assert_eq!(response.error, None);
+                    // No sequence provider: c. without a protein prediction.
+                    assert_eq!(response.hgvs_p, None);
+                    assert_eq!(
+                        response.error.as_deref(),
+                        Some(
+                            "Protein prediction unavailable: reference provider is not configured"
+                        )
+                    );
                 } else {
                     assert_eq!(
                         (response.hgvs_c, response.hgvs_p),
