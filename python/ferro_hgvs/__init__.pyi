@@ -3071,7 +3071,10 @@ class VariantProjector:
         predicted models are kept only when they are the sole coverage.
 
         Returns projections in clinical priority order (MANE Select first, then Plus Clinical,
-        then canonical, then longest CDS). Individual transcript failures are silently skipped.
+        then canonical, then longest CDS). Individual transcript failures are skipped unless
+        every retained candidate refuses an unsafe raw PAR-Y identity; that case raises
+        ProjectionError. Mixed failures of different kinds remain suppressed, even with no
+        successful projection.
 
         Args:
             hgvs_string: A g. HGVS variant string.
@@ -3081,7 +3084,8 @@ class VariantProjector:
             Empty list when no transcripts overlap the variant.
 
         Raises:
-            ProjectionError: If parsing or normalization fails (a subclass of
+            ProjectionError: If parsing, normalization or enumeration fails, or every
+                retained candidate refuses an unsafe raw PAR-Y identity (a subclass of
                 ValueError and RuntimeError).
         """
         ...
@@ -3111,7 +3115,8 @@ class VariantProjector:
         """Normalize and project an already-parsed g. variant onto the curated set of overlapping transcripts.
 
         Equivalent to ``project_all(str(variant))`` but skips the re-parse; see ``project_all`` for the
-        curated enumeration policy (#656).
+        curated enumeration and error-handling policy (#656), including the exception
+        for all retained candidates refusing an unsafe raw PAR-Y identity.
 
         Args:
             variant: An HgvsVariant (g.). Will be normalized before projection.
@@ -3157,7 +3162,8 @@ class VariantProjector:
         predicted models are kept only when they are the sole coverage.
 
         Callers that pre-normalize once and then fan-out across transcripts should use this method
-        to avoid repeated normalization overhead.
+        to avoid repeated normalization overhead. See ``project_all`` for error handling,
+        including the exception when every retained candidate refuses a raw PAR-Y identity.
 
         Args:
             variant: An already-normalized HgvsVariant (g.).

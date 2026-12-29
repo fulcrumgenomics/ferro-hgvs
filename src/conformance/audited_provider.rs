@@ -261,6 +261,10 @@ impl<P: ReferenceProvider> ReferenceProvider for AuditedProvider<P> {
         self.inner.has_transcript_version_exact(id)
     }
 
+    fn transcript_alignment_key_on_build(&self, id: &str, build: &str) -> Option<String> {
+        self.inner.transcript_alignment_key_on_build(id, build)
+    }
+
     fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
         self.inner.has_deposited_transcript_sequence(id)
     }

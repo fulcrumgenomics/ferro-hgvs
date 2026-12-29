@@ -80,6 +80,9 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 
 use crate::data::cdot::CdotMapper;
 use crate::error::FerroError;
+use crate::hgvs::accession_identity::{
+    accession_base, ensembl_par_y_base_version, par_y_version_is_padded, AccessionIdentity,
+};
 use crate::reference::authoritative::CanonicalOverrides;
 use crate::reference::prepared_index::{load_fai_index, FastaIndexEntry, PreparedIndex};
 use crate::reference::provider::{AlignmentGap, GenomicPlacement, ReferenceProvider};
@@ -1941,13 +1944,12 @@ impl MultiFastaProvider {
 
         // Try with version stripped (fallback for transcripts with different versions)
         // Skip for chromosome accessions that should have been resolved by aliases above
-        if let Some(base) = name.split('.').next() {
-            // Only use version fallback for transcript accessions, not chromosomes
-            // Chromosome accessions (NC_*) should use aliases, not version fallback
-            if !base.starts_with("NC_") {
-                if let Some(versioned) = self.prepared.versioned_for(base) {
-                    return Some(versioned.to_string());
-                }
+        let base = accession_base(name);
+        // Only use version fallback for transcript accessions, not chromosomes.
+        // Chromosome accessions (NC_*) should use aliases, not version fallback.
+        if !matches!(base, AccessionIdentity::Legacy(base) if base.starts_with("NC_")) {
+            if let Some(versioned) = self.prepared.versioned_for(name) {
+                return Some(versioned.to_string());
             }
         }
 
@@ -3495,17 +3497,16 @@ impl MultiFastaProvider {
         // fall back to the primary-build view. See #389.
         if let Some(ref cdot) = self.cdot_mapper {
             let cdot_tx = match build_hint {
-                Some(b) => cdot.get_transcript_on_build(id, b),
-                None => cdot.get_transcript(id),
+                Some(b) => cdot.get_transcript_on_build_with_key(id, b),
+                None => cdot.get_transcript_with_key(id),
             };
-            if let Some(tx) = cdot_tx {
+            if let Some((raw_key, tx)) = cdot_tx {
                 // cdot.get_transcript does its own version-strip fallback
                 // (NM_FOO.1 -> NM_FOO.2 if only .2 is loaded). If that fired,
                 // the bases we synthesize will come from a *different* cdot
                 // record than the caller asked for — surface this so callers
-                // don't get silent cross-version mismatches. The base
-                // accession comparison is conservative: it warns whenever cdot
-                // does not store the exact-version key.
+                // don't get silent cross-version mismatches. Compare the actual
+                // build-selected key, not exact presence on the primary build.
                 // These bases are reconstructed from the *genome* FASTA via the
                 // cdot exon alignment, not read from the deposited transcript
                 // sequence — because that sequence is absent from the prepared
@@ -3517,7 +3518,7 @@ impl MultiFastaProvider {
                 // add `id` (at the requested version) to the prepared reference's
                 // transcript FASTA and re-prepare. We surface that remediation on
                 // every synthesis so the divergence is never silent.
-                if !cdot.has_transcript_exact(id) {
+                if raw_key != id {
                     warn!(
                         "{id} is absent from the prepared reference's transcript FASTA and cdot \
                          has no record at this exact version; reconstructing bases from a \
@@ -3537,7 +3538,16 @@ impl MultiFastaProvider {
                          the prepared reference's transcript FASTA and re-run `ferro prepare`."
                     );
                 }
-                return self.synthesize_transcript_from_cdot(id, tx, build_hint);
+                // Preserve an unrepresentable PAR-Y source key so projection
+                // cannot mistake synthesis's requested-ID alias for that key.
+                // Representable PAR-Y siblings retain the established requested-ID
+                // alias, like ordinary/LRG synthesis; the warning above discloses
+                // the sibling alignment. This is not version-exact sequence lookup.
+                let mut synthesized = self.synthesize_transcript_from_cdot(id, tx, build_hint)?;
+                if ensembl_par_y_base_version(id).is_some() && par_y_version_is_padded(raw_key) {
+                    synthesized.id = raw_key.to_string();
+                }
+                return Ok(synthesized);
             }
         }
 
@@ -4318,6 +4328,13 @@ impl ReferenceProvider for MultiFastaProvider {
                 .is_some_and(|cdot| cdot.has_transcript_exact(id))
     }
 
+    fn transcript_alignment_key_on_build(&self, id: &str, build: &str) -> Option<String> {
+        self.cdot_mapper
+            .as_ref()?
+            .get_transcript_on_build_with_key(id, build)
+            .map(|(key, _)| key.to_string())
+    }
+
     /// Only the transcript FASTA's own record for exactly `id` is deposited;
     /// an exact-version cdot synthesis rebuilds the bases from the genome.
     fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
@@ -4533,6 +4550,318 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::tempdir;
+
+    mod issue_2352_par_y_phase7 {
+        use super::*;
+
+        #[rstest::rstest]
+        #[case::ordinary_version("NM_CONTROL.1")]
+        #[case::ordinary_bare("NM_CONTROL")]
+        #[case::lrg_alias("LRG_123t1")]
+        fn genome_synthesis_preserves_ordinary_and_lrg_requested_identity(#[case] requested: &str) {
+            let dir = tempdir().unwrap();
+            let genome_id = "NC_000024.10";
+            let sequence = "ATGAAATAAACGACT";
+            let genome = format!("C{}{}", "N".repeat(998), sequence);
+            let fasta = dir.path().join("genome.fna");
+            std::fs::write(&fasta, format!(">{genome_id}\n{genome}\n")).unwrap();
+            std::fs::write(
+                dir.path().join("genome.fna.fai"),
+                format!(
+                    "{genome_id}\t{}\t{}\t{}\t{}\n",
+                    genome.len(),
+                    genome_id.len() + 2,
+                    genome.len(),
+                    genome.len() + 1,
+                ),
+            )
+            .unwrap();
+            let json = serde_json::json!({"transcripts": {"NM_CONTROL.2": {
+                "gene_name": "ordinary-marker", "start_codon": 0, "stop_codon": 9,
+                "genome_builds": {"GRCh38": {"contig": genome_id, "strand": "+", "exons": [[999, 1014, 1, 1, 15, "M15"]]}}
+            }}}).to_string();
+            let mut cdot = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+            cdot.insert_lrg_mapping("LRG_123t1".to_string(), "NM_CONTROL.2".to_string());
+            let cdot_path = dir.path().join("provider.bin");
+            cdot.to_bincode_file(&cdot_path).unwrap();
+            let provider = MultiFastaProvider::with_cdot(fasta, cdot_path).unwrap();
+            let tx = provider.get_transcript(requested).unwrap();
+            assert_eq!(tx.id, requested);
+            assert_eq!(tx.gene_symbol.as_deref(), Some("ordinary-marker"));
+            assert_eq!(tx.sequence.as_deref(), Some(sequence));
+            assert_eq!((tx.cds_start, tx.cds_end), (Some(1), Some(9)));
+            assert_eq!(tx.chromosome.as_deref(), Some(genome_id));
+        }
+    }
+
+    #[test]
+    fn review_exact_alternate_build_synthesis_does_not_warn_about_sibling_versions() {
+        struct Warnings(std::sync::Mutex<Vec<String>>);
+        impl log::Log for Warnings {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() <= log::Level::Warn
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    self.0.lock().unwrap().push(record.args().to_string());
+                }
+            }
+            fn flush(&self) {}
+        }
+        static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
+        log::set_logger(&WARNINGS).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+        for requested in ["ENST00000000001.2_PAR_Y", "NM_CONTROL.2"] {
+            let dir = tempdir().unwrap();
+            let genome_id = "NC_000024.9";
+            let sequence = "ATGAAATAAACGACT";
+            let genome = format!("C{}{}", "N".repeat(998), sequence);
+            let fasta = dir.path().join("genome.fna");
+            std::fs::write(&fasta, format!(">{genome_id}\n{genome}\n")).unwrap();
+            std::fs::write(
+                dir.path().join("genome.fna.fai"),
+                format!(
+                    "{genome_id}\t{}\t{}\t{}\t{}\n",
+                    genome.len(),
+                    genome_id.len() + 2,
+                    genome.len(),
+                    genome.len() + 1
+                ),
+            )
+            .unwrap();
+            let json = serde_json::json!({"transcripts": {
+                (requested): {
+                    "gene_name": requested, "start_codon": 0, "stop_codon": 9,
+                    "genome_builds": {"GRCh37": {"contig": genome_id, "strand": "+", "exons": [[999, 1014, 1, 1, 15, "M15"]]}}
+                },
+                "NM_PRIMARY.1": {
+                    "gene_name": "primary", "start_codon": 0, "stop_codon": 9,
+                    "genome_builds": {"GRCh38": {"contig": "NC_000024.10", "strand": "+", "exons": [[999, 1014, 1, 1, 15, "M15"]]}}
+                }
+            }}).to_string();
+            let cdot = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+            assert!(!cdot.has_transcript_exact(requested));
+            assert_eq!(
+                cdot.get_transcript_on_build_with_key(requested, "GRCh37")
+                    .unwrap()
+                    .0,
+                requested
+            );
+            let cdot_path = dir.path().join("provider.bin");
+            cdot.to_bincode_file(&cdot_path).unwrap();
+            let provider = MultiFastaProvider::with_cdot(fasta, cdot_path).unwrap();
+            WARNINGS.0.lock().unwrap().clear();
+            let tx = provider
+                .get_transcript_on_build_cached(requested, Some("GRCh37"))
+                .unwrap();
+            assert_eq!(tx.id, requested);
+            assert_eq!(tx.sequence.as_deref(), Some(sequence));
+            assert_eq!(
+                tx.genome_build,
+                crate::reference::transcript::GenomeBuild::GRCh37
+            );
+            let messages = WARNINGS.0.lock().unwrap().join("\n");
+            assert!(messages.contains("reconstructing bases"), "{messages}");
+            assert!(!messages.contains("sibling-version"), "{messages}");
+
+            // A true missing-version fallback still warns and retains the
+            // established requested-ID alias for a representable source key.
+            let sibling_query = if requested.starts_with("ENS") {
+                "ENST00000000001.1_PAR_Y"
+            } else {
+                "NM_CONTROL.1"
+            };
+            WARNINGS.0.lock().unwrap().clear();
+            let fallback = provider
+                .get_transcript_on_build_cached(sibling_query, Some("GRCh37"))
+                .unwrap();
+            assert_eq!(fallback.id, sibling_query);
+            assert!(WARNINGS
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|message| message.contains("sibling-version")));
+        }
+    }
+
+    /// The presence probe reads the primary build only. A transcript whose exact
+    /// version is aligned on GRCh37, and absent from GRCh38 or there as another
+    /// version, still projects from a GRCh37 parent, with its protein; a version
+    /// aligned on neither build is refused.
+    #[rstest::rstest]
+    fn a_version_exact_only_on_the_selected_build_projects(
+        #[values("ENST00000000001.2_PAR_Y", "NM_CONTROL.2")] requested: &str,
+        #[values(false, true)] primary_has_another_version: bool,
+        #[values(false, true)] normalize_first: bool,
+    ) {
+        use crate::project::VariantProjector;
+        let (another, protein) = if requested.starts_with("ENST") {
+            ("ENST00000000001.3_PAR_Y", "ENSP00000000001.2_PAR_Y")
+        } else {
+            ("NM_CONTROL.3", "NP_CONTROL.2")
+        };
+        let dir = tempdir().unwrap();
+        let sequence = "ATGAAATAAACGACT";
+        let genome = format!("C{}{}", "N".repeat(998), sequence);
+        let (mut fasta_text, mut fai) = (String::new(), String::new());
+        for contig in ["NC_000024.9", "NC_000024.10"] {
+            let offset = fasta_text.len() + contig.len() + 2;
+            fasta_text.push_str(&format!(">{contig}\n{genome}\n"));
+            fai.push_str(&format!(
+                "{contig}\t{}\t{offset}\t{}\t{}\n",
+                genome.len(),
+                genome.len(),
+                genome.len() + 1
+            ));
+        }
+        let fasta = dir.path().join("genome.fna");
+        std::fs::write(&fasta, fasta_text).unwrap();
+        std::fs::write(dir.path().join("genome.fna.fai"), fai).unwrap();
+        let record = |build: &str, contig: &str, protein: &str| {
+            serde_json::json!({
+                "start_codon": 0, "stop_codon": 9, "protein": protein,
+                "genome_builds": {(build): {"contig": contig, "strand": "+",
+                    "exons": [[999, 1014, 1, 1, 15, "M15"]]}}
+            })
+        };
+        let mut transcripts = serde_json::json!({
+            (requested): record("GRCh37", "NC_000024.9", protein),
+        });
+        let primary = if primary_has_another_version {
+            another
+        } else {
+            "NM_PRIMARY.1"
+        };
+        transcripts[primary] = record("GRCh38", "NC_000024.10", "NP_PRIMARY.1");
+        let json = serde_json::json!({ "transcripts": transcripts }).to_string();
+        let cdot = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap();
+        let cdot_path = dir.path().join("provider.bin");
+        cdot.to_bincode_file(&cdot_path).unwrap();
+        let provider = MultiFastaProvider::with_cdot(fasta, cdot_path).unwrap();
+        assert!(!provider.has_transcript_version_exact(requested));
+        let projector = VariantProjector::new(
+            crate::data::projection::Projector::new(cdot),
+            Arc::new(provider),
+        );
+        let project = |id: &str| {
+            let variant = crate::parse_hgvs(&format!("NC_000024.9({id}):c.4A>G")).unwrap();
+            if normalize_first {
+                projector.project_variant(&variant, id)
+            } else {
+                projector.project_normalized(&variant, id)
+            }
+        };
+        let projection = project(requested).unwrap();
+        assert_eq!(
+            projection.genomic.as_ref().map(ToString::to_string),
+            Some("NC_000024.9:g.1003A>G".to_string()),
+            "{projection:?}"
+        );
+        assert_eq!(
+            projection.protein.as_ref().map(ToString::to_string),
+            Some(format!("{protein}:p.(Lys2Glu)")),
+            "{projection:?}"
+        );
+        // `.1` is aligned nowhere: GRCh37's `.2` must not stand in for it.
+        let absent = requested.replacen(".2", ".1", 1);
+        let result = project(&absent);
+        assert!(
+            matches!(&result, Err(FerroError::TranscriptVersionNotExact { requested })
+                if *requested == absent),
+            "{result:?}"
+        );
+    }
+
+    /// The version named by the projector's own cdot is no evidence for bases the
+    /// provider reads through another cdot: a projector that aligns the requested
+    /// version on GRCh37 is refused when the provider aligns only a sibling there,
+    /// whether or not the provider's primary build has the requested version.
+    #[rstest::rstest]
+    fn a_projector_cdot_does_not_vouch_for_the_providers_sibling_alignment(
+        #[values("ENST00000000001.2_PAR_Y", "NM_CONTROL.2")] requested: &str,
+        #[values(false, true)] primary_has_requested: bool,
+        #[values(false, true)] normalize_first: bool,
+        #[values(false, true)] matching: bool,
+    ) {
+        use crate::project::VariantProjector;
+        let sibling = requested.replacen(".2", ".3", 1);
+        let dir = tempdir().unwrap();
+        let genome = format!("C{}ATGAAATAAACGACT", "N".repeat(998));
+        let (mut fasta_text, mut fai) = (String::new(), String::new());
+        for contig in ["NC_000024.9", "NC_000024.10"] {
+            let offset = fasta_text.len() + contig.len() + 2;
+            fasta_text.push_str(&format!(">{contig}\n{genome}\n"));
+            fai.push_str(&format!(
+                "{contig}\t{}\t{offset}\t{}\t{}\n",
+                genome.len(),
+                genome.len(),
+                genome.len() + 1
+            ));
+        }
+        let fasta = dir.path().join("genome.fna");
+        std::fs::write(&fasta, fasta_text).unwrap();
+        std::fs::write(dir.path().join("genome.fna.fai"), fai).unwrap();
+        let cdot_with = |grch37_id: &str| {
+            let mut transcripts = serde_json::Map::new();
+            let mut place = |id: &str, build: &str, contig: &str| {
+                let record = transcripts.entry(id).or_insert_with(|| {
+                    serde_json::json!({
+                        "start_codon": 0, "stop_codon": 9, "protein": "NP_CONTROL.2",
+                        "genome_builds": {}
+                    })
+                });
+                record["genome_builds"][build] = serde_json::json!({
+                    "contig": contig, "strand": "+", "exons": [[999, 1014, 1, 1, 15, "M15"]]
+                });
+            };
+            place(grch37_id, "GRCh37", "NC_000024.9");
+            let primary = if primary_has_requested {
+                requested
+            } else {
+                "NM_PRIMARY.1"
+            };
+            place(primary, "GRCh38", "NC_000024.10");
+            let json = serde_json::json!({ "transcripts": transcripts }).to_string();
+            CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh38").unwrap()
+        };
+        let cdot_path = dir.path().join("provider.bin");
+        cdot_with(if matching { requested } else { &sibling })
+            .to_bincode_file(&cdot_path)
+            .unwrap();
+        let provider = MultiFastaProvider::with_cdot(fasta, cdot_path).unwrap();
+        assert_eq!(
+            provider.has_transcript_version_exact(requested),
+            primary_has_requested
+        );
+        let projector = VariantProjector::new(
+            crate::data::projection::Projector::new(cdot_with(requested)),
+            Arc::new(provider),
+        );
+        let variant = crate::parse_hgvs(&format!("NC_000024.9({requested}):c.4A>G")).unwrap();
+        let result = if normalize_first {
+            projector.project_variant(&variant, requested)
+        } else {
+            projector.project_normalized(&variant, requested)
+        };
+        if matching {
+            let projection = result.unwrap();
+            assert_eq!(
+                projection.genomic.as_ref().map(ToString::to_string),
+                Some("NC_000024.9:g.1003A>G".to_string())
+            );
+            assert_eq!(
+                projection.protein.as_ref().map(ToString::to_string),
+                Some("NP_CONTROL.2:p.(Lys2Glu)".to_string())
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(FerroError::TranscriptVersionNotExact { requested: id })
+                    if id == requested),
+                "{result:?}"
+            );
+        }
+    }
 
     /// The bundled hardcoded build inferer, matching what the placement parsers
     /// used before the layered assembly-report table was threaded through (#716).

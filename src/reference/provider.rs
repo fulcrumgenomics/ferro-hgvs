@@ -689,6 +689,17 @@ pub trait ReferenceProvider {
         true
     }
 
+    /// The stored identifier of the alignment this provider reads `id` through
+    /// on `build`, which can be a sibling version's. `None` when it has no
+    /// alignment there, or does not track alignments (the default).
+    ///
+    /// A caller that holds an alignment table of its own must ask this, not that
+    /// table, which version the provider's bases come from. Wrappers must
+    /// forward it.
+    fn transcript_alignment_key_on_build(&self, _id: &str, _build: &str) -> Option<String> {
+        None
+    }
+
     /// Whether `id`'s bases are a deposited sequence for that exact versioned
     /// accession (a transcript FASTA record), not bases rebuilt from the genome
     /// through an alignment or borrowed from another version.
@@ -885,6 +896,10 @@ impl<T: ReferenceProvider + ?Sized> ReferenceProvider for std::sync::Arc<T> {
         (**self).has_transcript_version_exact(id)
     }
 
+    fn transcript_alignment_key_on_build(&self, id: &str, build: &str) -> Option<String> {
+        (**self).transcript_alignment_key_on_build(id, build)
+    }
+
     fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
         (**self).has_deposited_transcript_sequence(id)
     }
@@ -996,6 +1011,10 @@ impl<T: ReferenceProvider + ?Sized> ReferenceProvider for Box<T> {
 
     fn has_transcript_version_exact(&self, id: &str) -> bool {
         (**self).has_transcript_version_exact(id)
+    }
+
+    fn transcript_alignment_key_on_build(&self, id: &str, build: &str) -> Option<String> {
+        (**self).transcript_alignment_key_on_build(id, build)
     }
 
     fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
