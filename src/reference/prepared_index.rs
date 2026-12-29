@@ -347,9 +347,17 @@ pub(super) fn load_fai_index(
             msg: format!("Failed to read FAI line: {}", e),
         })?;
 
+        if line.trim().is_empty() {
+            continue;
+        }
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 5 {
-            continue;
+            return Err(FerroError::Io {
+                msg: format!(
+                    "Invalid FAI row for sequence '{}' in {}: expected at least 5 tab-separated fields, found {}",
+                    fields[0], fai_path.display(), fields.len()
+                ),
+            });
         }
 
         // Parse index values with proper error handling instead of silent defaults
@@ -379,8 +387,8 @@ pub(super) fn load_fai_index(
             ),
         })?;
 
-        // Validate that critical fields are non-zero to prevent divide-by-zero
-        if line_bases == 0 || line_bytes == 0 {
+        // Empty records have no sequence lines and need no nonzero line width.
+        if length > 0 && (line_bases == 0 || line_bytes == 0) {
             return Err(FerroError::Io {
                 msg: format!(
                     "Invalid FAI entry for '{}': line_bases={}, line_bytes={} (must be > 0)",

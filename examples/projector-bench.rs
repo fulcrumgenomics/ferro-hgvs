@@ -84,6 +84,14 @@ impl ReferenceProvider for ArcProvider {
     ) -> Result<String, FerroError> {
         self.0.get_genomic_sequence(contig, start, end)
     }
+    fn get_genomic_sequence_exact(
+        &self,
+        contig: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        self.0.get_genomic_sequence_exact(contig, start, end)
+    }
     fn has_genomic_data(&self) -> bool {
         self.0.has_genomic_data()
     }

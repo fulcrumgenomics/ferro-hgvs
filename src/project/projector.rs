@@ -425,6 +425,15 @@ impl<P: ReferenceProvider> ReferenceProvider for SharedTranscriptCacheProvider<P
         self.inner.get_genomic_sequence(contig, start, end)
     }
 
+    fn get_genomic_sequence_exact(
+        &self,
+        accession: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<String, FerroError> {
+        self.inner.get_genomic_sequence_exact(accession, start, end)
+    }
+
     fn has_genomic_data(&self) -> bool {
         self.inner.has_genomic_data()
     }
@@ -1310,6 +1319,8 @@ pub struct VariantProjector<P: ReferenceProvider + Clone> {
     /// (`NC_*.10`/`.11`, `GRCh37(...)`); the accession's build stays
     /// authoritative (see [`Self::build_hint_for_variant`]).
     assembly_override: Option<&'static str>,
+    /// Length-dependent fallbacks require identity-safe lengths at exact-reference seams.
+    allow_length_dependent_projection: bool,
 }
 
 impl<P: ReferenceProvider + Clone> VariantProjector<P> {
@@ -1334,7 +1345,17 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
             transcript_cache,
             ref_protein_cache: RwLock::new(HashMap::new()),
             assembly_override: None,
+            allow_length_dependent_projection: true,
         }
+    }
+
+    /// Keep the VCF seam to mapped transcript coordinates. Genomic landmarks and
+    /// poly-A extension use permissive lengths, not exact genomic record lengths.
+    /// Decline those fallbacks rather than let another assembly determine POS.
+    #[cfg(feature = "web-service")]
+    pub(crate) fn without_length_dependent_projection(mut self) -> Self {
+        self.allow_length_dependent_projection = false;
+        self
     }
 
     /// Non-variant-aware transcript fetch with caching. Used by inline tests
@@ -3077,6 +3098,9 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         use crate::hgvs::location::GenomePos;
         use crate::hgvs::variant::{GenomeVariant, LocEdit};
 
+        if !self.allow_length_dependent_projection {
+            return None;
+        }
         let HgvsVariant::Cds(v) = variant else {
             return None;
         };
@@ -3315,7 +3339,7 @@ impl<P: ReferenceProvider + Clone> VariantProjector<P> {
         transcript_id: &str,
         p: &crate::hgvs::location::CdsPos,
     ) -> Option<u64> {
-        if !p.utr3 || p.special.is_some() || p.base < 1 {
+        if !self.allow_length_dependent_projection || !p.utr3 || p.special.is_some() || p.base < 1 {
             return None;
         }
         // Only a non-negative downstream offset is meaningful in the poly-A
@@ -9660,6 +9684,23 @@ mod tests {
                 other => panic!("expected returned-record identity refusal, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn transcript_cache_forwards_exact_genomic_reads() {
+        let mut inner = MockProvider::new();
+        inner.add_genomic_sequence("NC_000001.10", "CCGA");
+        let provider = SharedTranscriptCacheProvider::new(inner, Default::default());
+        assert_eq!(
+            provider
+                .get_genomic_sequence_exact("NC_000001.10", 1, 3)
+                .unwrap(),
+            "CG"
+        );
+        assert!(matches!(
+            provider.get_genomic_sequence_exact("NC_000001.11", 0, 1),
+            Err(FerroError::GenomicReferenceNotAvailable { .. })
+        ));
     }
 
     #[test]
@@ -16434,6 +16475,13 @@ mod tests {
                 .project_to_genomic(&input)
                 .expect("pter must project to the parent's 5' terminus");
             assert_eq!(g.to_string(), "NG_TEST.1:g.1del");
+            #[cfg(feature = "web-service")]
+            assert!(
+                vp.without_length_dependent_projection()
+                    .project_to_genomic(&input)
+                    .is_err(),
+                "opting out must refuse even when the provider has a usable length"
+            );
         }
 
         /// A *mixed* numeric/`qter` range (`c.1_qter`) is out of #537 scope —

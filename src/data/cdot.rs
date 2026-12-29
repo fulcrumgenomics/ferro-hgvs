@@ -3782,7 +3782,7 @@ impl CdotMapper {
 
     /// [`get_transcript_on_build_with_provenance`](Self::get_transcript_on_build_with_provenance)
     /// with the record's raw loaded key.
-    fn get_transcript_on_build_with_provenance_key(
+    pub(crate) fn get_transcript_on_build_with_provenance_key(
         &self,
         accession: &str,
         build: &str,
@@ -3797,10 +3797,7 @@ impl CdotMapper {
         } else {
             self.get_transcript_on_build_with_key(accession, build)
         };
-        match hit {
-            Some((key, tx)) => Some((key, tx, true)),
-            None => self.ensembl_on_build_with_provenance(accession, Some(build), exact),
-        }
+        hit.map(|(key, tx)| (key, tx, true))
     }
 
     /// [`get_transcript_exact`](Self::get_transcript_exact) (`exact == true`)
@@ -3965,9 +3962,9 @@ impl CdotMapper {
     /// Build-aware version-**exact** lookup: the
     /// [`get_transcript_on_build`](Self::get_transcript_on_build) analogue of
     /// [`get_transcript_exact`](Self::get_transcript_exact). Consults the
-    /// primary build, eagerly-captured alt views, and any deferred secondary
-    /// build, but **never** falls back to a different version of the same base
-    /// accession (#714).
+    /// primary build, eagerly-captured alt views, any deferred secondary build,
+    /// and a deferred Ensembl row naming `build`, but **never** falls back to a
+    /// different version of the same base accession (#714).
     pub fn get_transcript_on_build_exact(
         &self,
         accession: &str,
@@ -3979,7 +3976,7 @@ impl CdotMapper {
 
     /// [`get_transcript_on_build_exact`](Self::get_transcript_on_build_exact)
     /// with the record's raw loaded key.
-    fn get_transcript_on_build_exact_with_key(
+    pub(crate) fn get_transcript_on_build_exact_with_key(
         &self,
         accession: &str,
         build: &str,
@@ -4006,8 +4003,12 @@ impl CdotMapper {
             // NO version fallback here (exact only) — unlike
             // `get_transcript_on_build`.
         }
-        self.deferred_alt_mapper(build)?
-            .get_transcript_on_build_exact_with_key(accession, build)
+        self.deferred_alt_mapper(build)
+            .and_then(|m| m.get_transcript_on_build_exact_with_key(accession, build))
+            .or_else(|| {
+                self.ensembl_on_build_with_provenance(accession, Some(build), true)
+                    .map(|(key, tx, _)| (key, tx))
+            })
     }
 
     /// Version-**exact** lookup across **all** loaded builds: the primary build,
@@ -4064,9 +4065,10 @@ impl CdotMapper {
     /// alt-build cache (populated from the source cdot JSON's `genome_builds`
     /// section). If the transcript is not found in the eagerly-captured alt
     /// views, falls back to a lazily-loaded deferred secondary build registered
-    /// via [`defer_secondary_build`](Self::defer_secondary_build), if any.
+    /// via [`defer_secondary_build`](Self::defer_secondary_build), if any, then
+    /// to a deferred Ensembl row that names `build`.
     /// Returns `None` if the transcript is absent from the requested build (or
-    /// if neither the alt-build cache nor any deferred secondary covers it,
+    /// if neither the alt-build cache nor any deferred source covers it,
     /// e.g. for bincode-loaded mappers or `from_transcripts`-built mappers).
     ///
     /// This is the lookup used by NG/NC-parent-aware transcript resolution
@@ -4142,9 +4144,14 @@ impl CdotMapper {
             }
         }
         // Not in the eagerly-captured alt views — consult a deferred secondary
-        // build (e.g. a manifest's GRCh37 cdot) loaded lazily on first use.
-        self.deferred_alt_mapper(build)?
-            .get_transcript_on_build_with_key(accession, build)
+        // build (e.g. a manifest's GRCh37 cdot) loaded lazily on first use, then
+        // a deferred Ensembl row that names this build.
+        self.deferred_alt_mapper(build)
+            .and_then(|m| m.get_transcript_on_build_with_key(accession, build))
+            .or_else(|| {
+                self.ensembl_on_build_with_provenance(accession, Some(build), false)
+                    .map(|(key, tx, _)| (key, tx))
+            })
     }
 
     /// Record a secondary build to load lazily on first use, instead of folding
@@ -8425,6 +8432,25 @@ mod tests {
             assert_eq!(lookup("ENST00000000002.1", "GRCh37"), Some(true), "{build}");
             assert_eq!(lookup("ENST00000000002.1", "GRCh38"), None, "{build}");
             assert_ne!(lookup("ENST00000000003.1", build), Some(true), "{build}");
+            // The lookups without provenance find the same record.
+            for (accession, on, exact, sibling) in [
+                ("ENST00000000002.1", "GRCh37", true, true),
+                ("ENST00000000002.9", "GRCh37", false, true),
+                ("ENST00000000002.1", "GRCh38", false, false),
+            ] {
+                assert_eq!(
+                    mapper
+                        .get_transcript_on_build_exact(accession, on)
+                        .is_some(),
+                    exact,
+                    "{build} mapper, exact {accession} on {on}"
+                );
+                assert_eq!(
+                    mapper.get_transcript_on_build(accession, on).is_some(),
+                    sibling,
+                    "{build} mapper, {accession} on {on}"
+                );
+            }
         }
     }
 
