@@ -6964,6 +6964,10 @@ fn shuffle_settle_margin(edit: &NaEdit) -> u64 {
 /// re-phase the unit onto a tract that starts up to one unit 5' of the anchor,
 /// so every rotation of the unit in that range is followed and the widest span
 /// is returned; at worst that costs an extra fetch.
+///
+/// When `ref_seq` is too short to hold a whole copy on one side of the anchor,
+/// a tract there cannot be ruled out, so the span is taken to reach that edge
+/// (#2360). That happens when the unit is as long as the window.
 fn repeat_input_tract(ref_seq: &[u8], start: u64, edit: &NaEdit) -> Option<(u64, u64)> {
     let NaEdit::Repeat {
         sequence: Some(sequence),
@@ -6982,7 +6986,12 @@ fn repeat_input_tract(ref_seq: &[u8], start: u64, edit: &NaEdit) -> Option<(u64,
     let period = unit.len();
     let rotations = [unit, unit].concat();
     let anchor = hgvs_pos_to_index(start);
-    let mut tract: Option<(usize, usize)> = None;
+    let cut_at_start = anchor < period;
+    let cut_at_end = anchor + period > ref_seq.len();
+    let mut tract = (cut_at_start || cut_at_end).then_some((
+        if cut_at_start { 0 } else { anchor },
+        if cut_at_end { ref_seq.len() } else { anchor },
+    ));
     for seed in anchor.saturating_sub(period)..=anchor {
         let Some(copy) = ref_seq.get(seed..seed + period) else {
             continue;
@@ -7003,6 +7012,14 @@ fn repeat_input_tract(ref_seq: &[u8], start: u64, edit: &NaEdit) -> Option<(u64,
         tract = Some(tract.map_or((first, end), |(f, e)| (f.min(first), e.max(end))));
     }
     tract.map(|(first, end)| (index_to_hgvs_pos(first), end as u64))
+}
+
+/// Whether a [`repeat_input_tract`] span reaches the start and the end of the
+/// `seq_len` bases it was measured on. Shared by both growth loops.
+fn tract_meets_edges(tract: Option<(u64, u64)>, seq_len: u64) -> (bool, bool) {
+    tract.map_or((false, false), |(first, last)| {
+        (first <= 1, last >= seq_len)
+    })
 }
 
 /// Where the 1-based span [`Normalizer::normalize_na_edit`] is handed sits,
@@ -7138,7 +7155,9 @@ impl<P: ReferenceProvider> Normalizer<P> {
     /// `FERRO_ASSERT_IDEMPOTENT`.
     ///
     /// So the window is grown geometrically until the result rests strictly
-    /// inside it, and the caller gets whichever attempt settled. Growth is only
+    /// inside it, and the caller gets whichever attempt settled. For a counted
+    /// repeat input, the tract around its anchor ([`repeat_input_tract`]) must
+    /// also end inside every artificial edge (#2360). Growth is only
     /// attempted when the edge is *provably* artificial — the contig is known to
     /// continue past the window's 3' end, or the window's 5' end is not the
     /// contig's first base. Where flushness cannot be established (no length
@@ -7278,21 +7297,31 @@ impl<P: ReferenceProvider> Normalizer<P> {
             // With the plain `<= 1` / `>= seq_len` edge tests such a repeat looks
             // window-interior even though its true tract runs past the edge, so
             // the loop returns a repeat whose 5' start is short by a copy. That
-            // output is not a fixed point: re-normalizing it (a repeat input,
-            // handled without this window truncation) walks the full tract and
-            // reports the longer extent. Widen the edge margin to one unit for a
+            // output is not a fixed point: re-normalizing it as a repeat input,
+            // whose window grows to hold its tract (below), reports the longer
+            // extent. Widen the edge margin to one unit for a
             // minted repeat so the loop grows the window until the tract's true
             // boundary is inside it.
             //
-            // Only `NaEdit::Repeat` is affected; every other edit keeps the
-            // exact `<= 1` / `>= seq_len` test (`margin == 1`).
+            // Only a result typed `NaEdit::Repeat` gets the wider margin; every
+            // other keeps the exact `<= 1` / `>= seq_len` test (`margin == 1`).
             let repeat_unit_len = minted_repeat_edge_margin(&new_edit);
             // The 3' edge is artificial only where the contig is known to
             // continue past it; the 5' edge only where the window did not start
             // at the contig's first base.
-            let ran_to_three_prime_edge = new_rel_end + repeat_unit_len > seq_len
+            //
+            // A repeat input also needs its own tract to end inside the window,
+            // whatever it became (#2360). A count equal to the copies fetched
+            // is returned unchanged at the input's anchor, and a count one off
+            // it as a one-unit `del` or `dup` at the tract's 3' end. Both can
+            // rest far from either edge though the tract runs past the window.
+            let input_tract = repeat_input_tract(ref_seq.as_bytes(), start - window_start, edit);
+            let (tract_meets_start, tract_meets_end) = tract_meets_edges(input_tract, seq_len);
+            let ran_to_three_prime_edge = (new_rel_end + repeat_unit_len > seq_len
+                || tract_meets_end)
                 && contig_len.is_some_and(|len| window_start.saturating_add(seq_len) < len);
-            let ran_to_five_prime_edge = new_rel_start <= repeat_unit_len && window_start > 0;
+            let ran_to_five_prime_edge =
+                (new_rel_start <= repeat_unit_len || tract_meets_start) && window_start > 0;
 
             if !ran_to_three_prime_edge && !ran_to_five_prime_edge {
                 return Ok(Some(WindowedNormalization {
@@ -12562,8 +12591,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
             let end_is_artificial = !at_contig_end && (!end_is_real || walks_past_bound);
 
             let margin = shuffle_settle_margin(&new_edit);
-            let tract_meets_start = input_tract.is_some_and(|(start, _)| start <= 1);
-            let tract_meets_end = input_tract.is_some_and(|(_, end)| end >= seq_len);
+            let (tract_meets_start, tract_meets_end) = tract_meets_edges(input_tract, seq_len);
             let near_artificial_start =
                 start_is_artificial && (new_rel_start <= margin || tract_meets_start);
             let near_artificial_end =
