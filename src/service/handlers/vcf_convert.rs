@@ -1146,6 +1146,8 @@ struct ExactProjectionReference {
     inner: Arc<dyn crate::reference::ReferenceProvider + Send + Sync>,
     contig: String,
     accession: String,
+    /// The build the placement was selected on.
+    build: &'static str,
     transcript: String,
     transcript_source: Option<Arc<crate::reference::Transcript>>,
     read_failure: Arc<std::sync::Mutex<Option<crate::FerroError>>>,
@@ -1300,6 +1302,10 @@ impl crate::reference::ReferenceProvider for ExactProjectionReference {
         self.inner.transcript_alignment_key_on_build(id, build)
     }
 
+    fn transcript_build_is_established(&self, id: &str, build: &str) -> bool {
+        self.inner.transcript_build_is_established(id, build)
+    }
+
     fn genomic_placement(
         &self,
         parent: &crate::hgvs::variant::Accession,
@@ -1319,6 +1325,12 @@ impl crate::reference::ReferenceProvider for ExactProjectionReference {
         &self,
         accession: &crate::hgvs::variant::Accession,
     ) -> Option<&'static str> {
+        // An accession can belong to both builds (`NC_012920.1`), and inference
+        // then picks GRCh38. The selected placement already says which build
+        // its contig is on.
+        if accession.full() == self.accession {
+            return Some(self.build);
+        }
         self.inner.infer_genome_build(accession)
     }
 }
@@ -1926,6 +1938,7 @@ fn reference_backed_vcf(
             // Preserve the mapper's build/version/alias metadata. Re-keying a
             // selected record in a fresh mapper would lose those policies.
             let mut provider_selection = None;
+            let mut provider_established = true;
             let mapper = if let Some(mapper) = cdot.filter(|mapper| {
                 service_transcript_on_build(mapper, &transcript_id, build).is_some()
             }) {
@@ -1940,6 +1953,10 @@ fn reference_backed_vcf(
                             .to_string(),
                     );
                 }
+                // The mapper built below is labelled with the requested build,
+                // so ask the record and its provider whether that is known.
+                provider_established = tx.genome_build == reference_build
+                    && provider.transcript_build_is_established(&tx.id, build.as_str());
                 provider_selection = Some(tx.clone());
                 Arc::new(CdotMapper::from_transcripts_with_build(
                     [tx.as_ref()],
@@ -1951,11 +1968,11 @@ fn reference_backed_vcf(
                     "Transcript mapping unavailable for HGVS to VCF conversion".to_string()
                 })?;
             // As in the VCF-to-HGVS direction: an exact NC accession places a
-            // flat row that did not name its build, but a chromosome name would
-            // be read on the requested build without evidence the row is on it.
-            if !established && !tx.contig.starts_with("NC_") {
+            // record that did not name its build, but a chromosome name would be
+            // read on the requested build without evidence the record is on it.
+            if !(established && provider_established) && !tx.contig.starts_with("NC_") {
                 return Err(format!(
-                    "Transcript {selected_key} alignment build is not established in cdot data; \
+                    "Transcript {selected_key} alignment build is not established; \
                      cannot resolve chromosome alias {} on {}",
                     tx.contig,
                     build.as_str()
@@ -2052,6 +2069,7 @@ fn reference_backed_vcf(
                 inner: provider.clone(),
                 contig: tx.contig.clone(),
                 accession: parent,
+                build: build.as_str(),
                 transcript: transcript_id,
                 transcript_source,
                 read_failure: Arc::new(std::sync::Mutex::new(None)),
@@ -2319,6 +2337,7 @@ mod tests {
             inner: Arc::new(NoReads),
             contig: "chr1".into(),
             accession: "NC_000001.11".into(),
+            build: "GRCh38",
             transcript: "NM_LARGE.1".into(),
             transcript_source: None,
             read_failure: Arc::new(std::sync::Mutex::new(None)),
@@ -2337,6 +2356,76 @@ mod tests {
             provider.check_projection_reads(true),
             Err(crate::FerroError::ConversionError { .. })
         ));
+    }
+
+    /// A cdot snapshot written before the primary build was stored names no
+    /// build, and a lookup matches its rows for any requested one. A `chr1` row
+    /// is refused, whether the mapper or the FASTA provider serves it; a row on
+    /// an exact accession of the requested build is still placed.
+    #[tokio::test]
+    async fn a_snapshot_without_a_primary_build_does_not_place_a_chromosome_name() {
+        use crate::data::cdot::CdotMapper;
+        use crate::reference::multi_fasta::MultiFastaProvider;
+
+        let genome = "ACGTTGCACTGATCGAACGTACGA";
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("genome.fna");
+        let (mut records, mut index) = (String::new(), String::new());
+        for id in ["NC_000001.10", "NM_FLAT.1"] {
+            records.push_str(&format!(">{id}\n"));
+            let (length, offset) = (genome.len(), records.len());
+            index.push_str(&format!(
+                "{id}\t{length}\t{offset}\t{length}\t{}\n",
+                length + 1
+            ));
+            records.push_str(&format!("{genome}\n"));
+        }
+        std::fs::write(&fasta, records).unwrap();
+        std::fs::write(dir.path().join("genome.fna.fai"), index).unwrap();
+
+        for (contig, legacy, placed) in [
+            ("chr1", true, false),
+            ("chr1", false, true),
+            ("NC_000001.10", true, true),
+        ] {
+            let json = serde_json::json!({"transcripts": {"NM_FLAT.1": {
+                "contig": contig, "strand": "+", "exons": [[1, 25, 0, 24]],
+                "cds_start": 2, "cds_end": 23, "genome_build": "GRCh37",
+            }}})
+            .to_string();
+            let mut mapper = CdotMapper::from_reader_with_build(json.as_bytes(), "GRCh37").unwrap();
+            if legacy {
+                mapper.clear_primary_build();
+            }
+            let snapshot = dir.path().join(format!("{contig}.{legacy}.rkyv"));
+            mapper.to_rkyv_file(&snapshot).unwrap();
+            let loaded = CdotMapper::load(&snapshot).unwrap();
+            assert_eq!(loaded.primary_build().is_none(), legacy);
+            let provider = MultiFastaProvider::with_cdot(&fasta, &snapshot).unwrap();
+            let provider: Arc<dyn crate::reference::ReferenceProvider + Send + Sync> =
+                Arc::new(provider);
+            for cdot in [None, Some(Arc::new(loaded))] {
+                let case = format!("{contig} legacy={legacy} mapper={}", cdot.is_some());
+                let state = AppState {
+                    tool_manager: Arc::new(crate::service::tools::ToolManager::empty()),
+                    config: Arc::new(crate::service::config::ServiceConfig::default()),
+                    health_cache: Default::default(),
+                    cdot,
+                    reference: Some(provider.clone()),
+                    liftover: None,
+                };
+                let request = HgvsToVcfRequest {
+                    hgvs: "NM_FLAT.1:c.6_7insAG".into(),
+                    build: GenomeBuild::GRCh37,
+                };
+                let response = hgvs_to_vcf(State(state), Json(request)).await.unwrap().0;
+                assert_eq!(response.vcf.is_some(), placed, "{case}: {response:?}");
+                if !placed {
+                    let error = response.error.as_deref().unwrap_or_default();
+                    assert!(error.contains("not established"), "{case}: {response:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2434,6 +2523,7 @@ mod tests {
             inner: Arc::new(SiblingAlignment),
             contig: "chr1".into(),
             accession: "NC_000001.10".into(),
+            build: "GRCh37",
             transcript: "NM_TEST.1".into(),
             transcript_source: None,
             read_failure: Arc::new(std::sync::Mutex::new(None)),
@@ -2457,6 +2547,7 @@ mod tests {
                     inner: Arc::new(crate::reference::mock::JsonProvider::new()),
                     contig: "chr1".into(),
                     accession: "NC_000001.11".into(),
+                    build: "GRCh38",
                     transcript: "NM_TEST.1".into(),
                     transcript_source: None,
                     read_failure: Arc::new(std::sync::Mutex::new(None)),

@@ -3711,6 +3711,12 @@ impl CdotMapper {
         self.primary_build.as_deref()
     }
 
+    /// Drop the primary build, as a snapshot written before it was stored has none.
+    #[cfg(all(test, feature = "web-service"))]
+    pub(crate) fn clear_primary_build(&mut self) {
+        self.primary_build = None;
+    }
+
     /// Primary-build lookup shared by [`get_transcript`](Self::get_transcript)
     /// (`exact == false`) and [`get_transcript_exact`](Self::get_transcript_exact)
     /// (`exact == true`), without the deferred Ensembl fallback. Also reports

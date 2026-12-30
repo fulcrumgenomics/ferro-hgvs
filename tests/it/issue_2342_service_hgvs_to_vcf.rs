@@ -4382,18 +4382,23 @@ async fn length_dependent_projection_does_not_use_permissive_genomic_lengths() {
         inner: state.reference.take().unwrap(),
         reads: reads.clone(),
     }));
-    let mut accepted = Vec::new();
-    for input in [
-        "NM_PLUS.1:c.qterA>G",
-        "NM_PLUS.1:c.pterA>G",
-        "NM_PLUS.1:c.*7A>G",
+    // The `del` inputs carry no authored base, so they reach the length policy.
+    // Without it they are refused later, with a different error.
+    const DECLINED: &str = "HGVS description cannot be converted to a single VCF record with the available reference data";
+    for (input, error) in [
+        ("NM_PLUS.1:c.qterA>G", DECLINED),
+        ("NM_PLUS.1:c.pterA>G", DECLINED),
+        ("NC_000001.11(NM_PLUS.1):c.qterdel", DECLINED),
+        ("NC_000001.11(NM_PLUS.1):c.pterdel", DECLINED),
+        (
+            "NM_PLUS.1:c.*7A>G",
+            "HGVS coordinates cannot be represented as a VCF record",
+        ),
     ] {
         let response = convert(&state, input).await;
-        if response.vcf.is_some() || response.error.is_none() {
-            accepted.push(input);
-        }
+        assert!(response.vcf.is_none(), "{response:?}");
+        assert_eq!(response.error.as_deref(), Some(error), "{input}");
     }
-    assert!(accepted.is_empty(), "length-derived records: {accepted:?}");
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_record(&state, "NM_PLUS.1:c.6A>G", (8, "A", "G")).await;
     assert_eq!(reads.load(Ordering::SeqCst), 0);
@@ -4654,7 +4659,13 @@ async fn service_bounds_allele_span_before_reference_reads() {
     }
 }
 
-async fn assert_inverse_roundtrip(state: &AppState, input: &str, build: GenomeBuild, nc: &str) {
+async fn assert_inverse_roundtrip(
+    state: &AppState,
+    input: &str,
+    build: GenomeBuild,
+    nc: &str,
+    emitted: &str,
+) {
     let outgoing = hgvs_to_vcf(
         State(state.clone()),
         Json(HgvsToVcfRequest {
@@ -4667,6 +4678,9 @@ async fn assert_inverse_roundtrip(state: &AppState, input: &str, build: GenomeBu
     .0;
     assert!(outgoing.error.is_none(), "{input}: {outgoing:?}");
     let record = outgoing.vcf.unwrap();
+    // The forward handler accepts several names for one contig, so the round
+    // trip alone does not show which one was emitted.
+    assert_eq!(record.chrom, emitted, "{input}");
     let incoming = vcf_to_hgvs(
         State(state.clone()),
         Json(VcfToHgvsRequest {
@@ -4723,13 +4737,15 @@ async fn emitted_nc_and_typed_labels_roundtrip_through_both_handlers() {
             [&tx],
             build.as_str(),
         )));
-        for input in [
-            "NM_PLUS.1:c.6_7insAG".to_string(),
-            "NM_PLUS.1:n.8_9insAG".to_string(),
-            format!("{assembly}(chr1):g.8_9insAG"),
-            format!("{alias}(1):g.8_9insAG"),
+        let typed = format!("{assembly}(chr1)");
+        let aliased = format!("{alias}(1)");
+        for (input, emitted) in [
+            ("NM_PLUS.1:c.6_7insAG".to_string(), nc),
+            ("NM_PLUS.1:n.8_9insAG".to_string(), nc),
+            (format!("{typed}:g.8_9insAG"), typed.as_str()),
+            (format!("{aliased}:g.8_9insAG"), aliased.as_str()),
         ] {
-            assert_inverse_roundtrip(&state, &input, build, nc).await;
+            assert_inverse_roundtrip(&state, &input, build, nc, emitted).await;
         }
     }
 }
@@ -4901,6 +4917,8 @@ async fn projection_read_limit_precedes_provider_allocations() {
 #[tokio::test]
 async fn provider_only_ng_lrg_lookup_uses_request_build_and_retains_parent_frame() {
     use ferro_hgvs::reference::GenomicPlacement;
+    /// After 10 `T`, one copy of `GENOME` and 6 more `T`.
+    const PARENT_START_38: u64 = 10 + GENOME.len() as u64 + 6 + 1;
     let mut failures = Vec::new();
     for default_build in [ReferenceBuild::GRCh37, ReferenceBuild::GRCh38] {
         for known_build in [true, false] {
@@ -4908,7 +4926,12 @@ async fn provider_only_ng_lrg_lookup_uses_request_build_and_retains_parent_frame
             provider.add_genomic_sequence("NC_000001.10", GENOME);
             provider.add_genomic_sequence("NC_000001.11", format!("{}{}", "T".repeat(20), GENOME));
             for parent in ["NG_900001.1", "LRG_9001"] {
-                provider.add_genomic_sequence(parent, format!("{}{}", "T".repeat(10), GENOME));
+                // The two builds place the parent at different offsets, so a
+                // record read from the other build's placement shows.
+                provider.add_genomic_sequence(
+                    parent,
+                    format!("{}{GENOME}{}{GENOME}", "T".repeat(10), "T".repeat(6)),
+                );
             }
             for (rb, build, nc, start) in [
                 (ReferenceBuild::GRCh37, "GRCh37", "NC_000001.10", 1),
@@ -4947,7 +4970,11 @@ async fn provider_only_ng_lrg_lookup_uses_request_build_and_retains_parent_frame
                                 .accession()
                                 .unwrap()
                                 .clone(),
-                            parent_start: 11,
+                            parent_start: if rb == ReferenceBuild::GRCh37 {
+                                11
+                            } else {
+                                PARENT_START_38
+                            },
                             nc_start: start,
                             nc_end: start + 23,
                             strand: Strand::Plus,
@@ -4973,7 +5000,10 @@ async fn provider_only_ng_lrg_lookup_uses_request_build_and_retains_parent_frame
             );
             let mut state = state(false, false);
             state.reference = Some(Arc::new(provider));
-            for build in [GenomeBuild::GRCh37, GenomeBuild::GRCh38] {
+            for (build, pos) in [
+                (GenomeBuild::GRCh37, 18),
+                (GenomeBuild::GRCh38, PARENT_START_38 + 7),
+            ] {
                 for parent in ["NG_900001.1", "LRG_9001"] {
                     for edit in ["c.8_9insAG", "n.8_9insAG"] {
                         let input = format!("{parent}(NM_PARENT.1):{edit}");
@@ -4987,16 +5017,26 @@ async fn provider_only_ng_lrg_lookup_uses_request_build_and_retains_parent_frame
                         .await
                         .unwrap()
                         .0;
-                        let good = response.error.is_none()
-                            && response.vcf.as_ref().is_some_and(|r| {
-                                (
-                                    r.chrom.as_str(),
-                                    r.build.as_str(),
-                                    r.pos,
-                                    r.ref_allele.as_str(),
-                                    r.alt.as_str(),
-                                ) == (parent, build.as_str(), 18, "A", "AAG")
-                            });
+                        // On a chromosome name, a record that names no build is
+                        // refused rather than read on the requested one.
+                        let good = if !known_build {
+                            response.vcf.is_none()
+                                && response
+                                    .error
+                                    .as_deref()
+                                    .is_some_and(|e| e.contains("not established"))
+                        } else {
+                            response.error.is_none()
+                                && response.vcf.as_ref().is_some_and(|r| {
+                                    (
+                                        r.chrom.as_str(),
+                                        r.build.as_str(),
+                                        r.pos,
+                                        r.ref_allele.as_str(),
+                                        r.alt.as_str(),
+                                    ) == (parent, build.as_str(), pos, "A", "AAG")
+                                })
+                        };
                         if !good {
                             failures.push(format!("default={default_build:?} known={known_build} {build:?} {input}: {response:?}"));
                         }
@@ -5283,5 +5323,216 @@ async fn transcript_substitution_alleles_follow_the_transcript_strand() {
         );
         // The emitted description converts back to the same record.
         assert_record(&state, expected, (8, "A", "G")).await;
+    }
+}
+
+/// `NC_012920.1` is the mitochondrial contig on both builds. A transcript found
+/// on the requested build is projected on that build, not on the one a shared
+/// accession is read as by default.
+#[tokio::test]
+async fn a_mitochondrial_transcript_is_projected_on_the_requested_build() {
+    for (reference_build, build) in [
+        (ReferenceBuild::GRCh37, GenomeBuild::GRCh37),
+        (ReferenceBuild::GRCh38, GenomeBuild::GRCh38),
+    ] {
+        for with_cdot in [true, false] {
+            for contig in ["chrM", "NC_012920.1"] {
+                let mut tx = (*state_on_build(true, true, reference_build)
+                    .reference
+                    .unwrap()
+                    .get_transcript("NM_PLUS.1")
+                    .unwrap())
+                .clone();
+                tx.chromosome = Some(contig.into());
+                let mut provider = JsonProvider::new();
+                provider.add_genomic_sequence("NC_012920.1", GENOME);
+                provider.add_transcript(tx.clone());
+                let mut state = state(false, false);
+                state.reference = Some(Arc::new(provider));
+                state.cdot = with_cdot.then(|| {
+                    Arc::new(CdotMapper::from_transcripts_with_build(
+                        [&tx],
+                        build.as_str(),
+                    ))
+                });
+                for input in ["NM_PLUS.1:c.6_7insAG", "NC_012920.1(NM_PLUS.1):c.6_7insAG"] {
+                    let response = hgvs_to_vcf(
+                        State(state.clone()),
+                        Json(HgvsToVcfRequest {
+                            hgvs: input.into(),
+                            build,
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    .0;
+                    let record = response
+                        .vcf
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{build:?} {contig} {input}: {response:?}"));
+                    assert_eq!(
+                        (
+                            record.chrom.as_str(),
+                            record.build.as_str(),
+                            record.pos,
+                            record.ref_allele.as_str(),
+                            record.alt.as_str(),
+                        ),
+                        (contig, build.as_str(), 8, "A", "AAG"),
+                        "{build:?} {contig} {input}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A provider record that names no build is placed by an exact accession of the
+/// requested build, but not by a chromosome name. The same `chr1` record was
+/// placed at the same position on both builds.
+#[tokio::test]
+async fn a_provider_record_of_unknown_build_is_not_placed_by_a_chromosome_name() {
+    for (contig, record_build, build, expected) in [
+        (
+            "chr1",
+            ReferenceBuild::Unknown,
+            GenomeBuild::GRCh37,
+            Err("not established"),
+        ),
+        (
+            "chr1",
+            ReferenceBuild::Unknown,
+            GenomeBuild::GRCh38,
+            Err("not established"),
+        ),
+        ("chr1", ReferenceBuild::GRCh37, GenomeBuild::GRCh37, Ok(())),
+        ("chr1", ReferenceBuild::GRCh38, GenomeBuild::GRCh38, Ok(())),
+        (
+            "NC_000001.10",
+            ReferenceBuild::Unknown,
+            GenomeBuild::GRCh37,
+            Ok(()),
+        ),
+        (
+            "NC_000001.11",
+            ReferenceBuild::Unknown,
+            GenomeBuild::GRCh38,
+            Ok(()),
+        ),
+        (
+            "NC_000001.11",
+            ReferenceBuild::Unknown,
+            GenomeBuild::GRCh37,
+            Err("genome build"),
+        ),
+    ] {
+        let case = format!("{contig} {record_build:?} on {build:?}");
+        let mut tx = (*state_on_build(true, true, ReferenceBuild::GRCh38)
+            .reference
+            .unwrap()
+            .get_transcript("NM_PLUS.1")
+            .unwrap())
+        .clone();
+        tx.chromosome = Some(contig.into());
+        tx.genome_build = record_build;
+        let mut provider = JsonProvider::new();
+        provider.add_genomic_sequence("NC_000001.10", GENOME);
+        provider.add_genomic_sequence("NC_000001.11", GENOME);
+        provider.add_transcript(tx);
+        let mut state = state(false, false);
+        state.reference = Some(Arc::new(provider));
+        let response = hgvs_to_vcf(
+            State(state),
+            Json(HgvsToVcfRequest {
+                hgvs: "NM_PLUS.1:c.6_7insAG".into(),
+                build,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        match expected {
+            Ok(()) => {
+                let record = response
+                    .vcf
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{case}: {response:?}"));
+                assert_eq!(
+                    (record.chrom.as_str(), record.build.as_str(), record.pos),
+                    (contig, build.as_str(), 8),
+                    "{case}"
+                );
+            }
+            Err(message) => {
+                assert!(response.vcf.is_none(), "{case}: {response:?}");
+                assert!(
+                    response
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains(message)),
+                    "{case}: {response:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The same rule for a FASTA provider, which labels a transcript with the build
+/// it was asked for whether or not the cdot row named one.
+#[tokio::test]
+async fn a_fasta_provider_does_not_vouch_for_a_build_its_cdot_row_did_not_name() {
+    use ferro_hgvs::reference::multi_fasta::MultiFastaProvider;
+    let genome = GENOME.replace('N', "A");
+    for (contig, named, placed) in [
+        ("chr1", false, false),
+        ("chr1", true, true),
+        ("NC_000001.11", false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("genome.fna");
+        let (mut records, mut index) = (String::new(), String::new());
+        for id in ["NC_000001.11", "NM_FLAT.1"] {
+            records.push_str(&format!(">{id}\n"));
+            let (length, offset) = (genome.len(), records.len());
+            index.push_str(&format!(
+                "{id}\t{length}\t{offset}\t{length}\t{}\n",
+                length + 1
+            ));
+            records.push_str(&format!("{genome}\n"));
+        }
+        std::fs::write(&fasta, records).unwrap();
+        std::fs::write(dir.path().join("genome.fna.fai"), index).unwrap();
+        let mut row = serde_json::json!({
+            "contig": contig, "strand": "+", "exons": [[1, 25, 0, 24]],
+            "cds_start": 2, "cds_end": 23,
+        });
+        if named {
+            row["genome_build"] = "GRCh38".into();
+        }
+        let cdot = dir.path().join("cdot.json");
+        std::fs::write(
+            &cdot,
+            serde_json::json!({"transcripts": {"NM_FLAT.1": row}}).to_string(),
+        )
+        .unwrap();
+        let mut state = state(false, false);
+        state.reference = Some(Arc::new(
+            MultiFastaProvider::with_cdot(&fasta, &cdot).unwrap(),
+        ));
+        let response = convert(&state, "NM_FLAT.1:c.6_7insAG").await;
+        assert_eq!(
+            response.vcf.is_some(),
+            placed,
+            "{contig} named={named}: {response:?}"
+        );
+        if !placed {
+            assert!(
+                response
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("not established")),
+                "{response:?}"
+            );
+        }
     }
 }

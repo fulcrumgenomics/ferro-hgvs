@@ -700,6 +700,19 @@ pub trait ReferenceProvider {
         None
     }
 
+    /// Whether the source of `id`'s alignment on `build` says it is on that
+    /// build. `false` when the provider only assumes so: a transcript returned
+    /// for a requested build is labelled with it even when the alignment's
+    /// source names none.
+    ///
+    /// A chromosome name (`chr1`) means a different sequence on each build, so
+    /// it places a transcript only when this is `true`. The default is `true`,
+    /// for providers whose records carry their own build. Wrappers must forward
+    /// it.
+    fn transcript_build_is_established(&self, _id: &str, _build: &str) -> bool {
+        true
+    }
+
     /// Whether `id`'s bases are a deposited sequence for that exact versioned
     /// accession (a transcript FASTA record), not bases rebuilt from the genome
     /// through an alignment or borrowed from another version.
@@ -1023,6 +1036,10 @@ impl<T: ReferenceProvider + ?Sized> ReferenceProvider for std::sync::Arc<T> {
         (**self).transcript_alignment_key_on_build(id, build)
     }
 
+    fn transcript_build_is_established(&self, id: &str, build: &str) -> bool {
+        (**self).transcript_build_is_established(id, build)
+    }
+
     fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
         (**self).has_deposited_transcript_sequence(id)
     }
@@ -1147,6 +1164,10 @@ impl<T: ReferenceProvider + ?Sized> ReferenceProvider for Box<T> {
 
     fn transcript_alignment_key_on_build(&self, id: &str, build: &str) -> Option<String> {
         (**self).transcript_alignment_key_on_build(id, build)
+    }
+
+    fn transcript_build_is_established(&self, id: &str, build: &str) -> bool {
+        (**self).transcript_build_is_established(id, build)
     }
 
     fn has_deposited_transcript_sequence(&self, id: &str) -> bool {
