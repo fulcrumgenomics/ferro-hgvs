@@ -1,7 +1,7 @@
 //! Regression for #1389, at the `Normalizer` level.
 //!
 //! `insertion_to_repeat` answered the #1210 codon gate about the tract
-//! `find_tandem_extent` *discovered*, but `normalize_repeat` then phase-aligns
+//! `in_phase_tract` *discovered*, but `normalize_repeat` then phase-aligns
 //! that tract before emitting, and the two windows can differ. A repeat whose
 //! **emitted** window is wholly CDS-resident could therefore be written with a
 //! non-codon-length unit, which `repeated.md`'s codon rule forbids.

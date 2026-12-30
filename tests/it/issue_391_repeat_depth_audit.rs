@@ -255,7 +255,7 @@ fn five_prime_tandem_repeat_shuffle_terminates_on_most_5prime_unit() {
 /// tract span (HGVS 260..263, 4 reference A's) with `total_count =
 /// ref_count + added_copies = 4 + 2 = 6`. A depth-by-1 bug in the
 /// count math would surface as `A[5]` (forgot one added copy) or
-/// `A[7]` (double-counted). A shift-by-one in `find_tandem_extent`'s
+/// `A[7]` (double-counted). A shift-by-one in `in_phase_tract`'s
 /// anchor selection would shift the position window by ±1.
 #[test]
 fn insertion_to_repeat_counts_added_copies_at_full_tract() {

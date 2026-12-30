@@ -607,6 +607,7 @@ mod issue_2340_lrg_transcript_introns;
 mod issue_2341_transcript_id_rendering;
 mod issue_2352_gencode_par_y;
 mod issue_2352_par_y_consumers;
+mod issue_2363_inserted_repeat_placement;
 mod report_failure_degrades;
 mod report_failure_provenance;
 mod reported_confluence_pairs;

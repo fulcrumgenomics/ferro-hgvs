@@ -539,13 +539,13 @@ pub fn find_homopolymer_at(ref_seq: &[u8], pos: usize) -> Option<RepeatAnalysis>
 /// `n.`, or any caller with no CDS context) to keep `is_coding` verbatim.
 ///
 /// This function owns only the insertion-specific work: rotation-aware
-/// discovery of the adjacent tandem tract (`find_tandem_extent`) and the #882
+/// discovery of the adjacent tandem tract (`in_phase_tract`) and the #882
 /// preservation gate. The canonicalization arithmetic — the 3'-phase
 /// (`three_prime_align_tract`), the copy count, and the c.-codon gate — is
 /// **delegated to [`normalize_repeat`]** (#866), making that function the single
 /// source of truth for ins→repeat canonicalization (the #852 non-idempotency
 /// lived in exactly this seam). The two keep separate tract-*finders*
-/// (`find_tandem_extent` here, [`count_tandem_repeats`] there) because their
+/// (`in_phase_tract` here, [`count_tandem_repeats`] there) because their
 /// anchoring contracts genuinely differ; the cross-check test
 /// `insertion_to_repeat_agrees_with_normalize_repeat_phase` pins their agreement.
 pub fn insertion_to_repeat(
@@ -570,7 +570,7 @@ pub fn insertion_to_repeat(
     // #1846: the same early exit `insertion_to_duplication` carries, for the
     // same reason. This loop rotates and rebuilds a `base_unit.len()`-byte `Vec`
     // once per base of the unit; when the unit outgrows `ref_seq` every
-    // rotation's `find_tandem_extent` returns `None`, so `best` is already
+    // rotation's `in_phase_tract` returns `None`, so `best` is already
     // `None` and the Θ(unit²) work is guaranteed futile. An aperiodic payload
     // returns above (`added_copies == 1` routes to the dup path), so this fires
     // only for a payload that really is 2+ copies of an oversized unit — e.g.
@@ -601,7 +601,9 @@ pub fn insertion_to_repeat(
         let mut rotated = Vec::with_capacity(u_len);
         rotated.extend_from_slice(&base_unit[r..]);
         rotated.extend_from_slice(&base_unit[..r]);
-        let Some((ref_start, ref_count)) = find_tandem_extent(ref_seq, pos as usize, &rotated)
+        // The run this rotation has in phase with the insertion. The longest run
+        // beside it can be out of phase and hide that one (#2363).
+        let Some((ref_start, ref_count)) = in_phase_tract(ref_seq, pos as usize, &rotated, r)
         else {
             continue;
         };
@@ -738,7 +740,7 @@ fn resolve_repeat_rotation(
     // of the winner's.
     //
     // #1389: the window to ask about is the one the repeat is **emitted** over,
-    // which is not the tract `find_tandem_extent` discovered. `normalize_repeat`
+    // which is not the tract `in_phase_tract` discovered. `normalize_repeat`
     // owns a direction-aware phase alignment and can return a shifted window, and
     // the two disagree exactly at a CDS boundary: for `CTGTGTT` with
     // `cds_span = (3, 6)`, the raw `TG` tract is 1-based `2..=5` and so reads as
@@ -795,7 +797,7 @@ fn resolve_repeat_rotation(
     // `normalize_repeat` (the single source of truth for ins→repeat
     // canonicalization). Re-express the discovered tract as the well-formed
     // explicit repeat range `unit[ref_count]` over `[ref_start, ref_end_excl)` and
-    // expand it by the inserted copies. Because `find_tandem_extent` and
+    // expand it by the inserted copies. Because `in_phase_tract` and
     // `count_tandem_repeats` walk the tract identically, `normalize_repeat`
     // re-discovers the same tract, absorbs no flanks, and applies the SAME
     // direction-aware phase alignment + codon gate — so the emitted
@@ -1220,6 +1222,29 @@ fn find_tandem_extent(ref_seq: &[u8], pos: usize, unit: &[u8]) -> Option<(usize,
     }
 
     best
+}
+
+/// The maximal run of `rotated` that touches the insertion after `pos` in phase
+/// with it, as `(ref_start_0based, count)`. `rotated` is the inserted unit, which
+/// must not itself repeat a shorter one, rotated left by `r`.
+///
+/// Copies added to a run give the inserted sequence only when the run's copies
+/// start `r` bases after the insertion point, give or take whole units. One such
+/// start lies in the unit before that point, and for `r == 0` the point itself is
+/// another, in the same run when both match. [`find_tandem_extent`] instead
+/// returns the longest run in any phase: in `CACCACACCAC` two `CAC[2]` runs meet
+/// at the middle `C`, and it can return the wrong one (#2363).
+fn in_phase_tract(ref_seq: &[u8], pos: usize, rotated: &[u8], r: usize) -> Option<(usize, u64)> {
+    let u = rotated.len();
+    let ins_point = pos + 1;
+    [
+        (ins_point + r).checked_sub(u),
+        (r == 0).then_some(ins_point),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|anchor| extend_tandem_tract(ref_seq, anchor..anchor + u, rotated))
+    .map(|tract| (tract.start, tract.ref_count))
 }
 
 /// Information about a maximal tandem repeat tract in a reference sequence.
@@ -2408,7 +2433,7 @@ fn rebase_count_onto_tract(
 /// [`insertion_to_repeat`]; kept in lockstep by the cross-check test
 /// `insertion_to_repeat_agrees_with_normalize_repeat_phase`. Uses
 /// [`count_tandem_repeats`] (+ an off-phase rotation/offset search) as its
-/// tract-finder rather than `find_tandem_extent` because it anchors at an
+/// tract-finder rather than `in_phase_tract` because it anchors at an
 /// existing position (possibly mid- or end-of-tract), not an insertion point —
 /// see #866 and the note on [`count_tandem_repeats`].
 pub fn normalize_repeat(
@@ -3864,7 +3889,7 @@ mod tests {
     }
 
     /// #1389: the codon gate must be answered about the window the repeat is
-    /// **emitted** over, not the raw tract `find_tandem_extent` discovered.
+    /// **emitted** over, not the raw tract `in_phase_tract` discovered.
     ///
     /// Same fixture as the test above, with the CDS pinned to exactly the emitted
     /// window. The raw `TG` tract is 1-based `2..=5`, which is not CDS-resident
@@ -3969,7 +3994,7 @@ mod tests {
     #[test]
     fn insertion_to_repeat_agrees_with_normalize_repeat_phase() {
         // #866 cross-check. The two ins→repeat entry points reach the canonical
-        // repeat window by DIFFERENT tract-finders (`find_tandem_extent` anchored
+        // repeat window by DIFFERENT tract-finders (`in_phase_tract` anchored
         // at an insertion point vs `count_tandem_repeats` + off-phase rotation
         // search anchored at an existing position) but MUST agree on the final
         // 3'-aligned window `(start, end, rotated_unit)` for the same reference
@@ -6527,8 +6552,8 @@ mod tests {
             tandem_edit_preserves_insertion(r, 7, b"TCCTCC", 5, 8, b"TCC", 3),
             "the discarded `TCC` candidate must pass the #882 gate"
         );
-        // Both directions must find it. `find_tandem_extent` scores the rotations
-        // identically either way, so the loser-takes-all bug was direction-blind.
+        // Both directions must find it. The rotations are scored identically
+        // either way, so the loser-takes-all bug was direction-blind.
         for direction in [ShuffleDirection::ThreePrime, ShuffleDirection::FivePrime] {
             let emitted = insertion_to_repeat(r, 7, b"TCCTCC", false, None, direction)
                 .unwrap_or_else(|| panic!("{direction:?}: a valid in-phase repeat must be found"));
@@ -6762,6 +6787,49 @@ mod tests {
         .is_none());
     }
 
+    /// `in_phase_tract` returns the one run to which the inserted copies can be
+    /// added, and nothing when there is none (#2363).
+    #[test]
+    fn in_phase_tract_is_the_only_run_that_gives_the_inserted_sequence() {
+        let mut state = 2363_u32;
+        let mut next = |n: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as usize % n
+        };
+        let (mut found, mut shadowed) = (0, 0);
+        for _ in 0..3_000 {
+            let bases: Vec<u8> = (0..1 + next(6)).map(|_| b"AC"[next(2)]).collect();
+            let unit = smallest_repeat_unit(&bases).to_vec();
+            let u = unit.len();
+            let mut ref_seq: Vec<u8> = (0..next(5)).map(|_| b"AC"[next(2)]).collect();
+            ref_seq.extend(unit.repeat(next(4)));
+            ref_seq.extend((0..1 + next(8)).map(|_| b"AC"[next(2)]));
+            for pos in 0..ref_seq.len() {
+                let ins_point = pos + 1;
+                let add = |at: usize, copy: &[u8]| [&ref_seq[..at], copy, &ref_seq[at..]].concat();
+                let inserted = add(ins_point, &unit);
+                for r in 0..u {
+                    let rotated = [&unit[r..], &unit[..r]].concat();
+                    let mut runs: Vec<(usize, u64)> = (0..ref_seq.len())
+                        .filter_map(|a| extend_tandem_tract(&ref_seq, a..a + u, &rotated))
+                        .filter(|t| t.start <= ins_point && ins_point <= t.end)
+                        .filter(|t| add(t.start, &rotated) == inserted)
+                        .map(|t| (t.start, t.ref_count))
+                        .collect();
+                    runs.dedup();
+                    assert!(runs.len() <= 1, "{runs:?}");
+                    let got = in_phase_tract(&ref_seq, pos, &rotated, r);
+                    assert_eq!(got, runs.first().copied(), "{ref_seq:?} {pos} {unit:?} {r}");
+                    found += usize::from(got.is_some());
+                    shadowed += usize::from(
+                        got.is_some() && got != find_tandem_extent(&ref_seq, pos, &rotated),
+                    );
+                }
+            }
+        }
+        assert!(found > 1_000 && shadowed > 100, "{found} {shadowed}");
+    }
+
     /// #1846 boundary guard: a unit whose length exactly EQUALS the reference
     /// window must still convert — `find_tandem_extent` accepts anchor 0 there
     /// (`0 + unit.len() == ref_seq.len()`, not `>`). This pins that the early
@@ -6816,7 +6884,7 @@ mod tests {
     /// #1846 sibling: `insertion_to_repeat` carries the identical rotation loop,
     /// reached when the payload is two or more copies of its unit. Two copies of
     /// a 1 Mb aperiodic unit exercises it, and the same early exit applies — the
-    /// unit outgrows the window, so every rotation's `find_tandem_extent`
+    /// unit outgrows the window, so every rotation's `in_phase_tract`
     /// returns `None` and the result is a determined `None` in O(unit) rather
     /// than Θ(unit²).
     #[test]

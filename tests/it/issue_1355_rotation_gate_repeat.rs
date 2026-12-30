@@ -110,8 +110,8 @@ fn three_prime_insertion_promotes_to_the_in_phase_repeat() {
     );
 }
 
-/// Same answer in the other direction. `find_tandem_extent` scores the rotations
-/// identically either way, so the loser-takes-all bug was direction-blind — but
+/// Same answer in the other direction. The rotations are scored identically
+/// either way, so the loser-takes-all bug was direction-blind — but
 /// its *symptoms* were not: 5' fell through to the CDS-start clamp and emitted
 /// `c.1delinsCCTCCTC`, so the two directions disagreed about an edit whose
 /// canonical form is direction-independent.
