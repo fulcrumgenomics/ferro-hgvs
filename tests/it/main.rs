@@ -368,6 +368,7 @@ mod issue_231_rna_lowercase_coverage;
 mod issue_233_rna_cds_consistency;
 mod issue_2356_intronic_shuffle_window_growth;
 mod issue_235_heteroplasmy_prose_audit;
+mod issue_2360_genomic_repeat_window;
 mod issue_237_uncertain_position_range;
 mod issue_239_unknown_position_asymmetry;
 mod issue_241_uncertain_edit_wrapper;
