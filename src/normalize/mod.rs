@@ -538,6 +538,63 @@ fn edit_is_del_or_dup(edit: &NaEdit) -> bool {
     )
 }
 
+/// The edit with which the exon/intron junction continuation should resume from
+/// a normalized result (`start`, `end`, `edit`) on its exon's last base, or
+/// `None` when the edit is not one that continues (#2367).
+///
+/// A repeat resumes as the literal replacement of the tract it covers. A
+/// one-position repeat (`n.20A[3]`) names a tract by an anchor alone, so the
+/// genomic engine would count its copies against the longer genomic tract and
+/// change the variant. For the same reason a repeat that covers only part of
+/// its transcript tract (an unchanged `n.20A[2]` where n.19 or n.21 is also
+/// `A`) does not resume. Nor does one that spells more than
+/// [`MAX_REPEAT_LITERAL_BASES`], which keeps its exon-confined answer.
+///
+/// An insertion does not resume. On a coding `r.` that is how the codon-frame
+/// rule spells copies that are too many for a `dup`, so those stay in the exon,
+/// as they do on `c.`
+fn junction_resume_edit(ref_seq: &[u8], start: u64, end: u64, edit: &NaEdit) -> Option<NaEdit> {
+    match edit {
+        NaEdit::Deletion { .. } | NaEdit::Duplication { .. } => Some(edit.clone()),
+        NaEdit::Repeat {
+            sequence: Some(unit),
+            count: RepeatCount::Exact(count),
+            additional_counts,
+            trailing: None,
+        } if additional_counts.is_empty() => {
+            let unit_bytes: Vec<u8> = unit.bases().iter().map(|b| b.to_u8()).collect();
+            let count = usize::try_from(*count).ok()?;
+            let literal_len = count
+                .checked_mul(unit_bytes.len())
+                .filter(|&len| len <= MAX_REPEAT_LITERAL_BASES)?;
+            let span = hgvs_pos_to_index(start)..usize::try_from(end).ok()?;
+            let tract = rules::extend_tandem_tract(ref_seq, span.clone(), &unit_bytes)?;
+            if (tract.start, tract.end) != (span.start, span.end) || literal_len == span.len() {
+                return None;
+            }
+            Some(NaEdit::Delins {
+                sequence: InsertedSequence::Literal(Sequence::new(unit.bases().repeat(count))),
+                deleted: None,
+                deleted_length: None,
+                substitution_reference: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether the result (`start`, `end`) of an `r.` edit that starts in the CDS
+/// rests on one of its bounds, or before it. `normalize_rna` restores a
+/// `delins` with such a result to its input (#383, #387, #1207).
+fn rests_outside_cds(cds: Option<(u64, u64)>, input: u64, (start, end): (u64, u64)) -> bool {
+    cds.is_some_and(|(cds_start, cds_end)| {
+        (cds_start..=cds_end).contains(&input)
+            && (start < cds_start
+                || (start, end) == (cds_start, cds_start)
+                || (start == cds_end && (end == cds_end || end == cds_end + 1)))
+    })
+}
+
 /// The 5' anchor of a del/dup's equivalence run, when that run continues back
 /// across an exon/exon junction (#1621).
 ///
@@ -1480,6 +1537,22 @@ fn lrg_transcript_missing_placement(
     })
 }
 
+/// The most bases a repeat's copies are written out as; a longer one is left as a
+/// count, so that a very large count cannot exhaust memory.
+const MAX_REPEAT_LITERAL_BASES: usize = 1 << 20;
+
+/// What the exon/intron junction gates share across one normalization.
+#[derive(Default)]
+pub(crate) struct JunctionExits {
+    /// Every intronic offset the gates made.
+    records: Vec<ManufacturedJunctionExit>,
+    /// Whether the variant being normalized is a cis allele's member with
+    /// siblings. The passes that keep such a member from crossing a sibling skip
+    /// intronic positions, so [`Normalizer::junction_resume`] must not create one
+    /// (#2367).
+    beside_cis_sibling: bool,
+}
+
 /// One intronic offset ferro **manufactured**, recorded at the `#670` junction
 /// gate that made it (`#1723`).
 ///
@@ -1514,7 +1587,7 @@ fn lrg_transcript_missing_placement(
 ///
 /// **A record says only that *some* gate produced this exact leaf.** It is not
 /// evidence that the pass which produced it survived. `manufactured` is a
-/// `&mut Vec` threaded through `normalize_core`, and at least two callers throw
+/// `&mut JunctionExits` threaded through `normalize_core`, and at least two callers throw
 /// their *results* away while keeping the records: `normalize_allele`'s
 /// warnings-only loop on the raw-conflict branch, which returns the authored
 /// members verbatim, and `canonicalize_from_sequence`'s alternation loop, whose
@@ -1662,7 +1735,7 @@ fn reparent_leaves(variant: HgvsVariant, bare: &Accession, wrapper: &Accession) 
 fn record_manufactured_junction_exits(
     produced: &HgvsVariant,
     chromosome: Option<&str>,
-    manufactured: &mut Vec<ManufacturedJunctionExit>,
+    manufactured: &mut JunctionExits,
 ) {
     let Some(chromosome) = chromosome else {
         return;
@@ -1674,7 +1747,7 @@ fn record_manufactured_junction_exits(
         let Some(wrapper) = genomic_wrapper_for(bare, chromosome) else {
             continue;
         };
-        manufactured.push(ManufacturedJunctionExit {
+        manufactured.records.push(ManufacturedJunctionExit {
             leaf: leaf.clone(),
             bare: bare.clone(),
             wrapper,
@@ -4397,7 +4470,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
         &self,
         variant: HgvsVariant,
         warnings: Vec<NormalizationWarning>,
-        manufactured: &mut Vec<ManufacturedJunctionExit>,
+        manufactured: &mut JunctionExits,
     ) -> Result<(HgvsVariant, Vec<NormalizationWarning>), FerroError> {
         /// Alternations between the sequence-first pass and `normalize_core`.
         /// Two is enough for every shape seen so far; the bound only exists so
@@ -4650,9 +4723,9 @@ impl<P: ReferenceProvider> Normalizer<P> {
         // The one place the per-leaf junction-exit provenance is collected. It is
         // created here rather than threaded in because this is the single seam
         // every public normalization exits through, and it is the only consumer.
-        // `Vec::new()` does not allocate, so a normalization that manufactures
+        // An empty `Vec` does not allocate, so a normalization that manufactures
         // nothing — essentially all of them — pays nothing for carrying it.
-        let mut manufactured: Vec<ManufacturedJunctionExit> = Vec::new();
+        let mut manufactured = JunctionExits::default();
         let (normalized, warnings) = self.normalize_core(variant, &mut manufactured)?;
         // `canonicalize_from_sequence` is the second block partition — it rebuilds
         // the `AlignmentDag` from the re-applied sequence and re-cuts the block,
@@ -4691,7 +4764,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
         };
         let normalized = self.split_protein_separation(normalized);
         Ok((
-            self.reparent_junction_exit(normalized, &manufactured),
+            self.reparent_junction_exit(normalized, &manufactured.records),
             warnings,
         ))
     }
@@ -5580,7 +5653,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
     pub(crate) fn normalize_core(
         &self,
         variant: &HgvsVariant,
-        manufactured: &mut Vec<ManufacturedJunctionExit>,
+        manufactured: &mut JunctionExits,
     ) -> Result<(HgvsVariant, Vec<NormalizationWarning>), FerroError> {
         // Rewrite a legacy gene-model selector (`NG_(GENE_v001):c.…`) to the
         // spec-preferred transcript form (`NG_(NM_):c.…`) up front, so the rest
@@ -5710,6 +5783,49 @@ impl<P: ReferenceProvider> Normalizer<P> {
         Ok((result, warnings))
     }
 
+    /// The edit an exon/intron junction continuation on `n.`/`r.` resumes with
+    /// when `input` was not written as a `del`/`dup`, or `None` when its
+    /// normalized result does not call for one (#2367).
+    ///
+    /// A `delins`, `ins` or repeat can normalize to a `del`, a `dup` or a counted
+    /// repeat resting on an exon's last base, where the same change written as a
+    /// `del`/`dup` continues into the intron. Resuming from the normalized result
+    /// does in this pass what the next one would do.
+    ///
+    /// The exon is the one the *result* starts in, which is not always the
+    /// input's: `n.21delinsAC` is a `dup` of n.20.
+    ///
+    /// Two results do not resume, and leave the caller to its input:
+    /// - one at the end of the transcript, which no intron follows;
+    /// - with `far_side_clamps`, one that [`exon_junction_anchor`] pulls back to
+    ///   the previous exon (#1621). It continues from there.
+    fn junction_resume(
+        &self,
+        transcript: &crate::reference::transcript::Transcript,
+        ref_seq: &[u8],
+        input: &NaEdit,
+        (start, end, edit): (u64, u64, &NaEdit),
+        exits: &JunctionExits,
+        far_side_clamps: bool,
+    ) -> Option<NaEdit> {
+        if edit_is_del_or_dup(input)
+            || exits.beside_cis_sibling
+            || self.config.shuffle_direction != ShuffleDirection::ThreePrime
+        {
+            return None;
+        }
+        let exon = boundary::get_cds_boundaries_with_axis_info(transcript, start, &self.config)
+            .ok()?
+            .exon;
+        if end != exon.right || end == ref_seq.len() as u64 {
+            return None;
+        }
+        if far_side_clamps && exon_junction_anchor(ref_seq, edit, start, end, &exon).is_some() {
+            return None;
+        }
+        junction_resume_edit(ref_seq, start, end, edit)
+    }
+
     /// Dispatch normalization by variant kind, returning the normalized variant
     /// plus warnings. Extracted from [`Self::normalize_core`] so the caller can
     /// recover a warn-only EINTRONIC resolve-failure (#682) without the per-arm
@@ -5718,7 +5834,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
     fn normalize_dispatch(
         &self,
         variant: &HgvsVariant,
-        manufactured: &mut Vec<ManufacturedJunctionExit>,
+        manufactured: &mut JunctionExits,
     ) -> Result<(HgvsVariant, Vec<NormalizationWarning>), FerroError> {
         Ok(match variant {
             // A `g.` variant on a mitochondrial reference (NC_012920 / NC_001807)
@@ -5862,7 +5978,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
     fn normalize_allele(
         &self,
         allele: &crate::hgvs::variant::AlleleVariant,
-        manufactured: &mut Vec<ManufacturedJunctionExit>,
+        manufactured: &mut JunctionExits,
     ) -> Result<(HgvsVariant, Vec<NormalizationWarning>), FerroError> {
         // Merge first, then normalize each result through the full per-variant
         // pipeline. Pre-normalizing each bracket entry would shift it
@@ -6194,6 +6310,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
             // several pieces has no single origin span per piece — the pieces
             // partition the original between them — so each piece stands for
             // itself, exactly as before.
+            manufactured.beside_cis_sibling = is_cis && merged_raw.len() > 1;
             let (merged_split, pre_split): (Vec<HgvsVariant>, Vec<HgvsVariant>) = if is_cis {
                 let mut split = Vec::with_capacity(merged_raw.len());
                 let mut origins = Vec::with_capacity(merged_raw.len());
@@ -6220,11 +6337,13 @@ impl<P: ReferenceProvider> Normalizer<P> {
 
             let mut result: Vec<HgvsVariant> = Vec::with_capacity(merged_split.len());
             let mut pass_warnings: Vec<NormalizationWarning> = Vec::new();
+            manufactured.beside_cis_sibling = is_cis && merged_split.len() > 1;
             for v in &merged_split {
                 let (r, warnings) = self.normalize_core(v, manufactured)?;
                 pass_warnings.extend(warnings);
                 result.push(r);
             }
+            manufactured.beside_cis_sibling = false;
 
             // Four sibling-unaware decisions were taken per member above, and
             // all four are corrected here, in this order. The order matters:
@@ -7793,7 +7912,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
     fn normalize_cds(
         &self,
         variant: &CdsVariant,
-        manufactured: &mut Vec<ManufacturedJunctionExit>,
+        manufactured: &mut JunctionExits,
     ) -> Result<(HgvsVariant, Vec<NormalizationWarning>), FerroError> {
         // #1946: every `normalize_na_edit` call below is handed the whole spliced transcript,
         // and the reference gate must be able to say so.
@@ -9299,7 +9418,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
     fn normalize_tx(
         &self,
         variant: &TxVariant,
-        manufactured: &mut Vec<ManufacturedJunctionExit>,
+        manufactured: &mut JunctionExits,
     ) -> Result<(HgvsVariant, Vec<NormalizationWarning>), FerroError> {
         // #1946: every `normalize_na_edit` call below is handed the whole transcript,
         // and the reference gate must be able to say so.
@@ -9628,8 +9747,19 @@ impl<P: ReferenceProvider> Normalizer<P> {
         // `new_end == boundaries.right + 1`, so it does NOT trip this trigger —
         // and the clamp below then moves it onto exactly `boundaries.right`.
         // Neither block may be reordered past the other.
+        //
+        // An edit not written as a del/dup resumes from its normalized result
+        // instead; see `junction_resume` (#2367).
+        let resumed = self.junction_resume(
+            &transcript,
+            seq,
+            edit,
+            (new_start, new_end, &new_edit),
+            manufactured,
+            true,
+        );
         if self.config.shuffle_direction == ShuffleDirection::ThreePrime
-            && new_end == boundaries.right
+            && (new_end == boundaries.right || resumed.is_some())
         {
             if !self.provider.has_genomic_data() {
                 // #1012: mirror of the `normalize_cds` reduced-capability guard.
@@ -9670,13 +9800,21 @@ impl<P: ReferenceProvider> Normalizer<P> {
                     // pre-#704 behavior. The exon/EXON suppression rule is preserved
                     // structurally: the genomic shuffle window is capped at the
                     // adjacent intron's far edge (never the next exon).
+                    let (from_start, from_end, from_edit) = match &resumed {
+                        Some(resumed) => (
+                            TxPos::new(new_start as i64),
+                            TxPos::new(new_end as i64),
+                            resumed,
+                        ),
+                        None => (*start_pos, *end_pos, edit),
+                    };
                     if let Ok((boundary_variant, boundary_warnings)) = self
                         .normalize_boundary_spanning_tx(
                             variant,
                             &boundary_transcript,
-                            start_pos,
-                            end_pos,
-                            edit,
+                            &from_start,
+                            &from_end,
+                            from_edit,
                         )
                     {
                         let crossed_into_intron = matches!(
@@ -11065,7 +11203,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
     fn normalize_rna(
         &self,
         variant: &crate::hgvs::variant::RnaVariant,
-        manufactured: &mut Vec<ManufacturedJunctionExit>,
+        manufactured: &mut JunctionExits,
     ) -> Result<(HgvsVariant, Vec<NormalizationWarning>), FerroError> {
         // #1946: every `normalize_na_edit` call below is handed the whole transcript,
         // and the reference gate must be able to say so.
@@ -11417,8 +11555,31 @@ impl<P: ReferenceProvider> Normalizer<P> {
         // `new_tx_end == boundaries.right + 1`, so it does NOT trip this
         // trigger — and the clamp below then moves it onto exactly
         // `boundaries.right`. Neither block may be reordered past the other.
+        //
+        // An edit not written as a del/dup resumes from its normalized result
+        // instead; see `junction_resume` (#2367). The delins that the CDS clamp
+        // below restores to its input does so only when the input and that result
+        // are in one exon. Otherwise it would denote a change on the other side of
+        // an intron.
+        let is_restored = matches!(edit, NaEdit::Delins { .. })
+            && rests_outside_cds(cds_info, tx_start, (new_tx_start, new_tx_end));
+        let is_in_one_exon = transcript
+            .exon_at(tx_start)
+            .is_some_and(|exon| exon.start <= new_tx_start && tx_end.max(new_tx_end) <= exon.end);
+        let resumed = if is_restored && !is_in_one_exon {
+            None
+        } else {
+            self.junction_resume(
+                &transcript,
+                seq,
+                edit,
+                (new_tx_start, new_tx_end, &new_edit),
+                manufactured,
+                false,
+            )
+        };
         if self.config.shuffle_direction == ShuffleDirection::ThreePrime
-            && new_tx_end == boundaries.right
+            && (new_tx_end == boundaries.right || resumed.is_some())
         {
             if !self.provider.has_genomic_data() {
                 // #1012: mirror of the `normalize_cds`/`normalize_tx` reduced-
@@ -11436,14 +11597,18 @@ impl<P: ReferenceProvider> Normalizer<P> {
                     .get_transcript_for_accession(&variant.accession)
                     .unwrap_or_else(|_| transcript.clone());
                 if boundary_transcript.chromosome.is_some() {
-                    let bs_start = TxPos::new(tx_start as i64);
-                    let bs_end = TxPos::new(tx_end as i64);
+                    let (from_start, from_end, from_edit) = match &resumed {
+                        Some(resumed) => (new_tx_start, new_tx_end, resumed),
+                        None => (tx_start, tx_end, edit),
+                    };
+                    let bs_start = TxPos::new(from_start as i64);
+                    let bs_end = TxPos::new(from_end as i64);
                     let bs_variant = TxVariant {
                         accession: variant.accession.clone(),
                         gene_symbol: variant.gene_symbol.clone(),
                         loc_edit: LocEdit::with_uncertainty(
                             Interval::new(bs_start, bs_end),
-                            variant.loc_edit.edit.with_same_certainty(edit.clone()),
+                            variant.loc_edit.edit.with_same_certainty(from_edit.clone()),
                         ),
                     };
                     // Engine errors (no following intron — last exon — no genomic
@@ -11455,7 +11620,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
                             &boundary_transcript,
                             &bs_start,
                             &bs_end,
-                            edit,
+                            from_edit,
                         )
                     {
                         let crossed_into_intron = tv
@@ -11549,8 +11714,8 @@ impl<P: ReferenceProvider> Normalizer<P> {
                 // boundary `delins`, so `r.` would newly diverge from `c.` for
                 // exactly the inputs that carve-out exists for — trading the
                 // divergence this PR fixes for a different one.
-                let escaped_five_prime = rests_at_cds_start || new_tx_start < cds_start;
-                if matches!(edit, NaEdit::Delins { .. }) && (escaped_five_prime || rests_at_cds_end)
+                if matches!(edit, NaEdit::Delins { .. })
+                    && rests_outside_cds(cds_info, tx_start, (new_tx_start, new_tx_end))
                 {
                     new_edit = edit.clone();
                     new_tx_start = tx_start;
@@ -13630,9 +13795,8 @@ impl<P: ReferenceProvider> Normalizer<P> {
                 // pass-through below — the pre-#920 behavior — rather than
                 // allocating gigabytes or panicking. No real or conformance
                 // repeat approaches this cap.
-                const MAX_INS_REPEAT_EXPANSION: usize = 1 << 20; // 1 MiB of bases
                 if let Some(expanded_len) = unit.len().checked_mul(count as usize) {
-                    if expanded_len <= MAX_INS_REPEAT_EXPANSION {
+                    if expanded_len <= MAX_REPEAT_LITERAL_BASES {
                         let mut expanded = Vec::with_capacity(expanded_len);
                         for _ in 0..count {
                             expanded.extend_from_slice(unit.bases());
@@ -15252,7 +15416,7 @@ impl<P: ReferenceProvider> Normalizer<P> {
     fn canonical_split_for_variant(
         &self,
         v: HgvsVariant,
-        manufactured: &mut Vec<ManufacturedJunctionExit>,
+        manufactured: &mut JunctionExits,
     ) -> Vec<HgvsVariant> {
         if !matches!(
             v,
