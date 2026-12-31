@@ -6829,6 +6829,10 @@ fn resolve_special_genome_pos<P: ReferenceProvider>(
 /// **full** span, so the two constants are numerically equal and semantically a
 /// factor of two apart; do not read one off the other.
 ///
+/// It bounds the doubling. The step that takes in an insertion's own copy
+/// ([`Normalizer::unseen_copy_shortfall`]) is taken only for a payload this long
+/// or shorter, but adds what that copy needs and can end a little above it.
+///
 /// The value is **reused from** [`MAX_INTRONIC_SHUFFLE_WINDOW`] rather than
 /// independently sourced — that constant is this module's existing answer to the
 /// same question (how far a shuffle may fetch before the cost stops being worth
@@ -6992,10 +6996,25 @@ fn repeat_input_tract(ref_seq: &[u8], start: u64, edit: &NaEdit) -> Option<(u64,
         if cut_at_start { 0 } else { anchor },
         if cut_at_end { ref_seq.len() } else { anchor },
     ));
-    for seed in anchor.saturating_sub(period)..=anchor {
-        let Some(copy) = ref_seq.get(seed..seed + period) else {
+    // Comparing every seed with every rotation is quadratic in the unit, and
+    // ferro's own output can hold a unit of tens of kilobases (#2361), so compare
+    // only where the hashes agree.
+    let first_seed = anchor.saturating_sub(period).min(ref_seq.len());
+    let last_base = (anchor + period).min(ref_seq.len());
+    let rotation_hashes: rustc_hash::FxHashSet<u64> =
+        rules::window_hashes(&rotations.to_ascii_uppercase(), period)
+            .into_iter()
+            .collect();
+    let seed_hashes =
+        rules::window_hashes(&ref_seq[first_seed..last_base].to_ascii_uppercase(), period);
+    let mut run_end = 0;
+    for (seed, hash) in (first_seed..).zip(seed_hashes) {
+        // A whole period lies in one run only, so a seed inside the last run
+        // followed would find that run again.
+        if seed + period <= run_end || !rotation_hashes.contains(&hash) {
             continue;
-        };
+        }
+        let copy = &ref_seq[seed..seed + period];
         if !rotations
             .windows(period)
             .any(|rotation| rotation.eq_ignore_ascii_case(copy))
@@ -7009,6 +7028,7 @@ fn repeat_input_tract(ref_seq: &[u8], start: u64, edit: &NaEdit) -> Option<(u64,
         while end < ref_seq.len() && ref_seq[end].eq_ignore_ascii_case(&ref_seq[end - period]) {
             end += 1;
         }
+        run_end = end;
         tract = Some(tract.map_or((first, end), |(f, e)| (f.min(first), e.max(end))));
     }
     tract.map(|(first, end)| (index_to_hgvs_pos(first), end as u64))
@@ -7157,7 +7177,10 @@ impl<P: ReferenceProvider> Normalizer<P> {
     /// So the window is grown geometrically until the result rests strictly
     /// inside it, and the caller gets whichever attempt settled. For a counted
     /// repeat input, the tract around its anchor ([`repeat_input_tract`]) must
-    /// also end inside every artificial edge (#2360). Growth is only
+    /// also end inside every artificial edge (#2360), and an insertion must
+    /// not have an adjacent copy outside the window
+    /// ([`Self::unseen_copy_shortfall`]); that last step adds exactly the bases
+    /// the copy needs rather than doubling. Growth is only
     /// attempted when the edge is *provably* artificial — the contig is known to
     /// continue past the window's 3' end, or the window's 5' end is not the
     /// contig's first base. Where flushness cannot be established (no length
@@ -7172,7 +7195,9 @@ impl<P: ReferenceProvider> Normalizer<P> {
     /// first one or a grown one (a grown failure is not allowed to fall back to
     /// the truncated attempt that preceded it, which would reinstate the walk);
     /// or the growth cap was reached by an edit
-    /// [`Self::canonicalize_without_shifting`] declines to re-type.
+    /// [`Self::canonicalize_without_shifting`] declines to re-type. When the
+    /// failed fetch was a window grown for an insertion's copy, the insertion as
+    /// it had settled is returned instead: it was not truncated, only not typed.
     ///
     /// **Refusing to shift is the only capped answer that is still a fixed
     /// point.** Capping the *shift* instead — returning the far edge of the
@@ -7257,6 +7282,8 @@ impl<P: ReferenceProvider> Normalizer<P> {
         // contig, so the length is read once rather than per attempt.
         let contig_len = self.provider.get_sequence_length(accession).ok();
         let mut window = self.config.window_size;
+        // An insertion that came to rest, kept while the window grows for its copy.
+        let mut settled: Option<WindowedNormalization> = None;
 
         loop {
             let window_start = start.saturating_sub(window);
@@ -7267,8 +7294,9 @@ impl<P: ReferenceProvider> Normalizer<P> {
             else {
                 // A *grown* fetch that fails is reported the same as a failed
                 // first fetch rather than falling back to the truncated attempt,
-                // which would reinstate the walk this method exists to stop.
-                return Ok(None);
+                // which would reinstate the walk this method exists to stop. An
+                // attempt that had settled was not truncated, so it stands.
+                return Ok(settled);
             };
 
             // Window-relative 1-based positions; `hgvs_pos_to_index` inside
@@ -7324,14 +7352,30 @@ impl<P: ReferenceProvider> Normalizer<P> {
                 (new_rel_start <= repeat_unit_len || tract_meets_start) && window_start > 0;
 
             if !ran_to_three_prime_edge && !ran_to_five_prime_edge {
-                return Ok(Some(WindowedNormalization {
+                // An insertion may still copy bases outside the window (#2361).
+                // Grow just enough to hold them and type it again.
+                let shortfall = self.unseen_copy_shortfall(
+                    accession,
+                    window_start,
+                    seq_len,
+                    contig_len,
+                    new_rel_end,
+                    &new_edit,
+                );
+                let attempt = WindowedNormalization {
                     window_start,
                     ref_seq,
                     new_rel_start,
                     new_rel_end,
                     new_edit,
                     warnings,
-                }));
+                };
+                let Some(shortfall) = shortfall else {
+                    return Ok(Some(attempt));
+                };
+                window = window.saturating_add(shortfall);
+                settled = Some(attempt);
+                continue;
             }
 
             match grow_shuffle_fetch_window(window) {
@@ -7350,6 +7394,89 @@ impl<P: ReferenceProvider> Normalizer<P> {
                 }
             }
         }
+    }
+
+    /// How many more bases a window needs either side to hold the copy that a
+    /// settled insertion sits beside, or `None` when the window already holds it
+    /// or there is none (#2361).
+    ///
+    /// An insertion "directly 3' of the original copy" is a duplication
+    /// (`DNA/duplication.md:5`) and must be described as one (`:18`), and one
+    /// beside its own reverse complement is written `ins<range>inv`
+    /// (`DNA/inversion.md:69`). Recognizing either takes as many bases beside the
+    /// insertion as it inserts. A shift keeps an
+    /// adjacent copy adjacent, and an inverted one is recognized at the settled
+    /// position only, so looking there is enough.
+    ///
+    /// That takes one read per side, and the window grows only when the copy is
+    /// there, because typing an insertion against a window that holds it costs
+    /// more than the read. A payload longer than [`MAX_SHUFFLE_FETCH_WINDOW`]
+    /// is left as it is. So is one whose read fails: it has settled, and only its
+    /// type is in question.
+    ///
+    /// Only the `g.` caller writes the inverted form. On `m.` finding one costs a
+    /// fetch and changes nothing.
+    ///
+    /// `rel_end` is the window-relative, 1-based position of the insertion's 3'
+    /// flanking base. The 5' one does not exist when the insertion rests before
+    /// the contig's first base.
+    fn unseen_copy_shortfall(
+        &self,
+        accession: &str,
+        window_start: u64,
+        seq_len: u64,
+        contig_len: Option<u64>,
+        rel_end: u64,
+        edit: &NaEdit,
+    ) -> Option<u64> {
+        let NaEdit::Insertion { sequence } = edit else {
+            return None;
+        };
+        let inserted = sequence.bases()?;
+        let needed = inserted.len() as u64;
+        if needed == 0 || needed > MAX_SHUFFLE_FETCH_WINDOW {
+            return None;
+        }
+        let bases_before = rel_end.saturating_sub(1);
+        let bases_after = seq_len.saturating_sub(bases_before);
+        let window_end = window_start.saturating_add(seq_len);
+        let cut_before = window_start > 0 && bases_before <= needed;
+        let cut_after = bases_after <= needed && contig_len.is_some_and(|len| window_end < len);
+        if !cut_before && !cut_after {
+            return None;
+        }
+
+        let payload: String = inserted.iter().map(|base| base.to_char()).collect();
+        // Several copies inserted at once need only one beside them.
+        let unit = rules::smallest_repeat_unit(payload.as_bytes());
+        let inverted = crate::sequence::reverse_complement(&payload);
+        let is_inverted = |bases: &[u8]| bases.eq_ignore_ascii_case(inverted.as_bytes());
+        // 0-based contig index of the first base 3' of the insertion.
+        let junction = window_start + bases_before;
+        // The copy must also clear the edge by a base, or the grown attempt
+        // would rest on it and be refused as cut short.
+        if cut_before {
+            let first = junction.saturating_sub(needed);
+            let bases = self
+                .provider
+                .get_sequence(accession, first, junction)
+                .ok()?;
+            let bases = bases.as_bytes();
+            let nearest = &bases[bases.len().saturating_sub(unit.len())..];
+            if nearest.eq_ignore_ascii_case(unit) || is_inverted(bases) {
+                return Some(needed + 1 - bases_before);
+            }
+        }
+        if cut_after {
+            let last = contig_len.map_or(junction, |len| len.min(junction + needed));
+            let bases = self.provider.get_sequence(accession, junction, last).ok()?;
+            let bases = bases.as_bytes();
+            let nearest = &bases[..unit.len().min(bases.len())];
+            if nearest.eq_ignore_ascii_case(unit) || is_inverted(bases) {
+                return Some(needed + 1 - bases_after);
+            }
+        }
+        None
     }
 
     /// Re-type an edit against the reference **without letting it travel**, for

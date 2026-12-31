@@ -569,7 +569,7 @@ pub fn insertion_to_repeat(
 
     // #1846: the same early exit `insertion_to_duplication` carries, for the
     // same reason. This loop rotates and rebuilds a `base_unit.len()`-byte `Vec`
-    // once per base of the unit; when the unit outgrows `ref_seq` every
+    // up to once per base of the unit; when the unit outgrows `ref_seq` every
     // rotation's `find_tandem_extent` returns `None`, so `best` is already
     // `None` and the Θ(unit²) work is guaranteed futile. An aperiodic payload
     // returns above (`added_copies == 1` routes to the dup path), so this fires
@@ -585,8 +585,8 @@ pub fn insertion_to_repeat(
 
     // The inserted sequence may be written as any cyclic rotation of the
     // reference repeat unit (e.g. `insCAGCAG` against a `GCA` tract). Try every
-    // rotation of `base_unit` and pick the one that yields the largest
-    // contiguous tandem run anchored at the insertion point.
+    // rotation of `base_unit` a copy here can have, and pick the one that yields
+    // the largest contiguous tandem run anchored at the insertion point.
     //
     // Each rotation is resolved to the repeat it would actually emit — and
     // gated — before it can win (#1355). Scoring first and gating only the
@@ -597,7 +597,7 @@ pub fn insertion_to_repeat(
     // shape as well: resolve per candidate, `continue` on rejection.
     let u_len = base_unit.len();
     let mut best: Option<RepeatCandidate> = None;
-    for r in 0..u_len {
+    for r in rotations_beside(ref_seq, pos as usize, base_unit) {
         let mut rotated = Vec::with_capacity(u_len);
         rotated.extend_from_slice(&base_unit[r..]);
         rotated.extend_from_slice(&base_unit[..r]);
@@ -908,7 +908,8 @@ pub(crate) struct InsToDupResult {
 /// 1. Compute `unit = smallest_repeat_unit(inserted_seq)`. Reject when
 ///    `inserted_seq.len() / unit.len() != 1` (multi-copy is repeat
 ///    notation's job, handled by `insertion_to_repeat`).
-/// 2. For each rotation `r in 0..unit.len()`, build the rotated unit and
+/// 2. For each rotation of the unit that a copy here can have
+///    (`rotations_beside`), build the rotated unit and
 ///    call `find_tandem_extent` to locate the maximal tandem run abutting
 ///    the insertion point.
 /// 3. Resolve each rotation all the way to the duplication it would emit
@@ -971,8 +972,8 @@ pub(crate) fn insertion_to_duplication(
     // Every rotation below has length `base_unit.len()`, and `find_tandem_extent`
     // skips every anchor once `anchor + unit.len() > ref_seq.len()` — so a unit
     // longer than `ref_seq` matches no anchor in any rotation, and `best` is
-    // already determined to stay `None`. Without this exit the loop still runs
-    // `base_unit.len()` iterations, each allocating and filling a
+    // already determined to stay `None`. Without this exit the loop can still run
+    // up to `base_unit.len()` iterations, each allocating and filling a
     // `base_unit.len()`-byte `Vec`, i.e. Θ(L²) bytes copied to reach that fixed
     // `None`. A spec-legal `ins[ACC:g.A_B]` expands to a payload of the named
     // range's length (a 38-char cross-reference named 10.8 MB), so an unbounded
@@ -1001,7 +1002,7 @@ pub(crate) fn insertion_to_duplication(
 
     let u_len = base_unit.len();
     let mut best: Option<DupCandidate> = None;
-    for r in 0..u_len {
+    for r in rotations_beside(ref_seq, pos as usize, base_unit) {
         let mut rotated = Vec::with_capacity(u_len);
         rotated.extend_from_slice(&base_unit[r..]);
         rotated.extend_from_slice(&base_unit[..r]);
@@ -1157,6 +1158,51 @@ pub(crate) fn smallest_repeat_unit(seq: &[u8]) -> &[u8] {
         }
     }
     seq // fallback (unreachable for n>0)
+}
+
+/// The rotations `r` of `unit` that a copy touching the insertion after `pos` can
+/// have, in increasing order: those for which inserting the unit there and
+/// copying the reference's own bases give the same sequence. `unit` must not
+/// itself be several copies of a shorter one ([`smallest_repeat_unit`]).
+///
+/// Such a copy ends with the bases before the insertion that match the unit's
+/// end, and starts with the ones after it that match the unit's start. Every
+/// other rotation fails [`tandem_edit_preserves_insertion`], after comparing the
+/// whole unit at each of `|unit|` anchors (#1846). Beside a single copy few
+/// rotations are left. Inside a tract of long units all of them are, and typing
+/// is still quadratic in the unit.
+fn rotations_beside(ref_seq: &[u8], pos: usize, unit: &[u8]) -> impl Iterator<Item = usize> {
+    let u = unit.len();
+    let (before, after) = ref_seq.split_at((pos + 1).min(ref_seq.len()));
+    let same = |(a, b): &(&u8, &u8)| a == b;
+    let matched_before = before
+        .iter()
+        .rev()
+        .zip(unit.iter().rev())
+        .take_while(same)
+        .count();
+    let matched_after = after.iter().zip(unit).take_while(same).count();
+    (0..u).filter(move |&r| {
+        (r <= matched_after && u - r <= matched_before) || (r == 0 && matched_after == u)
+    })
+}
+
+/// A polynomial hash of every `width`-base window of `seq`, in order.
+pub(crate) fn window_hashes(seq: &[u8], width: usize) -> Vec<u64> {
+    const BASE: u64 = 0x9E37_79B9_7F4A_7C15;
+    if width == 0 || width > seq.len() {
+        return Vec::new();
+    }
+    let push = |hash: u64, base: u8| hash.wrapping_mul(BASE).wrapping_add(u64::from(base));
+    let mut hash = seq[..width].iter().fold(0, |hash, &base| push(hash, base));
+    let leading = (0..width).fold(1_u64, |power, _| power.wrapping_mul(BASE));
+    let mut hashes = Vec::with_capacity(seq.len() - width + 1);
+    hashes.push(hash);
+    for (&out, &base) in seq.iter().zip(&seq[width..]) {
+        hash = push(hash, base).wrapping_sub(leading.wrapping_mul(u64::from(out)));
+        hashes.push(hash);
+    }
+    hashes
 }
 
 /// Find the maximal tandem run of `unit` near position `pos` in
@@ -6775,6 +6821,85 @@ mod tests {
             .expect("a single-copy dup of the whole window must still convert");
         assert_eq!(got.unit, b"ACGT");
         assert_eq!((got.start, got.end), (1, 4));
+    }
+
+    /// Bases from a fixed linear congruential generator.
+    fn random_bases(alphabet: &[u8], len: usize, state: &mut u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                *state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                alphabet[(*state >> 16) as usize % alphabet.len()]
+            })
+            .collect()
+    }
+
+    /// `rotations_beside` only skips work: it keeps exactly the rotations of
+    /// which a reference copy touches the insertion and can be copied to give the
+    /// inserted sequence.
+    #[test]
+    fn rotations_beside_keeps_exactly_the_rotations_in_phase() {
+        let mut state = 7_u32;
+        let mut kept = 0;
+        for round in 0..2_000 {
+            let bases = random_bases(b"AC", 1 + round % 7, &mut state);
+            // As both callers do; a unit of several copies has equal rotations.
+            let unit = smallest_repeat_unit(&bases).to_vec();
+            let mut ref_seq = unit.repeat(round % 4);
+            ref_seq.extend(random_bases(b"AC", 1 + round % 13, &mut state));
+            let u = unit.len();
+            for pos in 0..ref_seq.len() {
+                let (before, after) = ref_seq.split_at(pos + 1);
+                let inserted = [before, unit.as_slice(), after].concat();
+                let expected: Vec<usize> = (0..u)
+                    .filter(|&r| {
+                        let rotated = [&unit[r..], &unit[..r]].concat();
+                        ((pos + 1).saturating_sub(u)..=pos + 1).any(|a| {
+                            ref_seq.get(a..a + u) == Some(rotated.as_slice())
+                                && [&ref_seq[..a], &rotated, &ref_seq[a..]].concat() == inserted
+                        })
+                    })
+                    .collect();
+                kept += expected.len();
+                assert_eq!(
+                    rotations_beside(&ref_seq, pos, &unit).collect::<Vec<_>>(),
+                    expected,
+                    "{} after {pos} in {}",
+                    String::from_utf8_lossy(&unit),
+                    String::from_utf8_lossy(&ref_seq)
+                );
+            }
+        }
+        assert!(kept > 1_000);
+    }
+
+    /// Typing a long insertion beside a single copy of itself is linear in its
+    /// length, now that a window grows to hold the copy (#2361). Comparing every
+    /// rotation at every anchor took over a minute in a debug build.
+    #[test]
+    fn typing_is_fast_when_the_window_holds_a_long_copy() {
+        let limit = std::time::Duration::from_secs(10);
+        let ref_seq = random_bases(b"ACGT", 130_000, &mut 7);
+        let copy = &ref_seq[5_000..65_000];
+        let direction = ShuffleDirection::ThreePrime;
+
+        let start = std::time::Instant::now();
+        let got = insertion_to_duplication(&ref_seq, 64_999, copy, direction).unwrap();
+        assert_eq!((got.start, got.end), (5_001, 65_000));
+        assert!(start.elapsed() < limit, "{:?}", start.elapsed());
+
+        let start = std::time::Instant::now();
+        let (_, count, first, last, _) =
+            insertion_to_repeat(&ref_seq, 64_999, &copy.repeat(2), false, None, direction).unwrap();
+        assert_eq!((count, first, last), (3, 5_001, 65_000));
+        assert!(start.elapsed() < limit, "{:?}", start.elapsed());
+
+        // Every rotation of this unit occurs beside the insertion, one in phase.
+        let unit = [b"C".as_slice(), &b"A".repeat(29_999)].concat();
+        let ref_seq = [b"G".as_slice(), &unit, b"AC", &b"A".repeat(40_000)].concat();
+        let start = std::time::Instant::now();
+        let got = insertion_to_duplication(&ref_seq, 30_000, &unit, direction).unwrap();
+        assert_eq!((got.start, got.end), (2, 30_001));
+        assert!(start.elapsed() < limit, "{:?}", start.elapsed());
     }
 
     /// #1846: `insertion_to_duplication` must not scan every rotation of the
